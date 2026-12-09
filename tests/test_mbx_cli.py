@@ -995,5 +995,137 @@ class MbxAgentsTmuxTest(unittest.TestCase):
             self.assertIn(message, result.stderr, args)
 
 
+FAKE_SUDO = """#!/bin/sh
+printf 'sudo' >> "$MBX_SUDO_LOG"
+for word in "$@"; do printf ' [%s]' "$word" >> "$MBX_SUDO_LOG"; done
+printf '\\n' >> "$MBX_SUDO_LOG"
+"""
+
+
+class MbxAgentUserTest(unittest.TestCase):
+    """mbx agent: an agent run as another account, in the folder it sees."""
+
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp(prefix="mbxa")).resolve()
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        sudo = self.bin / "sudo"
+        sudo.write_text(FAKE_SUDO)
+        sudo.chmod(0o755)
+        self.log = self.root / "sudo.log"
+        self.log.touch()
+        # The owner's checkouts, and a stand-in for the bind mount of them
+        # (a link is the same folder to test -ef, as a bind mount is).
+        self.checkouts = self.root / "home" / "Documents" / "code"
+        (self.checkouts / "proj" / "sub").mkdir(parents=True)
+        self.shares = self.root / "srv-agents"
+        self.shares.mkdir()
+        (self.shares / "code").symlink_to(self.checkouts)
+
+    def mbx(self, *args: str, cwd: Path, **env: str) -> subprocess.CompletedProcess[str]:
+        environment = {k: v for k, v in os.environ.items() if not k.startswith("MBX_")}
+        environment.update(
+            PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}",
+            MBX_SUDO_LOG=str(self.log),
+            XDG_CONFIG_HOME=str(self.root / "config"),
+            MBX_AGENT_ROOT=str(self.shares),
+            **env,
+        )
+        return subprocess.run(
+            [str(MBX), *args], capture_output=True, text=True, env=environment, cwd=cwd, check=False
+        )
+
+    def test_without_an_agent_user_the_program_just_runs(self) -> None:
+        result = self.mbx("agent", "echo", "hello there", cwd=self.checkouts / "proj")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "hello there\n")
+        self.assertEqual(self.log.read_text(), "")
+
+    def test_the_agent_runs_as_the_account_in_the_shared_folder(self) -> None:
+        result = self.mbx(
+            "agent", "claude", "--resume", "x y",
+            cwd=self.checkouts / "proj" / "sub", MBX_AGENT_USER="lmagent",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        line = self.log.read_text()
+        self.assertTrue(line.startswith("sudo [-u] [lmagent] [-H] [--] [bash] [-lc] ["), line)
+        self.assertIn(f"[mbx-agent] [{self.shares}/code/proj/sub] [claude] [--resume] [x y]", line)
+
+        # Already in the shared folder: it stays.
+        self.log.write_text("")
+        result = self.mbx("agent", "codex", cwd=self.shares / "code" / "proj", MBX_AGENT_USER="lmagent")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"[mbx-agent] [{self.shares}/code/proj] [codex]", self.log.read_text())
+
+    def test_a_folder_the_account_does_not_reach_is_refused(self) -> None:
+        elsewhere = self.root / "home" / "private"
+        elsewhere.mkdir()
+        result = self.mbx("agent", "claude", cwd=elsewhere, MBX_AGENT_USER="lmagent")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("is not shared with lmagent", result.stderr)
+        self.assertEqual(self.log.read_text(), "")
+        result = self.mbx("agent", cwd=self.checkouts, MBX_AGENT_USER="lmagent")
+        self.assertIn("agent needs a program", result.stderr)
+
+    def test_the_settings_refuse_odd_values(self) -> None:
+        config = self.root / "config" / "mobailmux" / "config"
+        result = self.mbx("config", "agent-user", "lmagent", cwd=self.root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("agent-user=lmagent", config.read_text())
+        for args, message in (
+            (("agent-user", "Bad Name"), "agent-user must be none or an account name"),
+            (("agent-user", "x;id"), "agent-user must be none or an account name"),
+            (("agent-root", "relative"), "agent-root must be an absolute folder"),
+            (("agent-root", "/srv/../etc"), "agent-root must be an absolute folder"),
+        ):
+            result = self.mbx("config", *args, cwd=self.root)
+            self.assertNotEqual(result.returncode, 0, args)
+            self.assertIn(message, result.stderr, args)
+
+
+@unittest.skipUnless(shutil.which("tmux"), "tmux is not installed")
+class MbxAgentUserSnapshotTest(MbxSnapshotTmuxTest):
+    """An agent running as another account comes back through mbx agent."""
+
+    # The parent's own test runs once, in the parent.
+    test_save_records_claude_session_and_restore_types_it = None
+
+    def test_an_agent_of_another_account_is_saved_with_mbx_agent(self) -> None:
+        project = (self.home / "project").resolve()
+        project.mkdir()
+        agent_home = self.home / "agent-home"
+        sessions = agent_home / ".claude" / "sessions"
+        sessions.mkdir(parents=True)
+        session_id = "11111111-2222-3333-4444-555555555555"
+        # Every process answers as uid 4242, whose home is agent_home.
+        fake_bin = self.home / "bin"
+        fake_bin.mkdir()
+        (fake_bin / "ps").write_text(
+            '#!/bin/sh\n[ "$1 $2" = "-o uid=" ] && { echo 4242; exit 0; }\nexec /bin/ps "$@"\n'
+        )
+        (fake_bin / "getent").write_text(
+            f'#!/bin/sh\n[ "$1 $2" = "passwd 4242" ] && echo "agent:x:4242:4242::{agent_home}:/bin/bash"\n'
+        )
+        for name in ("ps", "getent"):
+            (fake_bin / name).chmod(0o755)
+        fake_claude = self.home / "fake-claude"
+        fake_claude.write_text(
+            f"cd {project}\n"
+            f"printf '{{\"pid\":%s,\"sessionId\":\"{session_id}\",\"cwd\":\"{project}\"}}'"
+            f" $$ > {sessions}/$$.json\n"
+            "exec -a claude tail -f /dev/null\n"
+        )
+        self.run_cmd(["tmux", "new-session", "-d", "-s", "mbx-a", "-c", str(self.home)])
+        self.run_cmd(["tmux", "send-keys", "-t", "mbx-a", f"bash {fake_claude}", "Enter"])
+        self.wait_for(lambda: any(sessions.glob("*.json")))
+        time.sleep(0.3)
+        env_path = f"{fake_bin}{os.pathsep}{os.environ['PATH']}"
+        result = self.run_cmd(["env", f"PATH={env_path}", str(MBX), "save"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        snapshot = (self.state / "mobailmux" / "slots.tsv").read_text()
+        self.assertEqual(snapshot, f"a\t{project}\tmbx agent claude --resume {session_id}\n")
+
+
 if __name__ == "__main__":
     unittest.main()

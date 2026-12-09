@@ -212,6 +212,8 @@ mbx config --format json     # all of them, for scripts
 | `quiet`      | seconds, 1 or more         | `5`      | `MBX_QUIET_SECONDS` |
 | `save`       | seconds, 1 or more         | `30`     | `MBX_SAVE_SECONDS`  |
 | `ssh-terminal` | `auto`, `xterm-256color` | `auto` | `MBX_SSH_TERMINAL` |
+| `agent-user` | `none`, an account name | `none` | `MBX_AGENT_USER` |
+| `agent-root` | an absolute folder | `/srv/agents` | `MBX_AGENT_ROOT` |
 
 They live in `~/.config/mobailmux/config` (or `$XDG_CONFIG_HOME/mobailmux/config`)
 as `setting=value` lines, which you can also edit by hand. mbx reads the file,
@@ -236,6 +238,33 @@ Detach with `Ctrl-b d`, then run `mbx ui` again. The slots keep running.
 The setting applies to new outer SSH attachments (`mbx ui` and `mbx r`);
 it does not change an attached client, a local console, or nested tmux.
 `mbx config ssh-terminal --reset` restores the terminal type sent by the app.
+
+## Agents in an Account of Their Own
+
+An agent can run as another account than yours, so it never reads your home,
+keys or logins. Make the account and share your folders with it first (for
+example with `lmice agents account setup`, which bind-mounts your checkouts
+under `/srv/agents`), then:
+
+```bash
+mbx config agent-user lmagent
+cd ~/Documents/github/site
+mbx agent claude          # or: mbx agent codex, with any of their flags
+```
+
+`mbx agent` runs the program as that account (`sudo -u lmagent -H`, which
+resets the environment and logs the call), in the same folder as the account
+sees it under `agent-root`: a bind mount of your folder is the same folder
+(`test -ef`), so `~/Documents/github/site` becomes `/srv/agents/github/site`
+without a list of paths. A folder it does not reach is refused. The terminal,
+its tmux server and its shell stay yours; the account has its own home, logins
+and tmux server. With `agent-user` at `none`, `mbx agent claude` just runs
+`claude`.
+
+`mbx who`, `mbx log` and the snapshot read such an agent's sessions from that
+account's home (yours must be allowed to read its `.claude` and `.codex`
+session folders), and a restore types `mbx agent claude --resume <id>`, so it
+comes back as the same account.
 
 ## For AI Agents
 

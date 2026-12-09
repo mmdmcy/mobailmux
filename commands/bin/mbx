@@ -19,6 +19,7 @@ Usage:
   mbx log <a-j> [-n N] [--format json]
   mbx peek <a-j> [-n N] [--format json]
   mbx config [setting [value | --reset]] [--format json]
+  mbx agent <program> [args...]
   mbx help
 
 Commands:
@@ -32,9 +33,15 @@ Commands:
   restore     After a reboot, bring saved terminals back (mbx ui does this too).
   config      Show the settings, or change one: layout (auto, side or top),
               tab-label (folder or program), tabs-below, width, quiet, save,
-              ssh-terminal (auto or xterm-256color; next SSH attachment).
+              ssh-terminal (auto or xterm-256color; next SSH attachment),
+              agent-user (none or an account), agent-root (a folder).
               They live in ~/.config/mobailmux/config; an open mbx ui
               follows layout changes at once.
+  agent       Run an agent (claude, codex, ...) in this terminal. With
+              agent-user set, it runs as that account, in the same folder
+              as that account sees it under agent-root (a bind mount);
+              the terminal and its shell stay yours. Without, it just
+              runs the program.
 
 For AI agents (read-only; who and log need jq):
   who         What runs in each terminal: program, state, the Claude Code
@@ -56,6 +63,8 @@ Examples:
   mbx who --format json
   mbx log b -n 5
   mbx config layout top
+  mbx config agent-user lmagent
+  mbx agent claude
 
 New terminals start in your home directory. Detach with Ctrl-b d.
 Close a terminal by quitting its program and typing exit, or with mbx stop.
@@ -246,7 +255,7 @@ print_status() {
 # shell or a test. An open `mbx ui` keeps its settings in its own tmux options,
 # set when it opens and again by `mbx config`.
 
-SETTINGS=(layout tab-label tabs-below width quiet save ssh-terminal)
+SETTINGS=(layout tab-label tabs-below width quiet save ssh-terminal agent-user agent-root)
 
 # Fills setting_row: environment variable, default, allowed values, meaning.
 setting_info() {
@@ -265,6 +274,10 @@ setting_info() {
       "silence before a slot counts as quiet (yellow dot turns green)") ;;
     save) setting_row=(MBX_SAVE_SECONDS 30 "a number of seconds, 1 or more"
       "how often the slots are saved for after a reboot") ;;
+    agent-user) setting_row=(MBX_AGENT_USER none "none or an account name"
+      "mbx agent runs agents as this account (sudo -u); none runs them as you") ;;
+    agent-root) setting_row=(MBX_AGENT_ROOT /srv/agents "an absolute folder"
+      "where the agent-user sees your folders (bind mounts of them)") ;;
     *) return 1 ;;
   esac
 }
@@ -275,6 +288,8 @@ setting_valid() {
     layout) [[ "$2" =~ ^(auto|side|top)$ ]] ;;
     tab-label) [[ "$2" =~ ^(folder|program)$ ]] ;;
     width) [[ "$2" =~ ^[0-9]{1,4}$ ]] && (( 10#$2 >= 8 )) ;;
+    agent-user) [[ "$2" == none || "$2" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] ;;
+    agent-root) [[ "$2" =~ ^/[A-Za-z0-9._/-]*$ && "$2" != *..* ]] ;;
     *) [[ "$2" =~ ^[1-9][0-9]{0,5}$ ]] ;;
   esac
 }
@@ -592,7 +607,7 @@ agent_flags() {
 # Print "pid<TAB>args" for the first claude/codex process under a pane.
 pane_agent() {
   local parent="$1" table="$2" depth pid args next
-  for depth in 1 2 3; do
+  for depth in 1 2 3 4; do
     next=""
     # awk picks the children: a bash loop over every process is slow.
     while read -r pid _ args; do
@@ -608,12 +623,34 @@ pane_agent() {
   return 1
 }
 
+# The home of the account a process runs as when it is not yours (an
+# agent mbx agent started as agent-user), else nothing.
+pid_home() {
+  local uid
+  [[ "$1" =~ ^[0-9]+$ ]] || return 0
+  uid="$(ps -o uid= -p "$1" 2>/dev/null | tr -d ' ')"
+  [[ -n "$uid" && "$uid" != "$(id -u)" ]] || return 0
+  getent passwd "$uid" 2>/dev/null | cut -d: -f6
+}
+
+# An agent's own folders: agent_home (set from pid_home) when it runs as
+# another account, else yours.
+agent_home=""
+
 claude_home() {
-  printf '%s\n' "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+  if [[ -n "$agent_home" ]]; then
+    printf '%s/.claude\n' "$agent_home"
+  else
+    printf '%s\n' "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+  fi
 }
 
 codex_home() {
-  printf '%s\n' "${CODEX_HOME:-$HOME/.codex}"
+  if [[ -n "$agent_home" ]]; then
+    printf '%s/.codex\n' "$agent_home"
+  else
+    printf '%s\n' "${CODEX_HOME:-$HOME/.codex}"
+  fi
 }
 
 # A Codex thread's rollout file, its transcript.
@@ -661,6 +698,7 @@ scan_slots() {
       args="${line#*$'\t'}"
       agent="$(agent_name "$args")"
       id="$(uuid_in "$args")"
+      agent_home="$(pid_home "$pid")"
       if [[ "$agent" == claude ]]; then
         json="$(claude_home)/sessions/$pid.json"
         if [[ -f "$json" ]]; then
@@ -693,6 +731,7 @@ scan_slots() {
   while IFS=$'\t' read -r slot path agent pid id args; do
     [[ -n "$slot" ]] || continue
     if [[ "$agent" == codex ]]; then
+      agent_home="$(pid_home "$pid")"
       [[ "$id" == - && -n "$leftover" && "$slot " == "$open_codex" ]] && id="$leftover"
       if [[ "$id" != - ]]; then
         dir="$(codex_thread_dir "$id")"
@@ -701,6 +740,7 @@ scan_slots() {
     fi
     printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$slot" "$path" "$agent" "$pid" "$id" "$args"
   done <<<"$rows"
+  agent_home=""
 }
 
 save_snapshot() {
@@ -718,6 +758,7 @@ save_snapshot() {
         ;;
       *) cmd="" ;;
     esac
+    [[ -n "$cmd" && -n "$(pid_home "$pid")" ]] && cmd="mbx agent $cmd"
     rows+="$slot"$'\t'"$path"$'\t'"$cmd"$'\n'
   done < <(scan_slots)
 
@@ -793,6 +834,49 @@ saver_loop() {
   [[ "$(tmux show-options -gqv @mbx_saver_pid 2>/dev/null)" == "$$" ]] \
     && tmux set-option -gu @mbx_saver_pid 2>/dev/null
   return 0
+}
+
+# --- Agents as another account ---------------------------------------------
+# With agent-user set, `mbx agent PROGRAM` runs the agent as that account
+# (sudo -u, which resets the environment and logs the call), in the folder
+# it sees under agent-root: a bind mount of your folder is the same folder
+# (test -ef), so the path is found without a list. The terminal, its tmux
+# server and its shell stay yours; the account has its own home, logins
+# and tmux server, and never reaches yours.
+
+# The folder under agent-root that is $1, or nothing.
+agent_dir() {
+  local here="$1" root up rest="" share
+  root="$(setting agent-root)"
+  if [[ "$here" == "$root" || "$here" == "$root"/* ]]; then
+    printf '%s\n' "$here"
+    return 0
+  fi
+  up="$here"
+  while [[ -n "$up" && "$up" != / ]]; do
+    for share in "$root"/*/; do
+      share="${share%/}"
+      if [[ -d "$share" && "$share" -ef "$up" ]]; then
+        printf '%s%s\n' "$share" "$rest"
+        return 0
+      fi
+    done
+    rest="/${up##*/}$rest"
+    up="${up%/*}"
+  done
+  return 1
+}
+
+agent_command() {
+  local user dir
+  (( $# )) || die "agent needs a program, for example: mbx agent claude"
+  user="$(setting agent-user)"
+  [[ "$user" != none ]] || exec "$@"
+  dir="$(agent_dir "$PWD")" \
+    || die "$PWD is not shared with $user: cd into a folder it reaches under $(setting agent-root)"
+  exec sudo -u "$user" -H -- bash -lc \
+    'cd -- "$1" || exit 1; shift; export XDG_RUNTIME_DIR="/run/user/$(id -u)"; exec "$@"' \
+    mbx-agent "$dir" "$@"
 }
 
 # --- Sidebar UI -------------------------------------------------------------
@@ -1373,8 +1457,10 @@ agents_who() {
     line="$(grep -m 1 "^$(session_name "$slot")"$'\t' <<<"$panes" || true)"
     IFS=$'\t' read -r _ command dead activity attached <<<"$line"
     read -r signal silent <<<"$(activity_signal "$command" "$dead" "$activity" "$now" "$threshold")"
+    agent_home="$(pid_home "$pid")"
     { read -r session; read -r title; read -r prompt; read -r file; } \
       < <(agent_info "$agent" "$pid" "$id")
+    agent_home=""
     objects+="$(jq -c -n --arg slot "$slot" --arg me "$me" --arg program "$command" \
       --arg signal "$signal" --arg silent "$silent" --arg attached "$attached" \
       --arg folder "$path" --arg agent "$agent" --arg pid "$pid" --arg id "$id" \
@@ -1427,6 +1513,7 @@ agent_log() {
   row="$(scan_slots | grep -m 1 "^$slot"$'\t' || true)"
   [[ -n "$row" ]] || die "terminal $slot is empty (see mbx who)"
   IFS=$'\t' read -r _ _ agent pid id _ <<<"$row"
+  agent_home="$(pid_home "$pid")"
   [[ "$agent" != - ]] \
     || die "terminal $slot runs no Claude Code or Codex session; mbx peek $slot shows its screen"
   [[ "$id" != - ]] \
@@ -1499,6 +1586,7 @@ main() {
       restore_snapshot
       ;;
     config) shift; config_command "$@" ;;
+    agent) shift; agent_command "$@" ;;
     __saver) saver_loop ;;
     __ui-view) ui_view "$2" ;;
     __ui-sidebar) ui_sidebar "$2" ;;
