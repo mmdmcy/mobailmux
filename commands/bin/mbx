@@ -135,8 +135,10 @@ clipboard_command() {
 # terminals that support it (Apple's Terminal does not). Send both to the
 # system clipboard directly; without one, still pass OSC 52 outward.
 enable_clipboard() {
-  local copy
+  local copy said
   tmux set-option -s set-clipboard on
+  said="$(printf '%q' "$(self_path)") __copied '#{socket_path}' >/dev/null 2>&1 || true"
+  copy_feedback "$said"
   copy="$(clipboard_command)"
   [[ -n "$copy" ]] || return 0
   # Best effort: the host clipboard is a bonus (a client over SSH gets the
@@ -144,7 +146,31 @@ enable_clipboard() {
   # the person has to dismiss, so output is dropped and the exit code ignored.
   tmux set-option -s copy-command "$copy >/dev/null 2>&1 || true"
   tmux set-hook -g pane-set-clipboard \
-    "run-shell -b \"tmux -S '#{socket_path}' save-buffer - 2>/dev/null | $copy >/dev/null 2>&1 || true\""
+    "run-shell -b \"tmux -S '#{socket_path}' save-buffer - 2>/dev/null | $copy >/dev/null 2>&1 || true; $said\""
+}
+
+# A mouse highlight vanishes when it is copied on release, which looked like
+# nothing happened; every copy now says "Copied 42 characters" for two
+# seconds. Ctrl+C copies a highlight while one is shown (outside a highlight
+# it still interrupts the program). The terminal's own Ctrl+Shift+C never
+# sees tmux's highlight: Shift+drag makes the terminal's own selection.
+copy_feedback() {
+  local table
+  for table in copy-mode copy-mode-vi; do
+    tmux bind-key -T "$table" MouseDragEnd1Pane send-keys -X copy-pipe-and-cancel '\;' run-shell -b "$1"
+    tmux bind-key -T "$table" C-c send-keys -X copy-pipe-and-cancel '\;' run-shell -b "$1"
+  done
+}
+
+# mbx __copied SOCKET: the message a copy shows (run by tmux, not a person).
+# It never fails and says nothing when nothing was copied: tmux shows a
+# failed run-shell over the pane.
+copied_message() {
+  local text n
+  text="$(tmux -S "$1" show-buffer 2>/dev/null)" || return 0
+  n="${#text}"
+  (( n > 0 )) || return 0
+  tmux -S "$1" display-message -d 2000 "Copied $n characters" >/dev/null 2>&1 || true
 }
 
 create_slot() {
@@ -1478,6 +1504,7 @@ main() {
     __ui-sidebar) ui_sidebar "$2" ;;
     __ui-click) ui_click "$2" "$3" "${4:-}" ;;
     __ui-layout) ui_layout "$2" ;;
+    __copied) copied_message "$2" ;;
     r|resume)
       [[ $# -eq 2 ]] || die "resume needs exactly one slot"
       slot="$(require_slot "$2")"

@@ -78,7 +78,7 @@ case "${1:-}" in
     directory="$(session_dir "$target")"
     rm -rf -- "$directory"
     ;;
-  set-option|set-hook|attach-session|switch-client|show-options|run-shell)
+  set-option|set-hook|bind-key|attach-session|switch-client|show-options|run-shell)
     ;;
   *)
     printf 'unexpected tmux command: %s\n' "$*" >&2
@@ -209,7 +209,8 @@ class MbxCliTest(unittest.TestCase):
         )
         self.assertIn("set-option -t mbx-a mouse on", log)
         self.assertIn("attach-session -t mbx-a", log)
-        self.assertNotIn("send-keys", log)
+        # Nothing is typed into the shell (a key binding may name send-keys).
+        self.assertNotRegex(log, r"(?m)^send-keys")
         self.assertNotIn("clear", log)
 
     def test_resume_existing_terminal_only_attaches(self) -> None:
@@ -226,6 +227,14 @@ class MbxCliTest(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("set-option -s set-clipboard on", log)
+        # Every copy says so: a mouse release and Ctrl+C in a highlight copy,
+        # then show "Copied N characters" (mbx __copied).
+        for table in ("copy-mode", "copy-mode-vi"):
+            for key in ("MouseDragEnd1Pane", "C-c"):
+                self.assertRegex(
+                    log,
+                    rf"bind-key -T {table} {key} send-keys -X copy-pipe-and-cancel \\; run-shell -b \S*mbx __copied",
+                )
         if shutil.which("pbcopy"):
             self.assertIn("set-option -s copy-command pbcopy", log)
             self.assertIn("set-hook -g pane-set-clipboard", log)
