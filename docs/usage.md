@@ -1,0 +1,116 @@
+# Usage
+
+This page lists every command and the sidebar. Settings are in [settings.md](settings.md); status and activity in [status.md](status.md); agents in [agents.md](agents.md).
+
+## Commands
+
+
+```bash
+mbx ui         # sidebar of all terminals; tap one to switch
+mbx r a        # create terminal a, or return to it
+mbx r b        # create terminal b, or return to it
+mbx check      # estimate which commands are working or quiet
+mbx check b    # check terminal b
+mbx status     # inspect all ten terminals from outside tmux
+mbx status b   # inspect terminal b
+mbx stop a     # stop terminal a
+mbx stop all   # stop every Mobailmux terminal
+mbx save       # save now (it also saves every 30s in the background)
+mbx restore    # bring them back after a reboot (mbx ui does this itself)
+mbx who        # which agent runs in each terminal, and what it works on
+mbx log b      # the recent conversation of the agent in terminal b
+mbx peek b     # what terminal b shows right now, as text
+mbx config     # show the settings; mbx config layout top changes one
+```
+
+A new slot starts as an untouched shell in your home directory. From there,
+`cd` wherever you want and run whatever you want. Mobailmux does not type a
+command, launch a harness, clear the screen, change an existing slot's working
+directory, or restart a process.
+
+To close a terminal, quit what runs in it and type `exit` at its shell, or use
+`mbx stop a`. Detach without stopping your work with `Ctrl-b d`. Running `mbx r a` later
+returns to exactly the terminal you left.
+
+Mouse support is enabled for each Mobailmux slot, including existing slots when
+you resume them. Use the mouse wheel or a touchpad to scroll through tmux
+history; press `q` or `Esc` to leave scrollback mode.
+
+## Sidebar UI
+
+
+`mbx ui` shows every running slot in a narrow sidebar, with the selected slot
+beside it, all inside your current terminal. It needs nothing beyond tmux, so it
+works the same over SSH from a phone as on the desktop.
+
+```text
+ MOBAILMUX      │alice@laptop ~/projects/site %
+                │
+ a ○ zsh        │
+   ~            │
+ b ● pi         │
+   site         │
+                │
+ + new          │
+```
+
+On a window narrower than 80 columns, such as a phone in portrait over SSH,
+the sidebar becomes one row of tabs above the slot, so the slot keeps the full
+width. Each tab shows the slot, its signal, and its folder; folder names
+shrink evenly until every tab fits.
+
+```text
+ a○ ~  b● site  c● api  +
+──────────────────────────
+alice@laptop ~/projects/site %
+```
+
+Turning the phone sideways switches to the sidebar and back. To keep one
+layout, run `mbx config layout side` or `mbx config layout top`; to show the
+program instead of the folder, `mbx config tab-label program` (see
+[Settings](#settings)).
+
+- Tap or click a slot to show it. `+ new` (or `+` on the tab row) creates the
+  next empty slot.
+- `○` shell prompt, `●` yellow working, `●` green quiet, `✕` exited — the same
+  signals as `mbx check`.
+- Keys, `Ctrl-b`, scrolling, and `mbx r <slot>` all work normally inside the
+  shown slot.
+- `Ctrl-b d` closes the UI. Your slots keep running.
+- To close a slot for good, quit what runs in it (for example `/exit` in
+  Claude Code or Codex), then type `exit` at the shell. The UI moves on to
+  another slot, and the slot will not come back after a reboot.
+
+Copying works with the mouse: highlight text and it lands in the system
+clipboard (`pbcopy` on macOS, `wl-copy` or `xclip` on Linux), and so do copies
+made by apps inside a slot, such as Claude Code's. mbx sets tmux's
+`copy-command` and a `pane-set-clipboard` hook for this, because Apple's
+Terminal ignores the OSC 52 copy sequence those apps send. With no clipboard
+tool on the device (for example over SSH), copies are passed outward as OSC 52
+for terminals that support it.
+
+The UI is a throwaway tmux session that only views your slots, so each device
+can open its own. `mbx config width 20` changes the sidebar width (default 16).
+
+## Surviving a reboot
+
+
+tmux sessions cannot survive a shutdown, so Mobailmux remembers them instead.
+A small background job inside the tmux server saves a snapshot every 30
+seconds while any slot exists, whether or not you are attached; `mbx save`
+saves immediately. The job starts with `mbx r`, `mbx ui`, `mbx save`, or
+`mbx restore`, and ends with the tmux server. `mbx config save 60` changes
+the interval. After a reboot, the first `mbx ui` (or `mbx restore`) recreates every
+saved slot in its directory and types the command that resumes its agent:
+
+- Claude Code: `claude --resume <session id>`, read from the running CLI's
+  `~/.claude/sessions/<pid>.json`.
+- Codex: `codex resume <thread id>` in the thread's own directory, from the
+  command line or the thread lock no other slot claimed; otherwise the
+  `codex resume` picker.
+- Anything else: a plain shell in the same directory.
+
+Permission and model flags such as `--dangerously-skip-permissions` or
+`--model` carry over; prompts are never replayed. The snapshot is a plain
+tab-separated file at `~/.local/state/mobailmux/slots.tsv` that you can edit.
+`mbx stop` removes stopped slots from it, so they do not come back.
