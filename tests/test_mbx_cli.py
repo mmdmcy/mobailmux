@@ -696,6 +696,15 @@ class MbxSnapshotTmuxTest(unittest.TestCase):
             time.sleep(0.1)
         self.fail("timed out")
 
+    def test_save_from_minimal_shell_keeps_slot_directory(self) -> None:
+        project = self.home / "sample folder"
+        project.mkdir()
+        self.run_cmd(["tmux", "new-session", "-d", "-s", "mbx-a",
+                      "-c", str(project)])
+        self.run_cmd(["env", "LC_ALL=C", "LANG=C", str(MBX), "save"])
+        row = (self.state / "mobailmux" / "slots.tsv").read_text()
+        self.assertEqual(row, f"a\t{project.resolve()}\t\n")
+
     def test_snapshot_keeps_codex_scope_and_ignores_flags_in_prompt(self) -> None:
         project = self.home / "project"
         project.mkdir()
@@ -1131,6 +1140,7 @@ class MbxAgentUserSnapshotTest(MbxSnapshotTmuxTest):
     test_save_records_claude_session_and_restore_types_it = None
     test_restore_never_resumes_an_agent_in_a_fallback_directory = None
     test_snapshot_keeps_codex_scope_and_ignores_flags_in_prompt = None
+    test_save_from_minimal_shell_keeps_slot_directory = None
 
     def test_an_agent_of_another_account_is_saved_with_mbx_agent(self) -> None:
         project = (self.home / "project").resolve()
