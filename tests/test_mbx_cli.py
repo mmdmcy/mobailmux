@@ -501,6 +501,10 @@ class MbxUiTmuxTest(unittest.TestCase):
         self.tmux(self.outer, "new-session", "-d", "-s", "harness",
                   "-x", "52", "-y", "44", command)
         self.wait_for(lambda: "b" in self.ui_option("@mbx_cols"))
+        # The sidebar can draw before the outer SSH client attaches.
+        self.wait_for(lambda: "mbx-ui-" in self.tmux(
+            self.inner, "list-clients", "-F", "#{client_session}"
+        ).stdout)
         clients = self.tmux(self.inner, "list-clients", "-F",
                             "#{client_session} #{client_termname}").stdout
         self.assertRegex(clients, r"mbx-ui-\d+ xterm-256color")
@@ -691,6 +695,41 @@ class MbxSnapshotTmuxTest(unittest.TestCase):
                 return
             time.sleep(0.1)
         self.fail("timed out")
+
+    def test_snapshot_keeps_codex_scope_and_ignores_flags_in_prompt(self) -> None:
+        project = self.home / "project"
+        project.mkdir()
+        # A harmless process whose argv looks like Codex to the slot scanner.
+        (self.home / "codex.py").write_text(
+            "import time\nopen('ready', 'w').close()\ntime.sleep(600)\n"
+        )
+        fake = self.home / "codex"
+        fake.write_text(
+            "#!/bin/bash\n"
+            "exec -a node python3 \"$HOME/codex.py\" --profile project "
+            "--sandbox workspace-write -a never 'explain --yolo'\n"
+        )
+        fake.chmod(0o700)
+        self.run_cmd(["tmux", "new-session", "-d", "-s", "mbx-a",
+                      "-c", str(project)])
+        self.run_cmd(["tmux", "send-keys", "-t", "mbx-a", str(fake), "Enter"])
+        self.wait_for(lambda: (project / "ready").exists())
+        self.run_cmd([str(MBX), "save"])
+        row = (self.state / "mobailmux" / "slots.tsv").read_text()
+        self.assertIn("codex --profile project --sandbox workspace-write -a never resume", row)
+        self.assertNotIn("--yolo", row)
+
+    def test_restore_never_resumes_an_agent_in_a_fallback_directory(self) -> None:
+        snapshot = self.state / "mobailmux" / "slots.tsv"
+        snapshot.parent.mkdir(parents=True)
+        project = self.home / "removed project"
+        snapshot.write_text(f"a\t{project}\tcodex --profile project resume\n")
+        result = self.run_cmd([str(MBX), "restore"])
+        self.assertIn("Skipped", result.stdout)
+        self.assertNotEqual(self.run_cmd(
+            ["tmux", "has-session", "-t", "=mbx-a"], check=False
+        ).returncode, 0)
+        self.assertIn(str(project), snapshot.read_text())
 
     def test_save_records_claude_session_and_restore_types_it(self) -> None:
         project = (self.home / "project").resolve()
@@ -1090,6 +1129,8 @@ class MbxAgentUserSnapshotTest(MbxSnapshotTmuxTest):
 
     # The parent's own test runs once, in the parent.
     test_save_records_claude_session_and_restore_types_it = None
+    test_restore_never_resumes_an_agent_in_a_fallback_directory = None
+    test_snapshot_keeps_codex_scope_and_ignores_flags_in_prompt = None
 
     def test_an_agent_of_another_account_is_saved_with_mbx_agent(self) -> None:
         project = (self.home / "project").resolve()

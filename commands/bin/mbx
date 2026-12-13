@@ -583,8 +583,17 @@ agent_name() {
 
 # Flags worth carrying over to the resumed agent. Prompts are never replayed.
 agent_flags() {
-  local agent="$1" args="$2" word take_next="" out=()
-  for word in $args; do
+  local agent="$1" args="$2" pid="$3" word take_next="" out=() words=() start=1
+  # Preserve argument boundaries where possible. A prompt can mention a
+  # permission flag without enabling it. Never expand globs in process text.
+  if [[ -r "/proc/$pid/cmdline" ]]; then
+    while IFS= read -r -d '' word; do words+=("$word"); done < "/proc/$pid/cmdline"
+  else
+    read -r -a words <<<"$args"
+  fi
+  (( ${#words[@]} )) || return 0
+  case "${words[0]##*/}" in node|bun) start=2 ;; esac
+  for word in "${words[@]:start}"; do
     if [[ -n "$take_next" ]]; then
       out+=("$word")
       take_next=""
@@ -594,9 +603,13 @@ agent_flags() {
       claude:--dangerously-skip-permissions|codex:--dangerously-bypass-approvals-and-sandbox|\
       codex:--yolo|codex:--full-auto|codex:--no-alt-screen|codex:--search)
         out+=("$word") ;;
+      codex:--sandbox=*|codex:--ask-for-approval=*|codex:--profile=*)
+        out+=("$word") ;;
+      codex:--sandbox|codex:-s|codex:--ask-for-approval|codex:-a|\
       claude:--model|claude:--permission-mode|codex:--model|codex:-m|codex:--profile|codex:-p)
         out+=("$word")
         take_next=1 ;;
+      *) break ;;
     esac
   done
   [[ -n "$take_next" ]] && unset 'out[${#out[@]}-1]'
@@ -607,7 +620,7 @@ agent_flags() {
 # Print "pid<TAB>args" for the first claude/codex process under a pane.
 pane_agent() {
   local parent="$1" table="$2" depth pid args next
-  for depth in 1 2 3 4; do
+  for ((depth=0; depth<4; depth++)); do
     next=""
     # awk picks the children: a bash loop over every process is slow.
     while read -r pid _ args; do
@@ -735,7 +748,7 @@ scan_slots() {
       [[ "$id" == - && -n "$leftover" && "$slot " == "$open_codex" ]] && id="$leftover"
       if [[ "$id" != - ]]; then
         dir="$(codex_thread_dir "$id")"
-        [[ -n "$dir" && -d "$dir" ]] && path="$dir"
+        [[ -n "$dir" ]] && path="$dir"
       fi
     fi
     printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$slot" "$path" "$agent" "$pid" "$id" "$args"
@@ -749,11 +762,11 @@ save_snapshot() {
   while IFS=$'\t' read -r slot path agent pid id args; do
     case "$agent" in
       claude)
-        cmd="claude$(agent_flags claude "$args")"
+        cmd="claude$(agent_flags claude "$args" "$pid")"
         if [[ "$id" == - ]]; then cmd+=" --continue"; else cmd+=" --resume $id"; fi
         ;;
       codex)
-        cmd="codex$(agent_flags codex "$args") resume"
+        cmd="codex$(agent_flags codex "$args" "$pid") resume"
         [[ "$id" == - ]] || cmd+=" $id"
         ;;
       *) cmd="" ;;
@@ -788,25 +801,37 @@ any_slot_running() {
 }
 
 restore_snapshot() {
-  local file slot path cmd session count=0
+  local file slot path cmd session actual count=0 skipped=0
   file="$(snapshot_file)"
   [[ -s "$file" ]] || { printf 'Nothing to restore.\n'; return 0; }
   while IFS=$'\t' read -r slot path cmd; do
     [[ "$slot" =~ ^[a-j]$ ]] || continue
     session="$(session_name "$slot")"
     tmux has-session -t "=$session" 2>/dev/null && continue
+    if [[ -n "$cmd" && ( "$path" != /* || ! -d "$path" || ! -x "$path" ) ]]; then
+      printf 'Skipped terminal %s because its working directory is unavailable.\n' "$slot"
+      skipped=1
+      continue
+    fi
     [[ -d "$path" ]] || path="$HOME"
     tmux new-session -d -s "$session" -n "$slot" -c "$path"
     enable_mouse "$session"
     if [[ -n "$cmd" ]]; then
+      # tmux can fall back to another directory if chdir fails.
+      actual="$(tmux display-message -p -t "=$session:" '#{pane_current_path}')"
+      if [[ ! "$actual" -ef "$path" ]]; then
+        printf 'Skipped the command in terminal %s because its directory changed.\n' "$slot"
+        skipped=1
+        continue
+      fi
       tmux send-keys -t "=$session:" -l "$cmd"
       tmux send-keys -t "=$session:" Enter
     fi
     count=$((count + 1))
     printf 'Restored terminal %s in %s%s\n' "$slot" "$path" "${cmd:+: $cmd}"
   done < "$file"
-  (( count )) || printf 'All saved terminals are already running.\n'
-  ensure_saver
+  (( count || skipped )) || printf 'All saved terminals are already running.\n'
+  if (( count )) || any_slot_running; then ensure_saver; fi
 }
 
 # A background job inside the tmux server keeps the snapshot current, attached
@@ -932,7 +957,7 @@ ui_layout() {
 ui_redraw() {
   local pid
   pid="$(tmux show-options -pqv -t "$(ui_get "$1" @mbx_sidebar_pane)" @mbx_pid 2>/dev/null || true)"
-  [[ "$pid" =~ ^[0-9]+$ ]] && kill -USR1 "$pid" 2>/dev/null || true
+  if [[ "$pid" =~ ^[0-9]+$ ]]; then kill -USR1 "$pid" 2>/dev/null || true; fi
 }
 
 first_slot() {

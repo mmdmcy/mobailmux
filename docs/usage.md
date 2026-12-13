@@ -110,7 +110,12 @@ saved slot in its directory and types the command that resumes its agent:
   `codex resume` picker.
 - Anything else: a plain shell in the same directory.
 
-Permission and model flags such as `--dangerously-skip-permissions` or
-`--model` carry over; prompts are never replayed. The snapshot is a plain
+If the saved directory is unavailable, Mobailmux skips the agent. A plain
+shell without a saved command can still open in your home directory.
+
+Put the Codex profile, sandbox and approval flags before the prompt or
+subcommand so the snapshot can preserve them. An explicit sandbox bypass
+also carries over. Mobailmux stops collecting flags at the first unrecognized
+argument. It does not replay the prompt. The snapshot is a plain
 tab-separated file at `~/.local/state/mobailmux/slots.tsv` that you can edit.
 `mbx stop` removes stopped slots from it, so they do not come back.

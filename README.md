@@ -21,10 +21,10 @@ A terminal is a plain shell. Mobailmux never types a command, starts a program o
 |----------------------------------------------------|-------|-------|
 | `bash -n commands/bin/mbx`                         | Y     | N     |
 | `mbx --help`                                       | Y     | N     |
-| `python3 -m unittest discover -s tests`            | N     | N     |
-| `shellcheck commands/bin/mbx commands/install.sh`  | N     | N     |
+| `python3 -m unittest discover -s tests`            | Y     | N     |
+| `shellcheck commands/bin/mbx commands/install.sh`  | Y     | N     |
 
-N: not run there, or not passing there. The unit tests run 35 cases on Linux: 34 pass, and `test_ssh_terminal_override_and_keyboard_resizes` fails on the tmux version here. shellcheck reports one warning (unused loop variable `depth`) and one note.
+N means the check has not been verified on that platform.
 
 
 ## Use
