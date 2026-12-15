@@ -684,22 +684,14 @@ codex_thread_dir() {
   head -n 1 "$file" | sed -n 's/.*"cwd":"\([^"]*\)".*/\1/p'
 }
 
-# Codex threads whose writer lock is currently held by a running Codex.
-held_codex_threads() {
-  local dir
-  dir="$(codex_home)/thread-writer-locks"
-  [[ -d "$dir" ]] && command -v lsof >/dev/null 2>&1 || return 0
-  lsof -Fn +d "$dir" 2>/dev/null | sed -n 's|^n.*/\([0-9a-f-]*\)\.lock$|\1|p' | sort -u
-}
-
 # One tab-separated line per running slot: slot, directory, agent (claude,
 # codex or -), the agent's pid, its session or thread id (or -), and its
 # command line. Claude Code's id and directory come from the CLI's own
-# sessions/<pid>.json; a Codex thread's from its command line, or else the one
-# held thread no other slot claimed, and it works in the thread's directory.
+# sessions/<pid>.json; a Codex thread's from its command line, and it works
+# in the thread's directory. Shared writer locks do not identify their client.
 scan_slots() {
   local table line slot session pane_pid path agent pid args id json
-  local rows="" claimed="" open_codex="" held leftover dir
+  local rows="" dir
   table="$(ps -A -o pid= -o ppid= -o command= 2>/dev/null || true)"
 
   while IFS=$'\t' read -r session pane_pid path; do
@@ -719,10 +711,6 @@ scan_slots() {
           [[ "$line" =~ \"sessionId\":\"([^\"]*)\" ]] && id="${BASH_REMATCH[1]}"
           [[ "$line" =~ \"cwd\":\"([^\"]*)\" ]] && path="${BASH_REMATCH[1]}"
         fi
-      elif [[ -n "$id" ]]; then
-        claimed+="$id "
-      else
-        open_codex+="$slot "
       fi
       [[ -n "$id" ]] || id=-
     fi
@@ -731,21 +719,10 @@ scan_slots() {
     '#{?#{&&:#{window_active},#{pane_active}},#{session_name},}	#{pane_pid}	#{pane_current_path}' \
     2>/dev/null || true)
 
-  # One Codex slot without an id: give it the one held thread nobody claimed.
-  leftover=""
-  if [[ "$open_codex" =~ ^[a-j]\ $ ]]; then
-    while read -r held; do
-      [[ -n "$held" && " $claimed" != *" $held "* ]] || continue
-      [[ -z "$leftover" ]] && leftover="$held" || leftover="many"
-    done < <(held_codex_threads)
-    [[ "$leftover" != many ]] || leftover=""
-  fi
-
   while IFS=$'\t' read -r slot path agent pid id args; do
     [[ -n "$slot" ]] || continue
     if [[ "$agent" == codex ]]; then
       agent_home="$(pid_home "$pid")"
-      [[ "$id" == - && -n "$leftover" && "$slot " == "$open_codex" ]] && id="$leftover"
       if [[ "$id" != - ]]; then
         dir="$(codex_thread_dir "$id")"
         [[ -n "$dir" ]] && path="$dir"

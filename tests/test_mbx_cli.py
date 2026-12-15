@@ -942,6 +942,22 @@ class MbxAgentsTmuxTest(unittest.TestCase):
         ).stdout)
         time.sleep(0.3)
 
+    def test_who_does_not_assign_an_unrelated_held_thread(self) -> None:
+        locks = self.home / ".codex" / "thread-writer-locks"
+        locks.mkdir(parents=True)
+        self.run_cmd(["tmux", "new-session", "-d", "-s", "mbx-a", "-c", str(self.home)])
+        self.run_cmd([
+            "tmux", "send-keys", "-t", "mbx-a",
+            "bash -c \"exec -a codex bash -c 'sleep 600; :'\"", "Enter",
+        ])
+        self.wait_for(lambda: any(
+            row.get("agent") == "codex" for row in json.loads(self.mbx("who", "--format", "json").stdout)
+        ))
+        with (locks / f"{self.codex_id}.lock").open("w"):
+            result = self.mbx("who", "a", "--format", "json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIsNone(json.loads(result.stdout)[0]["session_id"])
+
     def test_who_names_each_agent_and_what_it_works_on(self) -> None:
         self.start_agents()
         result = self.mbx("who", "--format", "json")

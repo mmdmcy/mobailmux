@@ -105,9 +105,8 @@ saved slot in its directory and types the command that resumes its agent:
 
 - Claude Code: `claude --resume <session id>`, read from the running CLI's
   `~/.claude/sessions/<pid>.json`.
-- Codex: `codex resume <thread id>` in the thread's own directory, from the
-  command line or the thread lock no other slot claimed; otherwise the
-  `codex resume` picker.
+- Codex: `codex resume <thread id>` in the thread's own directory when the
+  command line identifies the thread; otherwise the `codex resume` picker.
 - Anything else: a plain shell in the same directory.
 
 If the saved directory is unavailable, Mobailmux skips the agent. A plain
