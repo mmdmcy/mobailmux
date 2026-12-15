@@ -57,8 +57,12 @@ prompt that is waiting on screen.
   not from its user, and its answer comes back to you the same way.
 - Write a message that stands on its own: what you want and why, what you
   already know, and what you want sent back.
-- Codex and other programs have no message channel. Tell the user what you
-  would want said, and let them pass it on.
+- Codex and other programs have no native free-form message channel. The
+  lmice progress relay is opt-in: from the chosen Codex thread in the
+  configured project, run `lmice mcp slot share a` to share slot a. Send a
+  deliberate one-line reply on standard input to `lmice mcp slot reply REQUEST`.
+  Run `lmice mcp slot off` before switching threads. Nothing is shared
+  automatically.
 - Never type into another slot (`tmux send-keys`, or `mbx r` followed by
   typing). It would look as if the user typed it, and what a session is told
   is the user's call.
