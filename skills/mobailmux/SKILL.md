@@ -1,6 +1,6 @@
 ---
 name: mobailmux
-description: See, read and message the other AI agent sessions running in Mobailmux (mbx) terminals on this device - which Claude Code or Codex sessions are open, in which folder, what each one works on, its recent conversation and its screen. Use when asked what the other sessions, slots or terminals are doing, to check on, coordinate with or hand work to another session, or to send one a message.
+description: See, read and message the other AI agent sessions running in Mobailmux (mbx) terminals on this device - which Claude Code, Codex or Antigravity (agy) sessions are open, in which folder, what each one works on, its recent conversation and its screen. Use when asked what the other sessions, slots or terminals are doing, to check on, coordinate with or hand work to another session, or to send one a message.
 ---
 
 # Mobailmux for agents
@@ -28,8 +28,8 @@ d     done   bash     -        ~                -
   or `exited`.
 - NAME: the Claude Code session name, which is also its address for
   `SendMessage`.
-- DOING: the session's own title (from Claude Code, or the Codex thread
-  name), or else its last prompt.
+- DOING: the session's own title (from Claude Code, the Codex thread name,
+  or the first Antigravity prompt), or else its last prompt.
 - `mbx who --format json` adds the session id, transcript path, full last
   prompt, pid, and whether a person has the slot open (`attached`).
   `mbx who b` shows one slot.
@@ -37,10 +37,10 @@ d     done   bash     -        ~                -
 ## What a session is doing
 
 - `mbx log b` shows the last 20 entries of the conversation in slot b, read
-  from the agent's own transcript (Claude Code or Codex). Entries are the
-  user's prompts, messages from other sessions, the agent's replies, and the
-  tools it ran (`→ Bash: git status`, first line only). Use `-n 50` for more
-  entries, and `--format json` for full text and timestamps.
+  from the agent's own transcript (Claude Code, Codex, or Antigravity `agy`).
+  Entries are the user's prompts, messages from other sessions, the agent's
+  replies, and the tools it ran (`→ Bash: git status`, first line only). Use
+  `-n 50` for more entries, and `--format json` for full text and timestamps.
 - `mbx peek b` prints what the terminal shows right now, as plain text, for
   any program: Codex, a dev server, a shell. Use `-n 200` for the last 200
   lines including scrollback.

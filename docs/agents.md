@@ -13,7 +13,7 @@ example with a dedicated account and bind mounts of your checkouts under
 ```bash
 mbx config agent-user agent
 cd ~/projects/site
-mbx agent claude          # or: mbx agent codex, with any of their flags
+mbx agent claude          # or: mbx agent codex, mbx agent agy, with flags
 ```
 
 `mbx agent` runs the program as that account (`sudo -u agent -H`, which
@@ -26,9 +26,9 @@ and tmux server. With `agent-user` at `none`, `mbx agent claude` just runs
 `claude`.
 
 `mbx who`, `mbx log` and the snapshot read such an agent's sessions from that
-account's home (yours must be allowed to read its `.claude` and `.codex`
-session folders), and a restore types `mbx agent claude --resume <id>`, so it
-comes back as the same account.
+account's home (read access to its `.claude`, `.codex`, and
+`.gemini/antigravity-cli` session folders is required), and a restore types
+`mbx agent claude --resume <id>`, so it comes back as the same account.
 
 ## For AI Agents
 
@@ -45,15 +45,17 @@ d     done   bash     -        ~                -
 ```
 
 - `mbx who [slot] [--format json]` lists every running slot. `*` marks the
-  slot you run it from. STATE is Claude Code's own status (`busy`, `idle`,
+  slot it runs from. STATE is Claude Code's own status (`busy`, `idle`,
   ...) when the slot runs Claude Code. Otherwise it is the `mbx check`
   signal in lower case (`working`, `quiet`, `done`, `exited`). NAME is the
   Claude Code session name. DOING is the session's own title (Claude Code's
-  title, or the Codex thread name), or else its last prompt. JSON adds the
-  session id, transcript path, full last prompt, pid, and `attached`.
+  title, the Codex thread name, or the first Antigravity prompt), or else its
+  last prompt. JSON adds the session id, transcript path, full last prompt,
+  pid, and `attached`.
 - `mbx log <slot> [-n N] [--format json]` shows the last N entries (default
   20) of the conversation, read from the agent's own transcript: Claude
-  Code's `~/.claude/projects/*/<session>.jsonl` or Codex's rollout file.
+  Code's `~/.claude/projects/*/<session>.jsonl`, Codex's rollout file, or
+  Antigravity's `~/.gemini/antigravity-cli/brain/<session>/.system_generated/logs/transcript.jsonl`.
   It shows prompts, messages from other sessions, replies, and tool calls
   (first line in text, in full in JSON). It reads from the end of the file,
   so transcripts of hundreds of megabytes stay fast.

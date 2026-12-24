@@ -109,6 +109,10 @@ saved slot in its directory and types the command that resumes its agent:
   `~/.claude/sessions/<pid>.json`.
 - Codex: `codex resume <thread id>` in the thread's own directory when the
   command line identifies the thread; otherwise the `codex resume` picker.
+- Antigravity (`agy`): `agy --resume <session id>`, read from the running
+  process's open `~/.gemini/antigravity-cli/presence/<session id>.lock`
+  descriptor (or `agy` when no session ID is present). Preserved flags:
+  `--dangerously-skip-permissions`, `--yolo`, `--sandbox`, and `--model`.
 - Anything else: a plain shell in the same directory.
 
 If the saved directory is unavailable, Mobailmux skips the agent. A plain
