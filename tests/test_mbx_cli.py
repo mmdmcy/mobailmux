@@ -778,6 +778,55 @@ class MbxSnapshotTmuxTest(unittest.TestCase):
         ).returncode, 0)
         self.assertIn(str(project), snapshot.read_text())
 
+    def test_save_records_agy_session_and_flags(self) -> None:
+        project = (self.home / "project").resolve()
+        project.mkdir()
+        presence = self.home / ".gemini" / "antigravity-cli" / "presence"
+        presence.mkdir(parents=True)
+        session_id = "22222222-3333-4444-5555-666666666666"
+        lock = presence / f"{session_id}.lock"
+        fake_agy = self.home / "fake-agy"
+        fake_agy.write_text(
+            f"cd {project}\n"
+            f"exec 9>{lock}\n"
+            "exec -a agy tail -f /dev/null\n"
+        )
+        self.run_cmd(["tmux", "new-session", "-d", "-s", "mbx-a", "-c", str(project)])
+        self.run_cmd(["tmux", "send-keys", "-t", "mbx-a", f"bash {fake_agy}", "Enter"])
+        self.wait_for(lambda: lock.exists())
+        time.sleep(0.3)
+        result = self.run_cmd([str(MBX), "save"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        snapshot = (self.state / "mobailmux" / "slots.tsv").read_text()
+        self.assertEqual(snapshot, f"a\t{project}\tagy --resume {session_id}\n")
+
+        # Verify flag preservation and stopping at the first unrecognized argument.
+        flags = self.run_cmd([
+            "bash", "-c",
+            f'source <(sed \'/^main "\\$@"$/d\' {MBX!s}); '
+            'agent_flags agy "agy --dangerously-skip-permissions --yolo --sandbox --model demo-model prompt --extra" 999999',
+        ])
+        self.assertEqual(flags.returncode, 0, flags.stderr)
+        self.assertEqual(
+            flags.stdout,
+            " --dangerously-skip-permissions --yolo --sandbox --model demo-model",
+        )
+
+        # Without a presence lock or resume argument, emit plain agy.
+        self.run_cmd(["tmux", "kill-session", "-t", "mbx-a"])
+        no_lock = self.home / "fake-agy-nolock"
+        no_lock.write_text(f"cd {project}\nexec -a agy tail -f /dev/null\n")
+        self.run_cmd(["tmux", "new-session", "-d", "-s", "mbx-a", "-c", str(project)])
+        self.run_cmd(["tmux", "send-keys", "-t", "mbx-a", f"bash {no_lock}", "Enter"])
+        self.wait_for(lambda: "agy -f /dev/null" in self.run_cmd(
+            ["ps", "-A", "-o", "command="]
+        ).stdout)
+        time.sleep(0.3)
+        result = self.run_cmd([str(MBX), "save"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        snapshot = (self.state / "mobailmux" / "slots.tsv").read_text()
+        self.assertEqual(snapshot, f"a\t{project}\tagy\n")
+
     def test_save_records_claude_session_and_restore_types_it(self) -> None:
         project = (self.home / "project").resolve()
         project.mkdir()
@@ -852,6 +901,7 @@ class MbxAgentsTmuxTest(unittest.TestCase):
 
     claude_id = "11111111-2222-3333-4444-555555555555"
     codex_id = "01a0aaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee"
+    agy_id = "22222222-3333-4444-5555-666666666666"
 
     def setUp(self) -> None:
         self.server = tempfile.mkdtemp(prefix="mbxw", dir="/tmp")
@@ -868,7 +918,7 @@ class MbxAgentsTmuxTest(unittest.TestCase):
     def run_cmd(
         self, argv: list[str], check: bool = True
     ) -> subprocess.CompletedProcess[str]:
-        drop = {"TMUX", "TMUX_PANE", "CLAUDE_CONFIG_DIR", "CODEX_HOME"}
+        drop = {"TMUX", "TMUX_PANE", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTIGRAVITY_HOME"}
         env = {k: v for k, v in os.environ.items() if k not in drop}
         env.update(
             TMUX_TMPDIR=self.server, HOME=str(self.home),
@@ -1067,6 +1117,78 @@ class MbxAgentsTmuxTest(unittest.TestCase):
         self.assertNotEqual(shell.returncode, 0)
         self.assertIn("mbx peek c", shell.stderr)
 
+    def test_agy_who_and_log_read_lock_and_transcript(self) -> None:
+        agy_home = self.home / ".gemini" / "antigravity-cli"
+        presence = agy_home / "presence"
+        presence.mkdir(parents=True)
+        lock = presence / f"{self.agy_id}.lock"
+        transcript = agy_home / "brain" / self.agy_id / ".system_generated" / "logs" / "transcript.jsonl"
+        t = "2026-12-24T22:00:00Z"
+        self.write_jsonl(
+            transcript,
+            [
+                {"step_index": 0, "type": "USER_INPUT", "created_at": t,
+                 "content": "<USER_REQUEST>\ninspect the router\n</USER_REQUEST>\n<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": t,
+                 "content": "", "thinking": "hidden",
+                 "tool_calls": [
+                     {"name": "read_file", "args": {"Path": json.dumps(str(self.project / "README.md"))}},
+                     {"name": "run_command", "args": json.dumps({"CommandLine": "git status\ngit diff"})},
+                 ]},
+                {"step_index": 2, "type": "USER_INPUT", "created_at": t,
+                 "content": "<USER_REQUEST>\nsummarize findings\n</USER_REQUEST>"},
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "created_at": t,
+                 "content": "Router is healthy.\nNo drops."},
+            ],
+        )
+        fake_agy = self.home / "fake-agy"
+        fake_agy.write_text(
+            f"cd {self.project}\n"
+            f"exec 9>{lock}\n"
+            "exec -a agy bash -c 'sleep 600; :' _ --dangerously-skip-permissions\n"
+        )
+        self.run_cmd(["tmux", "new-session", "-d", "-s", "mbx-d", "-c", str(self.project)])
+        self.run_cmd(["tmux", "send-keys", "-t", "mbx-d", f"bash {fake_agy}", "Enter"])
+        self.wait_for(lambda: lock.exists())
+        time.sleep(0.3)
+
+        who_json = self.mbx("who", "d", "--format", "json")
+        self.assertEqual(who_json.returncode, 0, who_json.stderr)
+        row = json.loads(who_json.stdout)[0]
+        self.assertEqual(row["agent"], "agy")
+        self.assertEqual(row["session_id"], self.agy_id)
+        self.assertEqual(row["title"], "inspect the router")
+        self.assertEqual(row["last_prompt"], "summarize findings")
+        self.assertEqual(row["transcript"], str(transcript))
+        self.assertEqual(row["folder"], str(self.project))
+
+        who_text = self.mbx("who", "d")
+        self.assertEqual(who_text.returncode, 0, who_text.stderr)
+        self.assertRegex(who_text.stdout, r"(?m)^d\s+\w+\s+agy\s+-\s+~/project\s+inspect the router$")
+
+        log_json = self.mbx("log", "d", "--format", "json")
+        self.assertEqual(log_json.returncode, 0, log_json.stderr)
+        log = json.loads(log_json.stdout)
+        self.assertEqual(log["agent"], "agy")
+        self.assertEqual(
+            [(e["from"], e["kind"], e["text"]) for e in log["entries"]],
+            [
+                ("user", "prompt", "inspect the router"),
+                ("agy", "tool", str(self.project / "README.md")),
+                ("agy", "tool", "git status\ngit diff"),
+                ("user", "prompt", "summarize findings"),
+                ("agy", "text", "Router is healthy.\nNo drops."),
+            ],
+        )
+        self.assertNotIn("USER_REQUEST", log_json.stdout)
+        self.assertNotIn("hidden", log_json.stdout)
+
+        log_text = self.mbx("log", "d", "-n", "3")
+        self.assertEqual(log_text.returncode, 0, log_text.stderr)
+        self.assertIn("agy: → run_command: git status …", log_text.stdout)
+        self.assertIn("12-24 22:00  agy: Router is healthy.\n    No drops.", log_text.stdout)
+        self.assertNotIn("inspect the router", log_text.stdout)
+
     def test_peek_prints_the_screen_as_text(self) -> None:
         self.start_agents()
         self.wait_for(lambda: "hello-from-c\n" in self.mbx("peek", "c").stdout)
@@ -1192,6 +1314,7 @@ class MbxAgentUserSnapshotTest(MbxSnapshotTmuxTest):
 
     # The parent's own test runs once, in the parent.
     test_save_records_claude_session_and_restore_types_it = None
+    test_save_records_agy_session_and_flags = None
     test_restore_never_resumes_an_agent_in_a_fallback_directory = None
     test_snapshot_keeps_codex_scope_and_ignores_flags_in_prompt = None
     test_save_from_minimal_shell_keeps_slot_directory = None

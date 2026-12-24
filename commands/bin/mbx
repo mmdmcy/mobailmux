@@ -37,7 +37,7 @@ Commands:
               agent-user (none or an account), agent-root (a folder).
               They live in ~/.config/mobailmux/config; an open mbx ui
               follows layout changes at once.
-  agent       Run an agent (claude, codex, ...) in this terminal. With
+  agent       Run an agent (claude, codex, agy, ...) in this terminal. With
               agent-user set, it runs as that account, in the same folder
               as that account sees it under agent-root (a bind mount);
               the terminal and its shell stay yours. Without, it just
@@ -46,8 +46,9 @@ Commands:
 For AI agents (read-only; who and log need jq):
   who         What runs in each terminal: program, state, the Claude Code
               session name, and what it works on. * marks your own terminal.
-  log         The recent conversation of the Claude Code or Codex session in a
-              terminal, read from its own transcript (last 20 entries; -n N).
+  log         The recent conversation of the Claude Code, Codex, or
+              Antigravity (agy) session in a terminal, read from its own
+              transcript (last 20 entries; -n N).
   peek        What a terminal shows right now, as plain text, for any program
               (-n N for the last N lines including scrollback).
   Claude Code sessions message each other with Claude Code's own SendMessage
@@ -554,9 +555,9 @@ stop_slots() {
 
 # --- Reboot persistence -----------------------------------------------------
 # tmux cannot survive a reboot, so mbx keeps a small snapshot of each slot: its
-# directory and, when it runs Claude Code or Codex, the command that resumes that
-# exact conversation. After a reboot, `mbx ui` or `mbx restore` rebuilds the
-# slots from it. The snapshot is plain text: slot, directory, command.
+# directory and, when it runs Claude Code, Codex or Antigravity, the command
+# that resumes that exact conversation. After a reboot, `mbx ui` or `mbx restore`
+# rebuilds the slots from it. The snapshot is plain text: slot, directory, command.
 
 snapshot_file() {
   printf '%s/mobailmux/slots.tsv\n' "${XDG_STATE_HOME:-$HOME/.local/state}"
@@ -566,12 +567,13 @@ uuid_in() {
   grep -Eo '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' <<<"$1" | tail -n 1 || true
 }
 
-# The agent's own command name: "claude" or "codex", else nothing.
+# The agent's own command name: "claude", "codex" or "agy", else nothing.
 agent_name() {
   local first rest
   read -r first rest <<<"$1"
   case "${first##*/}" in
-    claude|codex) printf '%s\n' "${first##*/}" ;;
+    claude|codex|agy) printf '%s\n' "${first##*/}" ;;
+    agy.*) printf 'agy\n' ;;
     node|bun)
       read -r first _ <<<"$rest"
       case "$first" in
@@ -602,12 +604,14 @@ agent_flags() {
     fi
     case "$agent:$word" in
       claude:--dangerously-skip-permissions|codex:--dangerously-bypass-approvals-and-sandbox|\
-      codex:--yolo|codex:--full-auto|codex:--no-alt-screen|codex:--search)
+      codex:--yolo|codex:--full-auto|codex:--no-alt-screen|codex:--search|\
+      agy:--dangerously-skip-permissions|agy:--yolo|agy:--sandbox)
         out+=("$word") ;;
       codex:--sandbox=*|codex:--ask-for-approval=*|codex:--profile=*)
         out+=("$word") ;;
       codex:--sandbox|codex:-s|codex:--ask-for-approval|codex:-a|\
-      claude:--model|claude:--permission-mode|codex:--model|codex:-m|codex:--profile|codex:-p)
+      claude:--model|claude:--permission-mode|codex:--model|codex:-m|codex:--profile|codex:-p|\
+      agy:--model)
         out+=("$word")
         take_next=1 ;;
       *) break ;;
@@ -618,7 +622,7 @@ agent_flags() {
   return 0
 }
 
-# Print "pid<TAB>args" for the first claude/codex process under a pane.
+# Print "pid<TAB>args" for the first claude/codex/agy process under a pane.
 pane_agent() {
   local parent="$1" table="$2" depth pid args next
   for ((depth=0; depth<4; depth++)); do
@@ -667,6 +671,35 @@ codex_home() {
   fi
 }
 
+agy_home() {
+  if [[ -n "$agent_home" ]]; then
+    printf '%s/.gemini/antigravity-cli\n' "$agent_home"
+  else
+    printf '%s\n' "${ANTIGRAVITY_HOME:-$HOME/.gemini/antigravity-cli}"
+  fi
+}
+
+# An Antigravity CLI process holds an open lock file at presence/<uuid>.lock.
+agy_session_id() {
+  local pid="$1" fd target
+  [[ "$pid" =~ ^[0-9]+$ && -d "/proc/$pid/fd" ]] || return 0
+  for fd in "/proc/$pid/fd"/*; do
+    target="$(readlink "$fd" 2>/dev/null || true)"
+    if [[ "$target" =~ /presence/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.lock$ ]]; then
+      printf '%s\n' "${BASH_REMATCH[1]}"
+      return 0
+    fi
+  done
+  return 0
+}
+
+agy_transcript() {
+  local file
+  file="$(agy_home)/brain/$1/.system_generated/logs/transcript.jsonl"
+  [[ -f "$file" ]] || return 1
+  printf '%s\n' "$file"
+}
+
 # A Codex thread's rollout file, its transcript.
 codex_rollout() {
   local id="$1" file
@@ -686,10 +719,11 @@ codex_thread_dir() {
 }
 
 # One tab-separated line per running slot: slot, directory, agent (claude,
-# codex or -), the agent's pid, its session or thread id (or -), and its
+# codex, agy or -), the agent's pid, its session or thread id (or -), and its
 # command line. Claude Code's id and directory come from the CLI's own
 # sessions/<pid>.json; a Codex thread's from its command line, and it works
-# in the thread's directory. Shared writer locks do not identify their client.
+# in the thread's directory; an Antigravity CLI session's from its open
+# presence/<uuid>.lock descriptor. Shared writer locks do not identify their client.
 scan_slots() {
   local table line slot session pane_pid path agent pid args id json
   local rows="" dir
@@ -712,6 +746,8 @@ scan_slots() {
           [[ "$line" =~ \"sessionId\":\"([^\"]*)\" ]] && id="${BASH_REMATCH[1]}"
           [[ "$line" =~ \"cwd\":\"([^\"]*)\" ]] && path="${BASH_REMATCH[1]}"
         fi
+      elif [[ "$agent" == agy && -z "$id" ]]; then
+        id="$(agy_session_id "$pid")"
       fi
       [[ -n "$id" ]] || id=-
     fi
@@ -746,6 +782,10 @@ save_snapshot() {
       codex)
         cmd="codex$(agent_flags codex "$args" "$pid") resume"
         [[ "$id" == - ]] || cmd+=" $id"
+        ;;
+      agy)
+        cmd="agy$(agent_flags agy "$args" "$pid")"
+        [[ "$id" == - ]] || cmd+=" --resume $id"
         ;;
       *) cmd="" ;;
     esac
@@ -1398,6 +1438,36 @@ def entries:
     else empty end
   | select(.text != "");'
 
+# shellcheck disable=SC2016
+agy_entries='
+def unquote: if type == "string" then (fromjson? // .) else . end;
+def agy_usertext:
+  (.content // "" | tostring) as $raw
+  | if ($raw | test("<USER_REQUEST>\\s*([\\s\\S]*?)\\s*</USER_REQUEST>")) then
+      ($raw | capture("<USER_REQUEST>\\s*(?<t>[\\s\\S]*?)\\s*</USER_REQUEST>").t)
+    else $raw end
+  | sub("^\\s+"; "") | sub("\\s+$"; "");
+def agy_tooltext:
+  (.args | unquote) as $a
+  | if ($a | type) == "object" then
+      (($a.CommandLine // $a.Path // $a.path // $a.url // $a.query)
+       | if . != null then unquote else $a end)
+    else $a end
+  | tostring;
+def entries:
+  select(.type == "USER_INPUT" or .type == "PLANNER_RESPONSE")
+  | .created_at as $t
+  | if .type == "USER_INPUT" then
+      (agy_usertext) as $text
+      | select($text != "")
+      | {time: $t, from: "user", kind: "prompt", text: $text}
+    else
+      ((.content // "" | tostring | sub("^\\s+"; "") | sub("\\s+$"; "")) as $text
+       | (if $text != "" then {time: $t, from: "agy", kind: "text", text: $text} else empty end),
+         (.tool_calls[]?
+          | {time: $t, from: "agy", kind: "tool", tool: (.name // "tool"), text: agy_tooltext}))
+    end;'
+
 # The last N conversation entries of a transcript, one JSON object per line,
 # optionally only one kind. It reads from the end and widens the window until
 # it has N entries or has read the whole file.
@@ -1406,6 +1476,7 @@ transcript_entries() {
   case "$agent" in
     claude) program="$claude_entries" ;;
     codex) program="$codex_entries" ;;
+    agy) program="$agy_entries" ;;
     *) return 0 ;;
   esac
   # shellcheck disable=SC2016
@@ -1437,6 +1508,14 @@ agent_info() {
       if [[ "$id" != - ]] && file="$(codex_rollout "$id")"; then
         title="$(last_line_with "$(codex_home)/session_index.jsonl" "\"id\":\"$id\"")"
         prompt="$(transcript_entries codex "$file" 1 prompt)"
+      fi
+      ;;
+    agy)
+      if [[ "$id" != - ]] && file="$(agy_transcript "$id")"; then
+        title="$(grep -E -m 1 '"type"[[:space:]]*:[[:space:]]*"USER_INPUT"' "$file" 2>/dev/null \
+          | jq -R -c --arg only prompt "$agy_entries fromjson? | entries | select(.kind == \$only)" 2>/dev/null \
+          | head -n 1 || true)"
+        prompt="$(transcript_entries agy "$file" 1 prompt)"
       fi
       ;;
   esac
@@ -1479,7 +1558,7 @@ agents_who() {
          attached: (($attached | tonumber? // 0) > 0), folder: $folder,
          agent: ($agent | maybe), pid: ($pid | tonumber? // null),
          name: $s.name, session_id: ($id | maybe), agent_status: $s.status,
-         title: (($title | fromjson? | .aiTitle // .thread_name) // null),
+         title: (($title | fromjson? | .aiTitle // .thread_name // .text) // null),
          last_prompt: (($prompt | fromjson? | .lastPrompt // .text) // null),
          transcript: ($file | maybe)}'
     )"$'\n'
@@ -1521,7 +1600,7 @@ agent_log() {
   IFS=$'\t' read -r _ _ agent pid id _ <<<"$row"
   agent_home="$(pid_home "$pid")"
   [[ "$agent" != - ]] \
-    || die "terminal $slot runs no Claude Code or Codex session; mbx peek $slot shows its screen"
+    || die "terminal $slot runs no Claude Code, Codex, or Antigravity session; mbx peek $slot shows its screen"
   [[ "$id" != - ]] \
     || die "cannot tell which $agent session runs in terminal $slot; mbx peek $slot shows its screen"
   case "$agent" in
@@ -1529,6 +1608,8 @@ agent_log() {
       || die "no transcript found for Claude Code session $id; mbx peek $slot shows its screen" ;;
     codex) file="$(codex_rollout "$id")" \
       || die "no rollout file found for Codex thread $id; mbx peek $slot shows its screen" ;;
+    agy) file="$(agy_transcript "$id")" \
+      || die "no transcript found for Antigravity session $id; mbx peek $slot shows its screen" ;;
   esac
   entries="$(transcript_entries "$agent" "$file" "$want")"
   if [[ "$format" == json ]]; then
