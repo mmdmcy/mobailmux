@@ -80,7 +80,7 @@ program instead of the folder, `mbx config tab-label program` (see
   shown slot.
 - `Ctrl-b d` closes the UI. Your slots keep running.
 - To close a slot for good, quit what runs in it (for example `/exit` in
-  Claude Code or Codex), then type `exit` at the shell. The UI moves on to
+  Claude Code, Codex or Antigravity), then type `exit` at the shell. The UI moves on to
   another slot, and the slot will not come back after a reboot.
 
 Copying works with the mouse: highlight text and it lands in the system
