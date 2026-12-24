@@ -658,6 +658,44 @@ class MbxUiTmuxTest(unittest.TestCase):
         self.wait_for(lambda: "+ new" in self.screen())
         self.assertEqual(self.ui_option("@mbx_layout"), "side")
 
+    def test_selecting_slot_exits_copy_mode(self) -> None:
+        self.tmux(self.inner, "new-session", "-d", "-s", "mbx-a", "sleep 600")
+        self.tmux(self.inner, "new-session", "-d", "-s", "mbx-b", "sleep 600")
+        command = f"env -u TMUX TMUX_TMPDIR={self.inner} {MBX} ui; sleep 600"
+        self.tmux(
+            self.outer, "new-session", "-d", "-s", "harness",
+            "-x", "50", "-y", "20", command,
+        )
+        self.wait_for(lambda: self.viewed_sessions() == ["mbx-a"])
+        self.tmux(self.inner, "copy-mode", "-t", "mbx-b:0.0")
+        in_mode = self.tmux(
+            self.inner, "display-message", "-p", "-t", "mbx-b:0.0", "#{pane_in_mode}"
+        ).stdout.strip()
+        self.assertNotEqual(in_mode, "0")
+
+        cols = self.ui_option("@mbx_cols")
+        self.tap(1, cols.index("b") + 1)
+        self.wait_for(lambda: self.viewed_sessions() == ["mbx-b"])
+        in_mode = self.tmux(
+            self.inner, "display-message", "-p", "-t", "mbx-b:0.0", "#{pane_in_mode}"
+        ).stdout.strip()
+        self.assertEqual(in_mode, "0")
+
+        # Also clears copy-mode when re-tapping the currently viewed slot.
+        self.tmux(self.inner, "copy-mode", "-t", "mbx-b:0.0")
+        self.assertNotEqual(
+            self.tmux(
+                self.inner, "display-message", "-p", "-t", "mbx-b:0.0", "#{pane_in_mode}"
+            ).stdout.strip(),
+            "0",
+        )
+        self.tap(1, cols.index("b") + 1)
+        self.wait_for(
+            lambda: self.tmux(
+                self.inner, "display-message", "-p", "-t", "mbx-b:0.0", "#{pane_in_mode}"
+            ).stdout.strip() == "0"
+        )
+
 
 
 @unittest.skipUnless(shutil.which("tmux"), "tmux is not installed")

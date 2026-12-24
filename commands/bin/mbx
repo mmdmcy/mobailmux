@@ -115,6 +115,7 @@ prepare_terminal() {
 attach_session() {
   local session="$1"
   prepare_terminal
+  tmux copy-mode -q -t "=$session:" 2>/dev/null || true
   if [[ -n "${TMUX:-}" ]]; then
     tmux switch-client -t "$session"
   else
@@ -1052,8 +1053,11 @@ open_ui() {
 }
 
 ui_show() {
-  local ui="$1" session="$2" client
+  local ui="$1" session="$2" client view_pane
   enable_mouse "$session" >/dev/null
+  view_pane="$(ui_get "$ui" @mbx_view_pane)"
+  [[ -n "$view_pane" ]] && tmux copy-mode -q -t "$view_pane" 2>/dev/null || true
+  tmux copy-mode -q -t "=$session:" 2>/dev/null || true
   tmux set-option -t "=$ui:" @mbx_view "$session"
   if client="$(ui_view_client "$ui")"; then
     tmux switch-client -c "${client%% *}" -t "=$session"
