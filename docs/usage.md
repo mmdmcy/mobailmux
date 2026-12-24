@@ -34,7 +34,9 @@ returns to exactly the terminal you left.
 
 Mouse support is enabled for each Mobailmux slot, including existing slots when
 you resume them. Use the mouse wheel or a touchpad to scroll through tmux
-history; press `q` or `Esc` to leave scrollback mode.
+history; press `q` or `Esc` to leave scrollback mode. Selecting a slot in
+`mbx ui` (including re-tapping the currently open slot) or resuming with
+`mbx r <slot>` also exits scrollback (`copy-mode`) automatically.
 
 ## Sidebar UI
 
