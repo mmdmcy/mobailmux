@@ -700,6 +700,21 @@ agy_transcript() {
   printf '%s\n' "$file"
 }
 
+# An Antigravity session's short title from conversation_summaries.db, as a
+# JSON {"aiTitle": ...} line for agents_who. Read-only; falls back silently.
+agy_title() {
+  local id="$1" db text=""
+  [[ "$id" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || return 0
+  command -v sqlite3 >/dev/null 2>&1 || return 0
+  db="$(agy_home)/conversation_summaries.db"
+  [[ -f "$db" && -r "$db" ]] || return 0
+  text="$(sqlite3 -readonly -batch -init /dev/null -list -cmd ".timeout 1000" "$db" \
+    "SELECT title FROM conversation_summaries WHERE conversation_id = '$id' LIMIT 1;" 2>/dev/null)" \
+    || return 0
+  [[ -n "${text//[[:space:]]/}" ]] || return 0
+  jq -c -n --arg t "$text" '{aiTitle: $t}' 2>/dev/null || true
+}
+
 # A Codex thread's rollout file, its transcript.
 codex_rollout() {
   local id="$1" file
@@ -1511,11 +1526,14 @@ agent_info() {
       fi
       ;;
     agy)
-      if [[ "$id" != - ]] && file="$(agy_transcript "$id")"; then
-        title="$(grep -E -m 1 '"type"[[:space:]]*:[[:space:]]*"USER_INPUT"' "$file" 2>/dev/null \
-          | jq -R -c --arg only prompt "$agy_entries fromjson? | entries | select(.kind == \$only)" 2>/dev/null \
-          | head -n 1 || true)"
-        prompt="$(transcript_entries agy "$file" 1 prompt)"
+      if [[ "$id" != - ]]; then
+        title="$(agy_title "$id")"
+        if file="$(agy_transcript "$id")"; then
+          [[ -n "$title" ]] || title="$(grep -E -m 1 '"type"[[:space:]]*:[[:space:]]*"USER_INPUT"' "$file" 2>/dev/null \
+            | jq -R -c --arg only prompt "$agy_entries fromjson? | entries | select(.kind == \$only)" 2>/dev/null \
+            | head -n 1 || true)"
+          prompt="$(transcript_entries agy "$file" 1 prompt)"
+        fi
       fi
       ;;
   esac

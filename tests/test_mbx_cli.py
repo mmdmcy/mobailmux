@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import signal
+import sqlite3
 import stat
 import subprocess
 import tempfile
@@ -1165,6 +1166,52 @@ class MbxAgentsTmuxTest(unittest.TestCase):
         who_text = self.mbx("who", "d")
         self.assertEqual(who_text.returncode, 0, who_text.stderr)
         self.assertRegex(who_text.stdout, r"(?m)^d\s+\w+\s+agy\s+-\s+~/project\s+inspect the router$")
+
+        # With conversation_summaries.db present, prefer its short title and
+        # fall back to the first USER_INPUT prompt when the row is missing or empty.
+        summaries_db = agy_home / "conversation_summaries.db"
+        conn = sqlite3.connect(summaries_db)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY)")
+        conn.commit()
+        conn.close()
+        old_schema = self.mbx("who", "d", "--format", "json")
+        self.assertEqual(old_schema.returncode, 0, old_schema.stderr)
+        self.assertEqual(old_schema.stderr, "")
+        self.assertEqual(json.loads(old_schema.stdout)[0]["title"], "inspect the router")
+
+        conn = sqlite3.connect(summaries_db)
+        conn.execute("DROP TABLE conversation_summaries")
+        conn.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT)")
+        conn.commit()
+        missing_row = self.mbx("who", "d", "--format", "json")
+        self.assertEqual(missing_row.returncode, 0, missing_row.stderr)
+        self.assertEqual(missing_row.stderr, "")
+        self.assertEqual(json.loads(missing_row.stdout)[0]["title"], "inspect the router")
+
+        conn.execute("INSERT INTO conversation_summaries VALUES (?, ?)", (self.agy_id, ""))
+        conn.commit()
+        empty_title = self.mbx("who", "d", "--format", "json")
+        self.assertEqual(empty_title.returncode, 0, empty_title.stderr)
+        self.assertEqual(empty_title.stderr, "")
+        self.assertEqual(json.loads(empty_title.stdout)[0]["title"], "inspect the router")
+
+        conn.execute(
+            "UPDATE conversation_summaries SET title = ? WHERE conversation_id = ?",
+            ('Router "health" check', self.agy_id),
+        )
+        conn.commit()
+        conn.close()
+        db_who_json = self.mbx("who", "d", "--format", "json")
+        self.assertEqual(db_who_json.returncode, 0, db_who_json.stderr)
+        self.assertEqual(db_who_json.stderr, "")
+        db_row = json.loads(db_who_json.stdout)[0]
+        self.assertEqual(db_row["title"], 'Router "health" check')
+        self.assertEqual(db_row["last_prompt"], "summarize findings")
+
+        db_who_text = self.mbx("who", "d")
+        self.assertEqual(db_who_text.returncode, 0, db_who_text.stderr)
+        self.assertRegex(db_who_text.stdout, r'(?m)^d\s+\w+\s+agy\s+-\s+~/project\s+Router "health" check$')
 
         log_json = self.mbx("log", "d", "--format", "json")
         self.assertEqual(log_json.returncode, 0, log_json.stderr)

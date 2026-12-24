@@ -49,7 +49,8 @@ d     done   bash     -        ~                -
   ...) when the slot runs Claude Code. Otherwise it is the `mbx check`
   signal in lower case (`working`, `quiet`, `done`, `exited`). NAME is the
   Claude Code session name. DOING is the session's own title (Claude Code's
-  title, the Codex thread name, or the first Antigravity prompt), or else its
+  title, the Codex thread name, or Antigravity's title from
+  `conversation_summaries.db`, falling back to its first prompt), or else its
   last prompt. JSON adds the session id, transcript path, full last prompt,
   pid, and `attached`.
 - `mbx log <slot> [-n N] [--format json]` shows the last N entries (default

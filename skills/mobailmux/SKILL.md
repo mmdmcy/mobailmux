@@ -29,7 +29,8 @@ d     done   bash     -        ~                -
 - NAME: the Claude Code session name, which is also its address for
   `SendMessage`.
 - DOING: the session's own title (from Claude Code, the Codex thread name,
-  or the first Antigravity prompt), or else its last prompt.
+  or Antigravity's title from `conversation_summaries.db`, falling back to its
+  first prompt), or else its last prompt.
 - `mbx who --format json` adds the session id, transcript path, full last
   prompt, pid, and whether a person has the slot open (`attached`).
   `mbx who b` shows one slot.
