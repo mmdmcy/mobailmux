@@ -449,6 +449,7 @@ config_apply() {
   while IFS= read -r ui; do
     [[ "$ui" == "$(ui_prefix)"* && -n "$(ui_get "$ui" @mbx_layout_choice)" ]] || continue
     tmux set-option -t "=$ui:" "$option" "$value"
+    [[ "$key" != width ]] || ui_install_resize_hook "$ui" "" "$value"
     ui_layout "$ui"
     ui_redraw "$ui"
     count=$(( count + 1 ))
@@ -1044,29 +1045,57 @@ ui_get() {
   tmux show-options -qv -t "=$1:" "$2" 2>/dev/null || true
 }
 
+# Build the window-resized hook command. Staying in side or top layout resizes
+# the sidebar pane directly inside tmux (zero shell forks, no proportional
+# bloat during rapid terminal resizes); only crossing the side/top threshold
+# invokes `mbx __ui-layout`.
+ui_resize_hook_cmd() {
+  local ui="$1" sidebar="$2" width="$3" self="$4" stay_side stay_top fallback
+  stay_side='#{&&:#{==:#{@mbx_layout},side},#{||:#{==:#{@mbx_layout_choice},side},#{&&:#{!=:#{@mbx_layout_choice},top},#{e|>=:#{window_width},#{@mbx_tabs_below}}}}}'
+  stay_top='#{&&:#{==:#{@mbx_layout},top},#{||:#{==:#{@mbx_layout_choice},top},#{&&:#{!=:#{@mbx_layout_choice},side},#{e|<:#{window_width},#{@mbx_tabs_below}}}}}'
+  printf -v fallback '%q __ui-layout %q' "$self" "$ui"
+  fallback="${fallback//\\/\\\\}"
+  fallback="${fallback//\"/\\\"}"
+  printf "if-shell -F '%s' { resize-pane -t %s -x %s } { if-shell -F '%s' { resize-pane -t %s -y 1 } { run-shell -b \"%s\" } }" \
+    "$stay_side" "$sidebar" "$width" "$stay_top" "$sidebar" "$fallback"
+}
+
+ui_install_resize_hook() {
+  local ui="$1" sidebar="${2:-}" width="${3:-}" self="${4:-}"
+  [[ -n "$sidebar" ]] || sidebar="$(ui_get "$ui" @mbx_sidebar_pane)"
+  [[ -n "$sidebar" ]] || return 0
+  [[ -n "$width" ]] || width="$(ui_get "$ui" @mbx_width)"
+  [[ "$width" =~ ^[0-9]+$ ]] || return 0
+  [[ -n "$self" ]] || self="$(self_path)"
+  tmux set-hook -t "=$ui:" window-resized "$(ui_resize_hook_cmd "$ui" "$sidebar" "$width" "$self")"
+}
+
 # Side: the sidebar on the left. Top: one row of tabs above the slot, for
 # phones. Auto picks top when the window is narrower than tabs-below columns
-# (80), and runs again whenever the window is resized (a phone turned
-# sideways) or a setting changes.
+# (80), and runs again when the window crosses that threshold or a setting
+# changes.
 ui_layout() {
-  local ui="$1" sidebar layout cols below current target_dim actual_dim scroll_pane pane_h pane_w
-  sidebar="$(ui_get "$ui" @mbx_sidebar_pane)"
+  local ui="$1" role pane_id cols pane_w pane_h layout below current width scroll_pane sidebar_pid
+  local sidebar="" target_dim actual_dim
+  while IFS='|' read -r role pane_id cols pane_w pane_h layout below current width scroll_pane sidebar_pid; do
+    if [[ "$role" == sidebar ]]; then
+      sidebar="$pane_id"
+      break
+    fi
+  done < <(tmux list-panes -t "=$ui:" -F \
+    '#{@mbx_role}|#{pane_id}|#{window_width}|#{pane_width}|#{pane_height}|#{@mbx_layout_choice}|#{@mbx_tabs_below}|#{@mbx_layout}|#{@mbx_width}|#{@mbx_scroll_pane}|#{@mbx_pid}' \
+    2>/dev/null || true)
   [[ -n "$sidebar" ]] || return 0
-  IFS=' ' read -r cols pane_w pane_h < <(tmux display-message -p -t "$sidebar" \
-    '#{window_width} #{pane_width} #{pane_height}' 2>/dev/null) || return 0
-  layout="$(ui_get "$ui" @mbx_layout_choice)"
   if [[ "$layout" != side && "$layout" != top ]]; then
-    below="$(ui_get "$ui" @mbx_tabs_below)"
     [[ "$below" =~ ^[0-9]+$ ]] || below=80
     layout=side
     [[ "$cols" =~ ^[0-9]+$ ]] && (( cols < below )) && layout=top
   fi
-  current="$(ui_get "$ui" @mbx_layout)"
   if [[ "$layout" == top ]]; then
     target_dim=1
     actual_dim="$pane_h"
   else
-    target_dim="$(ui_get "$ui" @mbx_width)"
+    target_dim="$width"
     actual_dim="$pane_w"
   fi
   # Skip redundant resizes and redraws when the layout and sidebar size match.
@@ -1075,7 +1104,6 @@ ui_layout() {
   fi
   # Close the read-only scrollback split before switching to the narrow tab bar
   # or rebuilding the horizontal split, so tmux never scrambles 3 panes.
-  scroll_pane="$(ui_get "$ui" @mbx_scroll_pane)"
   if [[ -n "$scroll_pane" && "$layout" == top ]]; then
     ui_scroll_close "$ui"
     scroll_pane=""
@@ -1084,16 +1112,23 @@ ui_layout() {
   # resizes to the nested terminal when a phone keyboard opens or closes.
   # The sidebar pane comes first, so even layouts put it left or on top.
   if [[ "$layout" == top ]]; then
-    [[ "$current" == top ]] || tmux select-layout -t "$sidebar" even-vertical
-    tmux resize-pane -t "$sidebar" -y 1
-  else
-    if [[ -z "$scroll_pane" ]]; then
-      [[ "$current" == side ]] || tmux select-layout -t "$sidebar" even-horizontal
+    if [[ "$current" == top ]]; then
+      tmux resize-pane -t "$sidebar" -y 1 \; set-option -t "=$ui:" @mbx_layout top
+    else
+      tmux select-layout -t "$sidebar" even-vertical \; resize-pane -t "$sidebar" -y 1 \; set-option -t "=$ui:" @mbx_layout top
     fi
-    tmux resize-pane -t "$sidebar" -x "$target_dim"
+  else
+    if [[ -z "$scroll_pane" && "$current" != side ]]; then
+      tmux select-layout -t "$sidebar" even-horizontal \; resize-pane -t "$sidebar" -x "$target_dim" \; set-option -t "=$ui:" @mbx_layout side
+    else
+      tmux resize-pane -t "$sidebar" -x "$target_dim" \; set-option -t "=$ui:" @mbx_layout side
+    fi
   fi
-  tmux set-option -t "=$ui:" @mbx_layout "$layout"
-  ui_redraw "$ui"
+  if [[ "$sidebar_pid" =~ ^[0-9]+$ ]]; then
+    kill -USR1 "$sidebar_pid" 2>/dev/null || true
+  else
+    ui_redraw "$ui"
+  fi
 }
 
 ui_scroll_close() {
@@ -1195,7 +1230,8 @@ inside_ui_view() {
 }
 
 open_ui() {
-  local width layout tabs_below tab_label quiet self ui initial view sidebar click event
+  local width layout tabs_below tab_label quiet self ui initial initial_session
+  local view win_w initial_layout sidebar click_cmd click event cfg=""
   local size=()
   need_tmux
   prepare_terminal
@@ -1217,69 +1253,72 @@ open_ui() {
     initial=a
     create_slot "$initial"
   fi
-  enable_mouse "$(session_name "$initial")" >/dev/null
+  initial_session="$(session_name "$initial")"
+  enable_mouse "$initial_session" >/dev/null
   ensure_saver
 
   if [[ -t 1 ]]; then
     size=(-x "$(tput cols)" -y "$(tput lines)")
   fi
   ui="$(ui_prefix)$$"
-  view="$(tmux -u new-session -d -P -F '#{pane_id}' -s "$ui" -n ui ${size[@]+"${size[@]}"} \
-    "$(printf '%q __ui-view %q' "$self" "$ui")")"
-  sidebar="$(tmux split-window -h -b -d -P -F '#{pane_id}' -l "$width" -t "$view" \
-    "$(printf '%q __ui-sidebar %q' "$self" "$ui")")"
+  IFS=' ' read -r view win_w < <(tmux -u new-session -d -P -F '#{pane_id} #{window_width}' \
+    -s "$ui" -n ui ${size[@]+"${size[@]}"} \
+    "$(printf '%q __ui-view %q %q' "$self" "$ui" "$initial_session")")
+  initial_layout="$layout"
+  if [[ "$initial_layout" != side && "$initial_layout" != top ]]; then
+    initial_layout=side
+    [[ "$win_w" =~ ^[0-9]+$ ]] && (( win_w < tabs_below )) && initial_layout=top
+  fi
+  if [[ "$initial_layout" == top ]]; then
+    sidebar="$(tmux split-window -v -b -d -P -F '#{pane_id}' -l 1 -t "$view" \
+      "$(printf '%q __ui-sidebar %q' "$self" "$ui")")"
+  else
+    sidebar="$(tmux split-window -h -b -d -P -F '#{pane_id}' -l "$width" -t "$view" \
+      "$(printf '%q __ui-sidebar %q' "$self" "$ui")")"
+  fi
 
-  tmux set-option -p -t "$view" @mbx_role view
-  tmux set-option -p -t "$sidebar" @mbx_role sidebar
-  tmux set-option -t "=$ui:" @mbx_view "$(session_name "$initial")"
-  tmux set-option -t "=$ui:" @mbx_view_pane "$view"
-  tmux set-option -t "=$ui:" @mbx_sidebar_pane "$sidebar"
-  tmux set-option -t "=$ui:" @mbx_width "$width"
-  tmux set-option -t "=$ui:" @mbx_layout_choice "$layout"
-  tmux set-option -t "=$ui:" @mbx_tabs_below "$tabs_below"
-  tmux set-option -t "=$ui:" @mbx_tab_label "$tab_label"
-  tmux set-option -t "=$ui:" @mbx_quiet "$quiet"
+  click_cmd="$(printf '%q' "$self") __ui-click '#{session_name}' '#{mouse_y}' '#{mouse_x}'"
+  click_cmd="${click_cmd//\\/\\\\}"
+  click_cmd="${click_cmd//\"/\\\"}"
+  click="run-shell -b \"$click_cmd\""
+
+  cfg+="set-option -p -t $view @mbx_role view"$'\n'
+  cfg+="set-option -p -t $sidebar @mbx_role sidebar"$'\n'
+  cfg+="set-option -t =$ui: @mbx_view $initial_session"$'\n'
+  cfg+="set-option -t =$ui: @mbx_view_pane $view"$'\n'
+  cfg+="set-option -t =$ui: @mbx_sidebar_pane $sidebar"$'\n'
+  cfg+="set-option -t =$ui: @mbx_width $width"$'\n'
+  cfg+="set-option -t =$ui: @mbx_layout_choice $layout"$'\n'
+  cfg+="set-option -t =$ui: @mbx_layout $initial_layout"$'\n'
+  cfg+="set-option -t =$ui: @mbx_tabs_below $tabs_below"$'\n'
+  cfg+="set-option -t =$ui: @mbx_tab_label $tab_label"$'\n'
+  cfg+="set-option -t =$ui: @mbx_quiet $quiet"$'\n'
   # Every key goes to the slot's own tmux client, so Ctrl-b works as usual.
-  tmux set-option -t "=$ui:" prefix None
-  tmux set-option -t "=$ui:" prefix2 None
-  tmux set-option -t "=$ui:" key-table mbx-ui
-  tmux set-option -t "=$ui:" status off
-  tmux set-option -t "=$ui:" mouse on
-  tmux set-option -t "=$ui:" pane-border-lines single
-  tmux set-option -t "=$ui:" pane-border-style fg=colour238
-  tmux set-option -t "=$ui:" pane-active-border-style fg=colour238
-  tmux set-hook -t "=$ui:" client-attached "set-option destroy-unattached on"
-  tmux set-hook -t "=$ui:" client-session-changed "set-option destroy-unattached on"
-  tmux set-hook -t "=$ui:" window-resized \
-    "run-shell -b \"$(printf '%q' "$self") __ui-layout $ui\""
-  ui_layout "$ui"
+  cfg+="set-option -t =$ui: prefix None"$'\n'
+  cfg+="set-option -t =$ui: prefix2 None"$'\n'
+  cfg+="set-option -t =$ui: key-table mbx-ui"$'\n'
+  cfg+="set-option -t =$ui: status off"$'\n'
+  cfg+="set-option -t =$ui: mouse on"$'\n'
+  cfg+="set-option -t =$ui: pane-border-lines single"$'\n'
+  cfg+="set-option -t =$ui: pane-border-style fg=colour238"$'\n'
+  cfg+="set-option -t =$ui: pane-active-border-style fg=colour238"$'\n'
+  cfg+="set-hook -t =$ui: client-attached { set-option destroy-unattached on }"$'\n'
+  cfg+="set-hook -t =$ui: client-session-changed { set-option destroy-unattached on }"$'\n'
+  cfg+="set-hook -t =$ui: window-resized { $(ui_resize_hook_cmd "$ui" "$sidebar" "$width" "$self") }"$'\n'
   # Taps on the sidebar pick a slot; clicks on the read-only scroll split never
   # steal keyboard focus from the live view pane; everything else reaches the slot.
-  click="run-shell -b \"$(printf '%q' "$self") __ui-click '#{session_name}' '#{mouse_y}' '#{mouse_x}'\""
-  tmux bind-key -T mbx-ui MouseDown1Pane \
-    if-shell -F -t = '#{==:#{@mbx_role},sidebar}' "$click" \
-    'if-shell -F -t = "#{==:#{@mbx_role},scroll}" "select-pane -t = ; select-pane -D" "select-pane -t = ; send-keys -M"'
-  tmux bind-key -T mbx-ui MouseDrag1Pane \
-    if-shell -F -t = '#{==:#{@mbx_role},scroll}' \
-    'select-pane -t = ; send-keys -X -t = begin-selection' \
-    'if-shell -F -t = "#{==:#{@mbx_role},view}" "select-pane -t = ; send-keys -M" ""'
+  cfg+="bind-key -T mbx-ui MouseDown1Pane if-shell -F -t = '#{==:#{@mbx_role},sidebar}' { $click } { if-shell -F -t = '#{==:#{@mbx_role},scroll}' { select-pane -t = ; select-pane -D } { select-pane -t = ; send-keys -M } }"$'\n'
+  cfg+="bind-key -T mbx-ui MouseDrag1Pane if-shell -F -t = '#{==:#{@mbx_role},scroll}' { select-pane -t = ; send-keys -X -t = begin-selection } { if-shell -F -t = '#{==:#{@mbx_role},view}' { select-pane -t = ; send-keys -M } \"\" }"$'\n'
   # Scroll the read-only scrollback split without stealing keyboard focus from
   # the live slot below; ignore wheel events over the sidebar.
-  tmux bind-key -T mbx-ui WheelUpPane \
-    if-shell -F -t = '#{==:#{@mbx_role},scroll}' \
-    'run-shell -b "tmux -S \"#{socket_path}\" copy-mode -t \"#{mouse_pane}\" 2>/dev/null || true; tmux -S \"#{socket_path}\" send-keys -X -t \"#{mouse_pane}\" -N 5 scroll-up 2>/dev/null || true"' \
-    'if-shell -F -t = "#{==:#{@mbx_role},view}" "send-keys -M" ""'
-  tmux bind-key -T mbx-ui WheelDownPane \
-    if-shell -F -t = '#{==:#{@mbx_role},scroll}' \
-    'run-shell -b "tmux -S \"#{socket_path}\" send-keys -X -t \"#{mouse_pane}\" -N 5 scroll-down 2>/dev/null || true"' \
-    'if-shell -F -t = "#{==:#{@mbx_role},view}" "send-keys -M" ""'
+  cfg+=$'bind-key -T mbx-ui WheelUpPane if-shell -F -t = \'#{==:#{@mbx_role},scroll}\' { run-shell -b "tmux -S \\"#{socket_path}\\" copy-mode -t \\"#{mouse_pane}\\" 2>/dev/null || true; tmux -S \\"#{socket_path}\\" send-keys -X -t \\"#{mouse_pane}\\" -N 5 scroll-up 2>/dev/null || true" } { if-shell -F -t = \'#{==:#{@mbx_role},view}\' { send-keys -M } "" }\n'
+  cfg+=$'bind-key -T mbx-ui WheelDownPane if-shell -F -t = \'#{==:#{@mbx_role},scroll}\' { run-shell -b "tmux -S \\"#{socket_path}\\" send-keys -X -t \\"#{mouse_pane}\\" -N 5 scroll-down 2>/dev/null || true" } { if-shell -F -t = \'#{==:#{@mbx_role},view}\' { send-keys -M } "" }\n'
   # Quick repeated taps arrive as double/triple clicks; treat them as taps too.
   for event in DoubleClick1Pane TripleClick1Pane; do
-    tmux bind-key -T mbx-ui "$event" \
-      if-shell -F -t = '#{==:#{@mbx_role},sidebar}' "$click" \
-      'if-shell -F -t = "#{==:#{@mbx_role},scroll}" "select-pane -t = ; select-pane -D" "select-pane -t = ; send-keys -M"'
+    cfg+="bind-key -T mbx-ui $event if-shell -F -t = '#{==:#{@mbx_role},sidebar}' { $click } { if-shell -F -t = '#{==:#{@mbx_role},scroll}' { select-pane -t = ; select-pane -D } { select-pane -t = ; send-keys -M } }"$'\n'
   done
-  tmux select-pane -t "$view"
+  cfg+="select-pane -t $view"$'\n'
+  tmux source-file - <<<"$cfg"
 
   if [[ -n "${TMUX:-}" ]]; then
     tmux switch-client -t "=$ui"
@@ -1356,9 +1395,13 @@ ui_click() {
 }
 
 ui_view() {
-  local ui="$1" socket="${TMUX%%,*}" target next
+  local ui="$1" initial="${2:-}" socket="${TMUX%%,*}" target next
   while tmux has-session -t "=$ui" 2>/dev/null; do
     target="$(ui_get "$ui" @mbx_view)"
+    if [[ -z "$target" && -n "$initial" ]]; then
+      target="$initial"
+    fi
+    initial=""
     if [[ -n "$target" ]] && tmux has-session -t "=$target" 2>/dev/null; then
       env -u TMUX tmux -u -S "$socket" attach-session -t "=$target" >/dev/null 2>&1 || true
       target="$(ui_get "$ui" @mbx_view)"
@@ -1526,12 +1569,13 @@ ui_sidebar() {
 
 # Looks every MBX_UI_REFRESH seconds (1) with one tmux call and draws only
 # what changed: a slot started or stopped, a program or folder, a dot, the
-# view, the width. A tap or a setting (USR1) wakes it at once and draws anew.
+# view, the width. A tap, a setting (USR1), or a pane resize (WINCH) wakes it
+# at once and redraws cleanly.
 ui_draw() {
-  local ui="$1" state frame="" last="" map_name="" map="" last_map=""
-  trap 'last=' USR1
+  local ui="$1" state frame="" last="" map_name="" map="" last_map="" dirty=0
+  trap 'last=; dirty=1' USR1 WINCH
   tmux set-option -p -t "${TMUX_PANE:-}" @mbx_pid "$BASHPID" 2>/dev/null || true
-  while state="$(ui_state "$ui" 2>/dev/null)"; do
+  while dirty=0; state="$(ui_state "$ui" 2>/dev/null)"; do
     ui_render "$ui" "$state"
     if [[ "$map_name:$map" != "$last_map" ]]; then
       tmux set-option -t "=$ui:" "$map_name" "$map"
@@ -1541,6 +1585,7 @@ ui_draw() {
       printf '%s' "$frame"
       last="$frame"
     fi
+    (( dirty )) && continue
     sleep "${MBX_UI_REFRESH:-1}" &
     wait $! 2>/dev/null || kill $! 2>/dev/null || true
   done
@@ -1917,7 +1962,7 @@ main() {
     config) shift; config_command "$@" ;;
     agent) shift; agent_command "$@" ;;
     __saver) saver_loop ;;
-    __ui-view) ui_view "$2" ;;
+    __ui-view) ui_view "$2" "${3:-}" ;;
     __ui-sidebar) ui_sidebar "$2" ;;
     __ui-click) ui_click "$2" "$3" "${4:-}" ;;
     __ui-layout) ui_layout "$2" ;;

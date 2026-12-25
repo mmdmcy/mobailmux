@@ -891,6 +891,96 @@ class MbxUiTmuxTest(unittest.TestCase):
         self.wait_for(lambda: self.ui_option("@mbx_scroll_pane") == "")
         self.wait_for(lambda: "↑ scroll" in self.screen())
 
+    def test_rapid_resizes_keep_sidebar_width_and_follow_config_updates(self) -> None:
+        long_dir = Path(self.outer) / "workspace-long-folder-name"
+        long_dir.mkdir()
+        self.tmux(self.inner, "new-session", "-d", "-s", "mbx-a", "-c", str(long_dir), "sleep 600")
+        self.tmux(self.inner, "new-session", "-d", "-s", "mbx-b", "-c", str(long_dir), "sleep 600")
+        # Long refresh interval proves SIGWINCH/USR1 wake the sidebar directly.
+        command = f"env -u TMUX TMUX_TMPDIR={self.inner} MBX_UI_REFRESH=10 {MBX} ui; sleep 600"
+        self.tmux(
+            self.outer, "new-session", "-d", "-s", "harness",
+            "-x", "120", "-y", "36", command,
+        )
+        self.wait_for(lambda: "MOBAILMUX" in self.screen())
+        self.wait_for(lambda: self.viewed_sessions() == ["mbx-a"])
+        sidebar = self.ui_option("@mbx_sidebar_pane")
+
+        def dims() -> tuple[int, int, int, str]:
+            parts = self.tmux(
+                self.inner, "display-message", "-p", "-t", sidebar,
+                "#{window_width} #{pane_width} #{pane_height} #{@mbx_layout}",
+            ).stdout.strip().split()
+            return (int(parts[0]), int(parts[1]), int(parts[2]), parts[3])
+
+        self.assertEqual(dims(), (120, 16, 36, "side"))
+
+        # Rapid tiling-style resize bursts within side layout must never bloat
+        # the sidebar past the configured width.
+        for width, height in ((180, 50), (90, 50), (180, 25), (120, 36)):
+            self.tmux(self.outer, "resize-window", "-t", "harness", "-x", str(width), "-y", str(height))
+            deadline = time.time() + 5.0
+            seen = False
+            while time.time() < deadline:
+                win_w, pane_w, pane_h, layout = dims()
+                if win_w == width and pane_h == height:
+                    self.assertEqual(layout, "side")
+                    self.assertEqual(
+                        pane_w, 16,
+                        f"sidebar bloated to {pane_w} cols on resize to {width}x{height}",
+                    )
+                    seen = True
+                    break
+                time.sleep(0.01)
+            self.assertTrue(seen, f"timed out waiting for {width}x{height}")
+
+        # Crossing side -> top switches layout cleanly.
+        self.tmux(self.outer, "resize-window", "-t", "harness", "-x", "40", "-y", "24")
+        self.wait_for(lambda: dims() == (40, 40, 1, "top"))
+        self.wait_for(lambda: "workspace-long-folder-name" not in self.screen().splitlines()[0])
+
+        # Widening within top layout redraws immediately via SIGWINCH (without
+        # waiting for the 10s MBX_UI_REFRESH poll).
+        self.tmux(self.outer, "resize-window", "-t", "harness", "-x", "75", "-y", "24")
+        self.wait_for(lambda: dims() == (75, 75, 1, "top"))
+        self.wait_for(
+            lambda: "workspace-long-folder-name" in self.screen().splitlines()[0],
+            timeout=2.0,
+        )
+
+        # Updating width while in top layout must also update the fast-path
+        # resize hook so returning to side layout uses the new width immediately.
+        res = self.mbx_inner("config", "width", "22")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.tmux(self.outer, "resize-window", "-t", "harness", "-x", "120", "-y", "36")
+        self.wait_for(lambda: dims() == (120, 22, 36, "side"))
+        self.tmux(self.outer, "resize-window", "-t", "harness", "-x", "180", "-y", "50")
+        deadline = time.time() + 5.0
+        seen = False
+        while time.time() < deadline:
+            win_w, pane_w, pane_h, layout = dims()
+            if win_w == 180 and pane_h == 50:
+                self.assertEqual(layout, "side")
+                self.assertEqual(pane_w, 22)
+                seen = True
+                break
+            time.sleep(0.01)
+        self.assertTrue(seen)
+
+        # Updating width while in side layout updates both pane and hook live.
+        res = self.mbx_inner("config", "width", "12")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.wait_for(lambda: dims() == (180, 12, 50, "side"))
+        self.tmux(self.outer, "resize-window", "-t", "harness", "-x", "140", "-y", "40")
+        self.wait_for(lambda: dims() == (140, 12, 40, "side"))
+
+        # Updating tabs-below dynamically updates the crossing threshold.
+        res = self.mbx_inner("config", "tabs-below", "150")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.wait_for(lambda: dims() == (140, 140, 1, "top"))
+        self.tmux(self.outer, "resize-window", "-t", "harness", "-x", "160", "-y", "40")
+        self.wait_for(lambda: dims() == (160, 12, 40, "side"))
+
 
 
 @unittest.skipUnless(shutil.which("tmux"), "tmux is not installed")
