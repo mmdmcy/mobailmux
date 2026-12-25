@@ -2,6 +2,25 @@
   "use strict";
 
   const COLLAPSED_GROUPS_KEY = "mbx-web-collapsed-groups";
+  const VOICE_LANG_KEY = "mbx-web-voice-lang";
+  const VALID_VOICE_LANGS = new Set(["", "en-US", "nl-NL"]);
+
+  function loadVoiceLang() {
+    try {
+      const v = localStorage.getItem(VOICE_LANG_KEY);
+      return v && VALID_VOICE_LANGS.has(v) ? v : "";
+    } catch {
+      return "";
+    }
+  }
+
+  function saveVoiceLang(lang) {
+    try {
+      localStorage.setItem(VOICE_LANG_KEY, VALID_VOICE_LANGS.has(lang) ? lang : "");
+    } catch {
+      // ignore storage errors
+    }
+  }
 
   function loadCollapsedGroups() {
     try {
@@ -35,6 +54,10 @@
     pendingImages: [], // {id, url, name, mime}
     followBottom: true,
     pollTimer: null,
+    recovering: false,
+    recoveryCancel: null,
+    recoveryTriggerNow: null,
+    dismissedTerminalNotices: new Set(),
     selectedHarness: "agy",
     filter: "",
     collapsedGroups: loadCollapsedGroups(),
@@ -44,23 +67,51 @@
     cwdVisibleItems: [],
   };
 
+  const voice = {
+    lang: loadVoiceLang(),
+    dictating: false,
+    dictationRec: null,
+    dictationPrefix: "",
+    callActive: false,
+    callPhase: "idle", // idle | listening | thinking | speaking | paused
+    callMuted: false,
+    callGeneration: 0,
+    callRec: null,
+    callTimer: null,
+    wakeLock: null,
+    transcript: "",
+  };
+
   const el = {
+    app: document.getElementById("app"),
     sidebar: document.getElementById("sidebar"),
     drawerScrim: document.getElementById("drawer-scrim"),
     sessionList: document.getElementById("session-list"),
     sessionSearch: document.getElementById("session-search"),
     chatTitle: document.getElementById("chat-title"),
     chatSubtitle: document.getElementById("chat-subtitle"),
+    chatTerminalBadge: document.getElementById("chat-terminal-badge"),
     chatBadge: document.getElementById("chat-badge"),
+    btnCall: document.getElementById("btn-call"),
     btnDeleteSession: document.getElementById("btn-delete-session"),
     messagesWrap: document.getElementById("messages-wrap"),
     messages: document.getElementById("messages"),
     btnLatest: document.getElementById("btn-latest"),
+    callBar: document.getElementById("call-bar"),
+    callStatusText: document.getElementById("call-status-text"),
+    callLangGroup: document.getElementById("call-lang-group"),
+    callTranscript: document.getElementById("call-transcript"),
+    btnCallAction: document.getElementById("btn-call-action"),
+    btnCallEnd: document.getElementById("btn-call-end"),
+    terminalNotice: document.getElementById("terminal-notice"),
+    btnNewSameFolder: document.getElementById("btn-new-same-folder"),
+    btnDismissTerminalNotice: document.getElementById("btn-dismiss-terminal-notice"),
     attachmentStrip: document.getElementById("attachment-strip"),
     dropHint: document.getElementById("drop-hint"),
     fileInput: document.getElementById("file-input"),
     btnAttach: document.getElementById("btn-attach"),
     promptInput: document.getElementById("prompt-input"),
+    btnMic: document.getElementById("btn-mic"),
     btnSend: document.getElementById("btn-send"),
     btnStop: document.getElementById("btn-stop"),
     statusLine: document.getElementById("status-line"),
@@ -607,6 +658,12 @@
         badge.className = "harness-pill " + s.harness;
         badge.textContent = s.harness;
         metaLeft.appendChild(badge);
+        if (s.open_in_terminal) {
+          const termBadge = document.createElement("span");
+          termBadge.className = "terminal-pill";
+          termBadge.textContent = "In terminal";
+          metaLeft.appendChild(termBadge);
+        }
         if (s.active) {
           const dot = document.createElement("span");
           dot.className = "active-dot";
@@ -628,13 +685,21 @@
     }
   }
 
+  function renderTerminalNotice() {
+    const s = state.activeSession;
+    const show = Boolean(s && s.open_in_terminal && !state.dismissedTerminalNotices.has(s.id));
+    el.terminalNotice.hidden = !show;
+  }
+
   function renderHeader() {
     const s = state.activeSession;
     if (!s) {
       el.chatTitle.textContent = "mbx-web";
       el.chatSubtitle.textContent = "";
+      el.chatTerminalBadge.hidden = true;
       el.chatBadge.hidden = true;
       el.btnDeleteSession.hidden = true;
+      renderTerminalNotice();
       return;
     }
     el.chatTitle.textContent = s.title || "Untitled session";
@@ -643,10 +708,12 @@
     if (s.model) subParts.push(s.model);
     if (s.source === "agy-db") subParts.push("imported");
     el.chatSubtitle.textContent = subParts.join("  ");
+    el.chatTerminalBadge.hidden = !Boolean(s.open_in_terminal);
     el.chatBadge.textContent = s.harness;
     el.chatBadge.className = "harness-pill " + s.harness;
     el.chatBadge.hidden = false;
     el.btnDeleteSession.hidden = s.source !== "managed";
+    renderTerminalNotice();
   }
 
   function buildDisclosure(summaryText, statusText, sections) {
@@ -877,8 +944,19 @@
     }
   }
 
+  function cancelRecovery() {
+    if (state.recoveryCancel) {
+      const fn = state.recoveryCancel;
+      state.recoveryCancel = null;
+      state.recoveryTriggerNow = null;
+      state.recovering = false;
+      fn();
+    }
+  }
+
   async function selectSession(id, keepScroll = false) {
     stopPoll();
+    cancelRecovery();
     try {
       const res = await apiFetch(`/api/sessions/${encodeURIComponent(id)}`);
       if (!res.ok) {
@@ -902,6 +980,51 @@
       }
     } catch {
       // handled by apiFetch
+    }
+  }
+
+  async function createNewChatInSameFolder() {
+    const cur = state.activeSession;
+    const roots = state.meta.roots || [];
+    const cwd = (cur && cur.cwd) || roots[0] || "";
+    if (!cwd) {
+      openNewDialog();
+      return;
+    }
+    el.btnNewSameFolder.disabled = true;
+    try {
+      const res = await apiFetch("/api/sessions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          harness: "agy",
+          cwd,
+          model: (cur && cur.model) || "",
+          title: "",
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setStatus(data.error || "Could not start new chat in folder.", true);
+        openNewDialog();
+        return;
+      }
+      stopPoll();
+      cancelRecovery();
+      state.activeId = data.id;
+      state.activeSession = data;
+      state.messages = [];
+      setStatus("");
+      renderHeader();
+      renderMessages();
+      await loadSessions();
+      if (window.matchMedia && window.matchMedia("(pointer: fine)").matches) {
+        el.promptInput.focus();
+      }
+    } catch {
+      setStatus("Could not start new chat in folder.", true);
+    } finally {
+      el.btnNewSameFolder.disabled = false;
     }
   }
 
@@ -1250,9 +1373,116 @@
     }
   }
 
+  // --- SSE reconnect recovery ---
+  async function recoverActiveTurn(sessionId, preSendCount) {
+    cancelRecovery();
+    state.recovering = true;
+    let cancelled = false;
+    let wakeWait = null;
+
+    state.recoveryCancel = () => {
+      cancelled = true;
+      if (wakeWait) {
+        const fn = wakeWait;
+        wakeWait = null;
+        fn();
+      }
+    };
+    state.recoveryTriggerNow = () => {
+      if (wakeWait) {
+        const fn = wakeWait;
+        wakeWait = null;
+        fn();
+      }
+    };
+
+    const waitMs = (ms) => new Promise((resolve) => {
+      if (cancelled) {
+        resolve();
+        return;
+      }
+      const tid = setTimeout(() => {
+        wakeWait = null;
+        resolve();
+      }, ms);
+      wakeWait = () => {
+        clearTimeout(tid);
+        resolve();
+      };
+    });
+
+    setStatus("Connection interrupted — syncing reply...");
+    const deadline = Date.now() + 120000;
+    let consecutiveFailures = 0;
+
+    try {
+      while (!cancelled && Date.now() < deadline) {
+        try {
+          const res = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}`);
+          if (!res.ok) {
+            consecutiveFailures++;
+            if (consecutiveFailures > 10) {
+              setStatus("Connection lost — tap Refresh to sync.", true);
+              return false;
+            }
+          } else {
+            consecutiveFailures = 0;
+            const data = await res.json();
+            if (cancelled) return false;
+            if (state.activeId && state.activeId !== sessionId && state.activeId !== data.session.id) {
+              return false;
+            }
+            state.activeId = data.session.id;
+            state.activeSession = data.session;
+            renderHeader();
+
+            const serverMsgs = Array.isArray(data.messages) ? data.messages : [];
+            if (!data.active) {
+              state.messages = serverMsgs;
+              if (serverMsgs.length > preSendCount) {
+                setStatus("");
+              } else {
+                setStatus("Connection interrupted before server received message.", true);
+              }
+              renderMessages();
+              scrollToBottom(false);
+              loadSessions();
+              return true;
+            }
+            if (serverMsgs.length > state.messages.length) {
+              state.messages = serverMsgs;
+              renderMessages();
+            }
+          }
+        } catch (err) {
+          if (err && err.message === "Authentication required") {
+            return false;
+          }
+          consecutiveFailures++;
+          if (consecutiveFailures > 10) {
+            setStatus("Connection lost — tap Refresh to sync.", true);
+            return false;
+          }
+        }
+        await waitMs(1500);
+      }
+
+      if (!cancelled && state.activeId) {
+        setStatus("Turn still running on server…");
+        state.pollTimer = setTimeout(() => selectSession(state.activeId, true), 1800);
+      }
+      return false;
+    } finally {
+      state.recovering = false;
+      state.recoveryCancel = null;
+      state.recoveryTriggerNow = null;
+    }
+  }
+
   // --- Sending & SSE streaming ---
   async function sendMessage() {
     if (state.streaming) return;
+    if (voice.dictating) stopDictation();
     const text = el.promptInput.value.trim();
     const images = [...state.pendingImages];
     if (!text && images.length === 0) return;
@@ -1262,7 +1492,11 @@
       return;
     }
 
+    stopPoll();
+    cancelRecovery();
+
     const targetId = state.activeSession.id;
+    const preSendCount = state.messages.length;
     el.promptInput.value = "";
     autoResizePrompt();
     state.pendingImages = [];
@@ -1309,6 +1543,11 @@
       });
     };
 
+    let recoveryTargetId = targetId;
+    let sawDone = false;
+    let needsRecovery = false;
+    let httpFailed = false;
+
     try {
       const res = await apiFetch(`/api/sessions/${encodeURIComponent(targetId)}/send`, {
         method: "POST",
@@ -1321,12 +1560,10 @@
       });
 
       if (!res.ok || !res.body) {
+        httpFailed = true;
         const errData = await res.json().catch(() => ({}));
         state.messages.pop();
         state.messages.push({ role: "error", text: errData.error || `Request failed (${res.status})` });
-        setStreaming(false);
-        state.streamAbort = null;
-        renderMessages();
         return;
       }
 
@@ -1343,10 +1580,13 @@
         }
         switch (evType || ev.type) {
           case "meta":
-            if (ev.session_id && ev.session_id !== state.activeId) {
-              state.activeId = ev.session_id;
-              state.activeSession.id = ev.session_id;
-              state.activeSession.source = "managed";
+            if (ev.session_id) {
+              recoveryTargetId = ev.session_id;
+              if (ev.session_id !== state.activeId) {
+                state.activeId = ev.session_id;
+                state.activeSession.id = ev.session_id;
+                state.activeSession.source = "managed";
+              }
             }
             if (ev.external_id) state.activeSession.external_id = ev.external_id;
             if (ev.title) state.activeSession.title = ev.title;
@@ -1380,6 +1620,7 @@
             }
             break;
           case "done":
+            sawDone = true;
             if (ev.cancelled) setStatus("Stopped.");
             break;
         }
@@ -1405,26 +1646,40 @@
           }
         }
       }
+
+      if (!sawDone && !ac.signal.aborted) {
+        needsRecovery = true;
+      }
     } catch (err) {
-      if (err && err.name !== "AbortError") {
-        state.messages.push({ role: "error", text: err.message || "Stream interrupted." });
+      if (err && err.name !== "AbortError" && err.message !== "Authentication required") {
+        needsRecovery = true;
       }
     } finally {
       state.streamAbort = null;
+    }
+
+    if (needsRecovery && !httpFailed) {
+      await recoverActiveTurn(recoveryTargetId, preSendCount);
       setStreaming(false);
-      // Drop empty placeholder assistant turn if only an error came back.
-      if (!assistantMsg.text && !assistantMsg.thinking && assistantMsg.tools.length === 0) {
-        const idx = state.messages.indexOf(assistantMsg);
-        if (idx >= 0) state.messages.splice(idx, 1);
-      }
       renderMessages();
       loadSessions();
+      return;
     }
+
+    setStreaming(false);
+    // Drop empty placeholder assistant turn if only an error came back.
+    if (!assistantMsg.text && !assistantMsg.thinking && assistantMsg.tools.length === 0) {
+      const idx = state.messages.indexOf(assistantMsg);
+      if (idx >= 0) state.messages.splice(idx, 1);
+    }
+    renderMessages();
+    loadSessions();
   }
 
   async function stopTurn() {
     if (!state.activeSession) return;
     setStatus("Stopping…");
+    cancelRecovery();
     try {
       await apiFetch(`/api/sessions/${encodeURIComponent(state.activeSession.id)}/cancel`, { method: "POST" });
     } catch {
@@ -1435,12 +1690,650 @@
     }
   }
 
+  // --- Viewport & mobile keyboard handling ---
+  function setupViewportHandling() {
+    let promptFocused = false;
+    let wasKeyboardOpen = false;
+
+    const syncViewport = () => {
+      const vv = window.visualViewport;
+      const isMobile = window.innerWidth <= 820;
+      let kbOpen = false;
+      if (vv && vv.height > 0) {
+        el.app.style.setProperty("--app-height", `${Math.round(vv.height)}px`);
+        kbOpen = (window.innerHeight - vv.height > 110) || (isMobile && promptFocused);
+      } else {
+        el.app.style.removeProperty("--app-height");
+        kbOpen = isMobile && promptFocused;
+      }
+      el.app.classList.toggle("keyboard-open", kbOpen);
+      if (kbOpen && !wasKeyboardOpen && state.followBottom) {
+        el.messagesWrap.scrollTo({ top: el.messagesWrap.scrollHeight, behavior: "smooth" });
+      }
+      wasKeyboardOpen = kbOpen;
+    };
+
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener("resize", syncViewport);
+      window.visualViewport.addEventListener("scroll", syncViewport);
+    }
+    window.addEventListener("resize", syncViewport);
+    el.promptInput.addEventListener("focusin", () => {
+      promptFocused = true;
+      syncViewport();
+    });
+    el.promptInput.addEventListener("focusout", () => {
+      promptFocused = false;
+      setTimeout(syncViewport, 50);
+    });
+    syncViewport();
+  }
+
+  // --- Voice: Dictation & Hands-Free Call Mode ---
+  function getSpeechRecognitionCtor() {
+    return window.SpeechRecognition || window.webkitSpeechRecognition || null;
+  }
+
+  function updateVoiceAvailability() {
+    const supported = Boolean(getSpeechRecognitionCtor());
+    el.btnMic.hidden = !supported;
+    el.btnCall.hidden = !supported;
+  }
+
+  function speakableText(md) {
+    if (!md) return "";
+    let s = String(md).replace(/\r\n/g, "\n");
+    // Replace fenced code blocks (including unclosed fences at EOF)
+    s = s.replace(/```[\s\S]*?```/g, " code omitted. ");
+    s = s.replace(/```[\s\S]*$/g, " code omitted. ");
+    // Images and links
+    s = s.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1");
+    s = s.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");
+    // Unwrap inline code backticks
+    s = s.replace(/`([^`\n]+)`/g, "$1");
+    // Strip URLs
+    s = s.replace(/\b(?:https?|file):\/\/[^\s<>()]+/gi, "");
+    s = s.replace(/\bwww\.[^\s<>()]+/gi, "");
+    // Strip file paths (~/, ./, ../, /abs/path) without mangling simple prose
+    s = s.replace(/(^|[\s([{"'])~\/[^\s,;)\]}"']+/g, "$1");
+    s = s.replace(/(^|[\s([{"'])(?:\.\.?\/|\/)[\w.@+-]+(?:\/[\w.@+-]+)*\/?/g, "$1");
+    s = s.replace(/(^|[\s([{"'])[\w.-]+(?:\/[\w.@+-]+){2,}\/?/g, "$1");
+    // Strip markdown table divider rows and pipes
+    s = s.replace(/^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/gm, "");
+    s = s.replace(/\|/g, ", ");
+    // Strip block syntax (headings, blockquotes, horizontal rules, bullets)
+    s = s.replace(/^\s*#{1,6}\s+/gm, "");
+    s = s.replace(/^\s*>\s?/gm, "");
+    s = s.replace(/^\s*([-*_]\s*){3,}$/gm, "");
+    s = s.replace(/^\s*[-*+]\s+/gm, "");
+    // Strip inline markdown punctuation
+    s = s.replace(/\*\*([^*]+)\*\*/g, "$1");
+    s = s.replace(/__([^_]+)__/g, "$1");
+    s = s.replace(/~~([^~]+)~~/g, "$1");
+    s = s.replace(/\*([^*\n]+)\*/g, "$1");
+    s = s.replace(/(^|\s)_([^_\n]+)_(?=\s|[.,!?;:]|$)/g, "$1$2");
+    s = s.replace(/[`*_~#]/g, "");
+    // Normalize whitespace and punctuation spacing
+    s = s.replace(/\s+/g, " ");
+    s = s.replace(/\s+([.,!?;:])/g, "$1");
+    s = s.replace(/\.{2,}/g, ".");
+    s = s.replace(/,\s*,+/g, ",");
+    return s.trim();
+  }
+
+  function splitSpeechChunks(text, maxLen = 220) {
+    const clean = String(text || "").trim();
+    if (!clean) return [];
+    const sentences = clean.match(/[^.!?]+[.!?]*\s*/g) || [clean];
+    const chunks = [];
+    let cur = "";
+
+    const pushLong = (seg) => {
+      let rem = seg.trim();
+      while (rem.length > maxLen) {
+        let cut = rem.lastIndexOf(", ", maxLen);
+        if (cut < maxLen * 0.4) cut = rem.lastIndexOf(" ", maxLen);
+        if (cut < 20) cut = maxLen;
+        chunks.push(rem.slice(0, cut).trim());
+        rem = rem.slice(cut).replace(/^[,\s]+/, "").trim();
+      }
+      if (rem) chunks.push(rem);
+    };
+
+    for (const raw of sentences) {
+      const part = raw.trim();
+      if (!part) continue;
+      if (part.length > maxLen) {
+        if (cur) {
+          chunks.push(cur.trim());
+          cur = "";
+        }
+        pushLong(part);
+        continue;
+      }
+      if (!cur) {
+        cur = part;
+      } else if (cur.length + 1 + part.length <= maxLen) {
+        cur += " " + part;
+      } else {
+        chunks.push(cur.trim());
+        cur = part;
+      }
+    }
+    if (cur) chunks.push(cur.trim());
+    return chunks;
+  }
+
+  function pickSpeechVoice(langPref) {
+    if (!("speechSynthesis" in window)) return null;
+    const voices = window.speechSynthesis.getVoices ? window.speechSynthesis.getVoices() : [];
+    if (!voices || voices.length === 0) return null;
+    const target = (langPref || navigator.language || "en-US").toLowerCase();
+    const prefix = target.split("-")[0];
+    const exactLocal = voices.find((v) => v.lang && v.lang.toLowerCase() === target && v.localService);
+    if (exactLocal) return exactLocal;
+    const exact = voices.find((v) => v.lang && v.lang.toLowerCase() === target);
+    if (exact) return exact;
+    const prefLocal = voices.find((v) => v.lang && v.lang.toLowerCase().startsWith(prefix) && v.localService);
+    if (prefLocal) return prefLocal;
+    const pref = voices.find((v) => v.lang && v.lang.toLowerCase().startsWith(prefix));
+    return pref || null;
+  }
+
+  function cancelSpeech() {
+    if ("speechSynthesis" in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  function primeSpeechSynthesis() {
+    if (!("speechSynthesis" in window) || typeof SpeechSynthesisUtterance === "undefined") return;
+    try {
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(" ");
+      u.volume = 0;
+      u.rate = 10;
+      window.speechSynthesis.speak(u);
+    } catch {
+      // ignore
+    }
+  }
+
+  async function acquireWakeLock() {
+    if (!voice.callActive || !navigator.wakeLock || typeof navigator.wakeLock.request !== "function") return;
+    if (voice.wakeLock) return;
+    try {
+      const sentinel = await navigator.wakeLock.request("screen");
+      if (!voice.callActive) {
+        sentinel.release().catch(() => {});
+        return;
+      }
+      voice.wakeLock = sentinel;
+      sentinel.addEventListener("release", () => {
+        if (voice.wakeLock === sentinel) voice.wakeLock = null;
+      });
+    } catch {
+      // wake lock optional
+    }
+  }
+
+  function releaseWakeLock() {
+    if (voice.wakeLock) {
+      const sentinel = voice.wakeLock;
+      voice.wakeLock = null;
+      sentinel.release().catch(() => {});
+    }
+  }
+
+  function clearCallTimer() {
+    if (voice.callTimer) {
+      clearTimeout(voice.callTimer);
+      voice.callTimer = null;
+    }
+  }
+
+  function stopCallRecognition() {
+    if (voice.callRec) {
+      const rec = voice.callRec;
+      voice.callRec = null;
+      rec.onresult = null;
+      rec.onerror = null;
+      rec.onend = null;
+      try {
+        rec.stop();
+      } catch {
+        try { rec.abort(); } catch { /* ignore */ }
+      }
+    }
+  }
+
+  // --- Composer Mic Dictation ---
+  function renderMicButton() {
+    el.btnMic.classList.toggle("listening", voice.dictating);
+    el.btnMic.setAttribute("aria-pressed", voice.dictating ? "true" : "false");
+    el.btnMic.title = voice.dictating ? "Stop dictation" : "Dictate message";
+  }
+
+  function stopDictation() {
+    voice.dictating = false;
+    if (voice.dictationRec) {
+      const rec = voice.dictationRec;
+      voice.dictationRec = null;
+      rec.onresult = null;
+      rec.onerror = null;
+      rec.onend = null;
+      try {
+        rec.stop();
+      } catch {
+        // ignore
+      }
+    }
+    renderMicButton();
+  }
+
+  function toggleDictation() {
+    if (voice.callActive) {
+      endCallMode();
+    }
+    if (voice.dictating) {
+      stopDictation();
+      return;
+    }
+    const Ctor = getSpeechRecognitionCtor();
+    if (!Ctor) return;
+
+    const rec = new Ctor();
+    rec.continuous = false;
+    rec.interimResults = true;
+    rec.maxAlternatives = 1;
+    if (voice.lang) rec.lang = voice.lang;
+
+    const existing = el.promptInput.value.trim();
+    voice.dictationPrefix = existing ? existing + " " : "";
+    voice.dictationRec = rec;
+    voice.dictating = true;
+    renderMicButton();
+    setStatus("Listening…");
+
+    let finalText = "";
+    rec.onresult = (event) => {
+      if (voice.dictationRec !== rec) return;
+      let interim = "";
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const res = event.results[i];
+        const seg = res[0] ? res[0].transcript : "";
+        if (res.isFinal) finalText += seg;
+        else interim += seg;
+      }
+      el.promptInput.value = voice.dictationPrefix + (finalText + interim).trimStart();
+      autoResizePrompt();
+    };
+
+    rec.onerror = (event) => {
+      if (voice.dictationRec !== rec) return;
+      const err = event && event.error;
+      if (err === "not-allowed" || err === "service-not-allowed") {
+        setStatus("Microphone permission denied. Allow mic access in browser settings.", true);
+      } else if (err && err !== "aborted" && err !== "no-speech") {
+        setStatus(`Voice input error: ${err}`, true);
+      }
+      stopDictation();
+    };
+
+    rec.onend = () => {
+      if (voice.dictationRec !== rec) return;
+      voice.dictationRec = null;
+      voice.dictating = false;
+      renderMicButton();
+      if (el.statusLine.textContent === "Listening…") {
+        setStatus("");
+      }
+    };
+
+    try {
+      rec.start();
+    } catch {
+      stopDictation();
+      setStatus("Could not start microphone.", true);
+    }
+  }
+
+  // --- Hands-Free Call Mode ---
+  function renderCallLangButtons() {
+    const btns = el.callLangGroup.querySelectorAll(".call-lang-btn");
+    btns.forEach((btn) => {
+      const sel = (btn.dataset.lang || "") === voice.lang;
+      btn.classList.toggle("selected", sel);
+      btn.setAttribute("aria-pressed", sel ? "true" : "false");
+    });
+  }
+
+  function renderCallBar() {
+    el.btnCall.classList.toggle("active", voice.callActive);
+    el.btnCall.setAttribute("aria-pressed", voice.callActive ? "true" : "false");
+    el.callBar.hidden = !voice.callActive;
+    if (!voice.callActive) return;
+
+    el.callBar.dataset.phase = voice.callPhase;
+    renderCallLangButtons();
+
+    const labels = {
+      listening: "Listening…",
+      thinking: "Thinking…",
+      speaking: "Speaking…",
+      paused: "Paused",
+    };
+    el.callStatusText.textContent = labels[voice.callPhase] || "Paused";
+
+    if (voice.callPhase === "listening") {
+      el.btnCallAction.textContent = "Mute";
+      el.callTranscript.textContent = voice.transcript || "Speak now…";
+    } else if (voice.callPhase === "thinking") {
+      el.btnCallAction.textContent = voice.callMuted ? "Unmute" : "Mute";
+      el.callTranscript.textContent = voice.transcript || "Waiting for reply…";
+    } else if (voice.callPhase === "speaking") {
+      el.btnCallAction.textContent = "Interrupt";
+      el.callTranscript.textContent = voice.transcript || "Speaking reply…";
+    } else {
+      el.btnCallAction.textContent = "Tap to speak";
+      el.callTranscript.textContent = voice.transcript || (state.activeSession ? "Paused — tap to speak." : "Select or start a chat, then tap to speak.");
+    }
+  }
+
+  function setCallPhase(phase, transcriptText) {
+    voice.callPhase = phase;
+    if (typeof transcriptText === "string") {
+      voice.transcript = transcriptText;
+    }
+    renderCallBar();
+  }
+
+  function scheduleCallStep(ms, gen, fn) {
+    clearCallTimer();
+    voice.callTimer = setTimeout(() => {
+      voice.callTimer = null;
+      if (!voice.callActive || gen !== voice.callGeneration) return;
+      fn();
+    }, ms);
+  }
+
+  function speakChunksSequential(chunks, gen) {
+    return new Promise((resolve) => {
+      if (!("speechSynthesis" in window) || typeof SpeechSynthesisUtterance === "undefined" || chunks.length === 0) {
+        resolve(false);
+        return;
+      }
+      let idx = 0;
+      const chosenVoice = pickSpeechVoice(voice.lang);
+
+      const speakNext = () => {
+        if (!voice.callActive || voice.callMuted || gen !== voice.callGeneration) {
+          resolve(false);
+          return;
+        }
+        if (idx >= chunks.length) {
+          resolve(true);
+          return;
+        }
+        const chunk = chunks[idx++];
+        voice.transcript = chunk;
+        renderCallBar();
+
+        const u = new SpeechSynthesisUtterance(chunk);
+        if (voice.lang) u.lang = voice.lang;
+        else if (chosenVoice && chosenVoice.lang) u.lang = chosenVoice.lang;
+        if (chosenVoice) u.voice = chosenVoice;
+
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          speakNext();
+        };
+        u.onend = done;
+        u.onerror = done;
+
+        try {
+          window.speechSynthesis.speak(u);
+        } catch {
+          resolve(false);
+        }
+      };
+
+      cancelSpeech();
+      speakNext();
+    });
+  }
+
+  function startCallListening(gen) {
+    if (!voice.callActive || voice.callMuted || gen !== voice.callGeneration) return;
+    if (!state.activeSession) {
+      setCallPhase("paused", "Select or start a chat, then tap to speak.");
+      return;
+    }
+    const Ctor = getSpeechRecognitionCtor();
+    if (!Ctor) {
+      endCallMode();
+      return;
+    }
+
+    stopCallRecognition();
+    cancelSpeech();
+    setCallPhase("listening", "");
+
+    const rec = new Ctor();
+    rec.continuous = false;
+    rec.interimResults = true;
+    rec.maxAlternatives = 1;
+    if (voice.lang) rec.lang = voice.lang;
+    voice.callRec = rec;
+
+    let finalTranscript = "";
+    let sawNoSpeech = false;
+    let fatalError = false;
+
+    rec.onresult = (event) => {
+      if (!voice.callActive || gen !== voice.callGeneration || voice.callRec !== rec) return;
+      let interim = "";
+      let gotFinal = false;
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const res = event.results[i];
+        const seg = res[0] ? res[0].transcript : "";
+        if (res.isFinal) {
+          finalTranscript += seg;
+          gotFinal = true;
+        } else {
+          interim += seg;
+        }
+      }
+      const preview = (finalTranscript + interim).trim();
+      if (preview) {
+        voice.transcript = preview;
+        renderCallBar();
+      }
+      if (gotFinal && finalTranscript.trim()) {
+        // Strictly stop recognition FIRST before sending.
+        try {
+          rec.stop();
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    rec.onerror = (event) => {
+      if (!voice.callActive || gen !== voice.callGeneration || voice.callRec !== rec) return;
+      const err = event && event.error;
+      if (err === "no-speech") {
+        sawNoSpeech = true;
+        return;
+      }
+      if (err === "aborted") {
+        return;
+      }
+      if (err === "not-allowed" || err === "service-not-allowed") {
+        fatalError = true;
+        setStatus("Microphone permission denied. Allow mic access in browser settings.", true);
+        endCallMode();
+        return;
+      }
+      fatalError = true;
+      setStatus(`Voice error: ${err || "unavailable"}`, true);
+      voice.callMuted = true;
+      setCallPhase("paused", "Paused after voice error — tap to retry.");
+    };
+
+    rec.onend = () => {
+      if (voice.callRec === rec) voice.callRec = null;
+      if (!voice.callActive || gen !== voice.callGeneration || fatalError) return;
+
+      const spoken = finalTranscript.trim();
+      if (spoken) {
+        // Wait 150ms after recognition stops before starting the turn.
+        setCallPhase("thinking", spoken);
+        scheduleCallStep(150, gen, async () => {
+          if (!voice.callActive || gen !== voice.callGeneration) return;
+          const prevCount = state.messages.length;
+          el.promptInput.value = spoken;
+          autoResizePrompt();
+          await sendMessage();
+          if (!voice.callActive || gen !== voice.callGeneration) return;
+
+          // Find newest assistant reply from this turn.
+          let replyText = "";
+          for (let i = state.messages.length - 1; i >= prevCount; i--) {
+            if (state.messages[i] && state.messages[i].role === "assistant" && state.messages[i].text) {
+              replyText = state.messages[i].text;
+              break;
+            }
+          }
+
+          if (voice.callMuted) {
+            setCallPhase("paused", "Muted — tap to speak.");
+            return;
+          }
+
+          const spokenReply = speakableText(replyText);
+          const chunks = splitSpeechChunks(spokenReply, 220);
+          if (chunks.length > 0 && "speechSynthesis" in window) {
+            setCallPhase("speaking", chunks[0]);
+            const finished = await speakChunksSequential(chunks, gen);
+            if (!voice.callActive || gen !== voice.callGeneration) return;
+            if (!finished || voice.callMuted) {
+              if (voice.callMuted) setCallPhase("paused", "Paused — tap to speak.");
+              return;
+            }
+            // Critical 350ms iOS Safari audio-session release grace window.
+            setCallPhase("listening", "");
+            scheduleCallStep(350, gen, () => startCallListening(gen));
+          } else {
+            scheduleCallStep(350, gen, () => startCallListening(gen));
+          }
+        });
+        return;
+      }
+
+      if (!voice.callMuted && (sawNoSpeech || voice.callPhase === "listening")) {
+        scheduleCallStep(250, gen, () => startCallListening(gen));
+      }
+    };
+
+    try {
+      rec.start();
+    } catch {
+      voice.callRec = null;
+      voice.callMuted = true;
+      setCallPhase("paused", "Tap to start listening.");
+    }
+  }
+
+  function startCallMode() {
+    if (!getSpeechRecognitionCtor()) return;
+    if (voice.dictating) stopDictation();
+    voice.callGeneration++;
+    const gen = voice.callGeneration;
+    voice.callActive = true;
+    voice.callMuted = false;
+    voice.transcript = "";
+    clearCallTimer();
+    stopCallRecognition();
+    primeSpeechSynthesis();
+    acquireWakeLock();
+
+    if (!state.activeSession) {
+      voice.callMuted = true;
+      setCallPhase("paused", "Select or start a chat, then tap to speak.");
+      return;
+    }
+    if (state.streaming) {
+      setCallPhase("thinking", "Waiting for active reply…");
+      return;
+    }
+    startCallListening(gen);
+  }
+
+  function endCallMode() {
+    voice.callGeneration++;
+    voice.callActive = false;
+    voice.callMuted = false;
+    voice.callPhase = "idle";
+    voice.transcript = "";
+    clearCallTimer();
+    stopCallRecognition();
+    cancelSpeech();
+    releaseWakeLock();
+    renderCallBar();
+  }
+
+  function handleCallPrimaryAction() {
+    if (!voice.callActive) return;
+    if (voice.callPhase === "speaking") {
+      // Interrupt speaking: cancel speech, wait 350ms iOS audio release, resume listening.
+      voice.callGeneration++;
+      const gen = voice.callGeneration;
+      voice.callMuted = false;
+      clearCallTimer();
+      cancelSpeech();
+      setCallPhase("listening", "");
+      scheduleCallStep(350, gen, () => startCallListening(gen));
+      return;
+    }
+    if (voice.callPhase === "listening") {
+      voice.callGeneration++;
+      voice.callMuted = true;
+      clearCallTimer();
+      stopCallRecognition();
+      setCallPhase("paused", "Muted — tap to speak.");
+      return;
+    }
+    if (voice.callPhase === "thinking") {
+      voice.callMuted = !voice.callMuted;
+      renderCallBar();
+      return;
+    }
+    // Paused -> resume listening
+    voice.callGeneration++;
+    const gen = voice.callGeneration;
+    voice.callMuted = false;
+    clearCallTimer();
+    primeSpeechSynthesis();
+    startCallListening(gen);
+  }
+
   // --- Wire events ---
   document.getElementById("btn-menu").addEventListener("click", () => openDrawer(true));
   el.drawerScrim.addEventListener("click", () => openDrawer(false));
   document.getElementById("btn-new-session").addEventListener("click", () => { openDrawer(false); openNewDialog(); });
   document.getElementById("btn-refresh").addEventListener("click", loadSessions);
   document.getElementById("btn-sign-out").addEventListener("click", async () => {
+    stopPoll();
+    cancelRecovery();
+    stopDictation();
+    endCallMode();
     await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
     state.sessions = [];
     state.activeSession = null;
@@ -1450,6 +2343,49 @@
     renderHeader();
     renderMessages();
     showAuth();
+  });
+
+  el.btnNewSameFolder.addEventListener("click", createNewChatInSameFolder);
+  el.btnDismissTerminalNotice.addEventListener("click", () => {
+    if (state.activeSession) {
+      state.dismissedTerminalNotices.add(state.activeSession.id);
+    }
+    renderTerminalNotice();
+  });
+
+  el.btnMic.addEventListener("click", toggleDictation);
+  el.btnCall.addEventListener("click", () => {
+    if (voice.callActive) endCallMode();
+    else startCallMode();
+  });
+  el.btnCallAction.addEventListener("click", handleCallPrimaryAction);
+  el.btnCallEnd.addEventListener("click", endCallMode);
+  el.callLangGroup.addEventListener("click", (e) => {
+    const btn = e.target.closest(".call-lang-btn");
+    if (!btn) return;
+    const nextLang = btn.dataset.lang || "";
+    if (!VALID_VOICE_LANGS.has(nextLang)) return;
+    voice.lang = nextLang;
+    saveVoiceLang(nextLang);
+    renderCallLangButtons();
+    if (voice.callActive && voice.callPhase === "listening") {
+      voice.callGeneration++;
+      const gen = voice.callGeneration;
+      stopCallRecognition();
+      scheduleCallStep(150, gen, () => startCallListening(gen));
+    }
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible") return;
+    if (state.recoveryTriggerNow) {
+      state.recoveryTriggerNow();
+    } else if (state.activeId && !state.streamAbort && (state.pollTimer || (state.activeSession && state.activeSession.active))) {
+      selectSession(state.activeId, true);
+    }
+    if (voice.callActive) {
+      acquireWakeLock();
+    }
   });
 
   el.btnDeleteSession.addEventListener("click", async () => {
@@ -1623,7 +2559,16 @@
     el.lightboxImg.src = "";
   });
 
+  window.__mbxWeb = Object.freeze({
+    speakableText,
+    splitSpeechChunks,
+    updateVoiceAvailability,
+  });
+
   registerSW();
+  setupViewportHandling();
+  updateVoiceAvailability();
+  renderCallLangButtons();
   renderHeader();
   renderMessages();
   bootstrap();

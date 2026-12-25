@@ -42,10 +42,29 @@ type server struct {
 	runs     *RunManager
 	agyBin   string
 	codexBin string
+	agyBase  string // optional override for tests
 
 	modelMu     sync.Mutex
 	agyModels   []modelOption
 	agyModelsAt time.Time
+}
+
+func (s *server) agyBaseDir() string {
+	if s.agyBase != "" {
+		return s.agyBase
+	}
+	return agyBaseDir()
+}
+
+func (s *server) markSessionPresence(sess *Session) {
+	if sess == nil {
+		return
+	}
+	if sess.Harness == "agy" && sess.ExternalID != "" && !sess.Active {
+		sess.OpenInTerminal = isAgySessionLockedInBase(s.agyBaseDir(), sess.ExternalID)
+	} else {
+		sess.OpenInTerminal = false
+	}
 }
 
 func envOr(key, fallback string) string {
@@ -287,17 +306,19 @@ func (s *server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	seenAgy := make(map[string]bool)
 	for _, sess := range managed {
 		sess.Active = s.runs.isActive(sess.ID)
+		s.markSessionPresence(sess)
 		if sess.Harness == "agy" && sess.ExternalID != "" {
 			seenAgy[sess.ExternalID] = true
 		}
 	}
 	out := make([]*Session, 0, len(managed)+20)
 	out = append(out, managed...)
-	for _, dbSess := range listAgySummaries(r.Context(), 25) {
+	for _, dbSess := range listAgySummariesFromBase(r.Context(), s.agyBaseDir(), 25) {
 		if seenAgy[dbSess.ExternalID] {
 			continue
 		}
 		cp := dbSess
+		s.markSessionPresence(&cp)
 		out = append(out, &cp)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": out})
@@ -334,13 +355,14 @@ func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if sess, ok := s.sessions.get(id); ok {
 		sess.Active = s.runs.isActive(sess.ID)
+		s.markSessionPresence(sess)
 		msgs, err := s.sessions.readHistory(id)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to read history"})
 			return
 		}
 		if len(msgs) == 0 && sess.Harness == "agy" && sess.ExternalID != "" {
-			if imported, err := readAgyTranscript(sess.ExternalID); err == nil {
+			if imported, err := readAgyTranscriptFromBase(s.agyBaseDir(), sess.ExternalID); err == nil {
 				msgs = imported
 			}
 		}
@@ -356,9 +378,10 @@ func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		extID := strings.TrimPrefix(id, agySessionPrefix)
 		if existing, ok := s.sessions.findByExternalID("agy", extID); ok {
 			existing.Active = s.runs.isActive(existing.ID)
+			s.markSessionPresence(existing)
 			msgs, _ := s.sessions.readHistory(existing.ID)
 			if len(msgs) == 0 {
-				if imported, err := readAgyTranscript(extID); err == nil {
+				if imported, err := readAgyTranscriptFromBase(s.agyBaseDir(), extID); err == nil {
 					msgs = imported
 				}
 			}
@@ -369,13 +392,13 @@ func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		msgs, err := readAgyTranscript(extID)
+		msgs, err := readAgyTranscriptFromBase(s.agyBaseDir(), extID)
 		if err != nil {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
 			return
 		}
 		var meta Session
-		for _, dbSess := range listAgySummaries(r.Context(), 50) {
+		for _, dbSess := range listAgySummariesFromBase(r.Context(), s.agyBaseDir(), 50) {
 			if dbSess.ExternalID == extID {
 				meta = dbSess
 				break
@@ -399,6 +422,7 @@ func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 				Source:     "agy-db",
 			}
 		}
+		s.markSessionPresence(&meta)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"session":  meta,
 			"messages": msgs,
@@ -443,7 +467,7 @@ func (s *server) ensureManagedSession(r *http.Request, id string) (*Session, err
 		return existing, nil
 	}
 	var cwd, title string
-	for _, dbSess := range listAgySummaries(r.Context(), 50) {
+	for _, dbSess := range listAgySummariesFromBase(r.Context(), s.agyBaseDir(), 50) {
 		if dbSess.ExternalID == extID {
 			cwd = dbSess.Cwd
 			title = dbSess.Title
@@ -603,13 +627,14 @@ func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
 		defer s.runs.finish(sess.ID, run)
 
 		var (
-			textBuf     strings.Builder
-			thinkBuf    strings.Builder
-			tools       []ToolEntry
-			toolIdx     = make(map[string]int)
-			finalUsage  *Usage
-			lastErr     string
-			savedExtID  = sess.ExternalID
+			textBuf    strings.Builder
+			thinkBuf   strings.Builder
+			tools      []ToolEntry
+			toolIdx    = make(map[string]int)
+			finalUsage *Usage
+			lastErr    string
+			savedExtID = sess.ExternalID
+			doneEv     *StreamEvent
 		)
 
 		executeTurn(runCtx, run, runReq, func(ev StreamEvent) {
@@ -655,6 +680,10 @@ func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
 				}
 			case "error":
 				lastErr = ev.Error
+			case "done":
+				cp := ev
+				doneEv = &cp
+				return
 			}
 			run.emit(ev)
 		})
@@ -679,6 +708,9 @@ func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
 				cur.ExternalID = savedExtID
 			}
 		})
+		if doneEv != nil {
+			run.emit(*doneEv)
+		}
 	}()
 
 	copyStream(w, flusher.Flush, subCh, r.Context().Done())

@@ -47,7 +47,7 @@ body {
   display: grid;
   grid-template-columns: 268px minmax(0, 1fr);
   height: 100vh;
-  height: 100dvh;
+  height: var(--app-height, 100dvh);
   overflow: hidden;
   background: var(--bg-canvas);
 }
@@ -338,6 +338,37 @@ body {
 .harness-pill.codex {
   color: var(--badge-codex);
   background: rgba(114, 179, 155, 0.14);
+}
+
+.terminal-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  line-height: 1.4;
+  color: var(--accent-amber);
+  background: rgba(217, 155, 67, 0.14);
+  border: 1px solid rgba(217, 155, 67, 0.3);
+  white-space: nowrap;
+}
+
+.session-item-meta-left .terminal-pill {
+  margin-left: 5px;
+  padding: 1px 6px;
+  font-size: 10px;
+}
+
+.call-toggle-btn.active {
+  color: var(--accent-ink);
+  background: var(--accent-amber);
+}
+
+.call-toggle-btn.active:hover {
+  color: var(--accent-ink);
+  background: var(--accent-amber-hover);
 }
 
 .active-dot {
@@ -833,10 +864,238 @@ body {
   color: var(--ink-subtle);
 }
 
-.attach-btn {
+.attach-btn,
+.mic-btn {
   width: 38px;
   height: 38px;
   flex-shrink: 0;
+}
+
+.mic-btn.listening {
+  color: var(--accent-ink);
+  background: var(--accent-amber);
+  animation: voice-pulse 1.35s ease-in-out infinite;
+}
+
+.mic-btn.listening:hover {
+  color: var(--accent-ink);
+  background: var(--accent-amber-hover);
+}
+
+@keyframes voice-pulse {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(217, 155, 67, 0.55);
+  }
+  50% {
+    box-shadow: 0 0 0 7px rgba(217, 155, 67, 0);
+  }
+}
+
+.terminal-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: rgba(217, 155, 67, 0.1);
+  border: 1px solid rgba(217, 155, 67, 0.34);
+  font-size: 12.5px;
+  color: var(--ink-primary);
+}
+
+.terminal-notice-text {
+  flex: 1 1 180px;
+  min-width: 0;
+  color: #f0d7ae;
+}
+
+.terminal-notice-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.btn-notice {
+  background: rgba(217, 155, 67, 0.2);
+  border-color: rgba(217, 155, 67, 0.5);
+  color: var(--ink-primary);
+}
+
+.btn-notice:hover:not(:disabled) {
+  background: var(--accent-amber);
+  color: var(--accent-ink);
+}
+
+.notice-dismiss {
+  width: 28px;
+  height: 28px;
+  font-size: 16px;
+  line-height: 1;
+}
+
+/* Hands-free Call Mode bar */
+.call-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--bg-rail);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.28);
+}
+
+.call-bar-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.call-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.call-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ink-subtle);
+  flex-shrink: 0;
+}
+
+.call-bar[data-phase="listening"] .call-status-pill {
+  border-color: rgba(217, 155, 67, 0.55);
+  color: #f3d29b;
+}
+
+.call-bar[data-phase="listening"] .call-status-dot {
+  background: var(--accent-amber);
+  animation: voice-pulse 1.35s ease-in-out infinite;
+}
+
+.call-bar[data-phase="thinking"] .call-status-pill {
+  border-color: rgba(123, 166, 214, 0.55);
+  color: #bcd6f2;
+}
+
+.call-bar[data-phase="thinking"] .call-status-dot {
+  background: var(--badge-agy);
+}
+
+.call-bar[data-phase="speaking"] .call-status-pill {
+  border-color: rgba(95, 169, 128, 0.55);
+  color: #b5e4ca;
+}
+
+.call-bar[data-phase="speaking"] .call-status-dot {
+  background: var(--status-ok);
+  animation: voice-pulse 1.35s ease-in-out infinite;
+}
+
+.call-lang-group {
+  display: inline-flex;
+  align-items: center;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  padding: 2px;
+  gap: 2px;
+}
+
+.call-lang-btn {
+  border: none;
+  background: transparent;
+  color: var(--ink-muted);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 5px 9px;
+  border-radius: 6px;
+  cursor: pointer;
+  min-height: 30px;
+}
+
+.call-lang-btn.selected {
+  background: var(--accent-amber);
+  color: var(--accent-ink);
+}
+
+.call-transcript {
+  font-size: 14px;
+  line-height: 1.4;
+  color: var(--ink-muted);
+  min-height: 20px;
+  max-height: 60px;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow-wrap: anywhere;
+}
+
+.call-bar[data-phase="listening"] .call-transcript {
+  color: var(--ink-primary);
+}
+
+.call-bar-actions {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 10px;
+}
+
+.call-action-btn,
+.call-end-btn {
+  min-height: 48px;
+  font-size: 15px;
+  font-weight: 650;
+  border-radius: 10px;
+  padding: 0 18px;
+}
+
+.call-action-btn {
+  background: var(--accent-amber);
+  color: var(--accent-ink);
+}
+
+.call-action-btn:hover:not(:disabled) {
+  background: var(--accent-amber-hover);
+}
+
+.call-bar[data-phase="listening"] .call-action-btn,
+.call-bar[data-phase="thinking"] .call-action-btn {
+  background: var(--bg-surface);
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
+}
+
+.call-bar[data-phase="speaking"] .call-action-btn {
+  background: rgba(95, 169, 128, 0.22);
+  border-color: rgba(95, 169, 128, 0.55);
+  color: #d6f2e2;
+}
+
+.call-end-btn {
+  background: rgba(212, 106, 106, 0.18);
+  border-color: rgba(212, 106, 106, 0.5);
+  color: #f4c1c1;
+}
+
+.call-end-btn:hover:not(:disabled) {
+  background: rgba(212, 106, 106, 0.32);
 }
 
 .send-btn,
@@ -1298,7 +1557,7 @@ a:focus-visible {
   }
 
   .composer-bar {
-    padding: 8px 10px calc(10px + env(safe-area-inset-bottom));
+    padding: 7px 10px max(8px, calc(env(safe-area-inset-bottom) - 18px));
   }
 
   .modal {
@@ -1322,13 +1581,20 @@ a:focus-visible {
   }
 }
 
+.app-shell.keyboard-open .composer-bar {
+  padding-bottom: 6px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .sidebar,
   .disclosure > summary::before,
   .session-group-left::before {
     transition: none;
   }
-  .stream-cursor {
+  .stream-cursor,
+  .mic-btn.listening,
+  .call-bar[data-phase="listening"] .call-status-dot,
+  .call-bar[data-phase="speaking"] .call-status-dot {
     animation: none;
   }
 }

@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -868,6 +869,165 @@ echo '{"event":"result","result":{"conversation_id":"agy-title-1","status":"SUCC
 	}
 	if strings.Contains(payload.Session.Title, "More context") {
 		t.Fatalf("expected only first line in derived title, got %q", payload.Session.Title)
+	}
+}
+
+func TestIsAgySessionLockedAndPresenceAPI(t *testing.T) {
+	base := t.TempDir()
+	presenceDir := filepath.Join(base, "presence")
+	if err := os.MkdirAll(presenceDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Negative cases: missing file and invalid traversal id.
+	if isAgySessionLockedInBase(base, "missing-conv") {
+		t.Fatal("missing lock file must not report locked")
+	}
+	if isAgySessionLockedInBase(base, "../escape") {
+		t.Fatal("invalid external id must not report locked")
+	}
+
+	// Stale unlocked lock file must return false.
+	stalePath := filepath.Join(presenceDir, "stale-conv.lock")
+	if err := os.WriteFile(stalePath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if isAgySessionLockedInBase(base, "stale-conv") {
+		t.Fatal("stale unlocked lock file must return false")
+	}
+
+	// Actively flock-locked file must return true.
+	livePath := filepath.Join(presenceDir, "live-conv.lock")
+	liveFile, err := os.OpenFile(livePath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(liveFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		liveFile.Close()
+		t.Fatalf("acquire test flock: %v", err)
+	}
+	defer func() {
+		_ = syscall.Flock(int(liveFile.Fd()), syscall.LOCK_UN)
+		_ = liveFile.Close()
+	}()
+
+	if !isAgySessionLockedInBase(base, "live-conv") {
+		t.Fatal("actively flock-locked file must return true")
+	}
+
+	// Verify API list + get endpoints populate open_in_terminal accurately.
+	srv, ts, tok, rootDir, _ := newTestServer(t, "nonexistent-agy", "nonexistent-codex")
+	srv.agyBase = base
+
+	liveSess, err := srv.sessions.create("agy", rootDir, "", "Live terminal chat", "live-conv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleSess, err := srv.sessions.create("agy", rootDir, "", "Stale terminal chat", "stale-conv")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	listReq, _ := http.NewRequest("GET", ts.URL+"/api/sessions", nil)
+	listReq.Header.Set("Authorization", "Bearer "+tok)
+	listRes, err := http.DefaultClient.Do(listReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listPayload struct {
+		Sessions []Session `json:"sessions"`
+	}
+	if err := json.NewDecoder(listRes.Body).Decode(&listPayload); err != nil {
+		t.Fatal(err)
+	}
+	listRes.Body.Close()
+
+	byID := make(map[string]Session, len(listPayload.Sessions))
+	for _, s := range listPayload.Sessions {
+		byID[s.ID] = s
+	}
+	if !byID[liveSess.ID].OpenInTerminal {
+		t.Fatalf("expected live session open_in_terminal=true in list, got %+v", byID[liveSess.ID])
+	}
+	if byID[staleSess.ID].OpenInTerminal {
+		t.Fatalf("expected stale session open_in_terminal=false in list, got %+v", byID[staleSess.ID])
+	}
+
+	getSession := func(id string) Session {
+		req, _ := http.NewRequest("GET", ts.URL+"/api/sessions/"+id, nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var p struct {
+			Session Session `json:"session"`
+		}
+		if err := json.NewDecoder(res.Body).Decode(&p); err != nil {
+			t.Fatal(err)
+		}
+		return p.Session
+	}
+
+	if got := getSession(liveSess.ID); !got.OpenInTerminal {
+		t.Fatalf("expected live session open_in_terminal=true on GET, got %+v", got)
+	}
+	if got := getSession(staleSess.ID); got.OpenInTerminal {
+		t.Fatalf("expected stale session open_in_terminal=false on GET, got %+v", got)
+	}
+
+	// Unlock and confirm presence clears immediately.
+	_ = syscall.Flock(int(liveFile.Fd()), syscall.LOCK_UN)
+	if got := getSession(liveSess.ID); got.OpenInTerminal {
+		t.Fatalf("expected unlocked session open_in_terminal=false, got %+v", got)
+	}
+}
+
+func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
+	checks := map[string][]string{
+		"static/sw.js": {
+			"mbx-web-shell-v4",
+		},
+		"static/style.css": {
+			"--app-height",
+			"keyboard-open",
+			"max(8px, calc(env(safe-area-inset-bottom) - 18px))",
+			".call-bar",
+			".terminal-notice",
+			".terminal-pill",
+		},
+		"static/index.html": {
+			"id=\"btn-mic\"",
+			"id=\"btn-call\"",
+			"id=\"call-bar\"",
+			"id=\"terminal-notice\"",
+			"id=\"btn-new-same-folder\"",
+			"id=\"chat-terminal-badge\"",
+		},
+		"static/app.js": {
+			"visualViewport",
+			"keyboard-open",
+			"recoverActiveTurn",
+			"visibilitychange",
+			"open_in_terminal",
+			"speakableText",
+			"splitSpeechChunks",
+			"wakeLock",
+		},
+	}
+
+	for path, needles := range checks {
+		raw, err := staticFS.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read embedded %s: %v", path, err)
+		}
+		content := string(raw)
+		for _, needle := range needles {
+			if !strings.Contains(content, needle) {
+				t.Errorf("%s missing expected marker %q", path, needle)
+			}
+		}
 	}
 }
 

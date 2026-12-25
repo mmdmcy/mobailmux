@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -25,6 +26,35 @@ func agyBaseDir() string {
 		return ""
 	}
 	return filepath.Join(home, ".gemini", "antigravity-cli")
+}
+
+// isAgySessionLocked reports whether a live CLI process currently holds an
+// exclusive advisory flock on the agy presence lock file for externalID.
+func isAgySessionLocked(externalID string) bool {
+	return isAgySessionLockedInBase(agyBaseDir(), externalID)
+}
+
+func isAgySessionLockedInBase(base, externalID string) bool {
+	if base == "" || !safeIDRe.MatchString(externalID) || strings.Contains(externalID, "..") {
+		return false
+	}
+	presenceDir := filepath.Join(base, "presence")
+	lockPath := filepath.Join(presenceDir, externalID+".lock")
+	if !pathWithin(lockPath, presenceDir) {
+		return false
+	}
+	f, err := os.Open(lockPath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+
+	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if err != nil {
+		return errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)
+	}
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	return false
 }
 
 // listAgySummaries performs an optional read-only query of agy's summaries DB.

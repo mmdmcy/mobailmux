@@ -20,16 +20,17 @@ var safeIDRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
 
 // Session tracks a local mbx-web chat thread and its CLI resume ID.
 type Session struct {
-	ID         string    `json:"id"`
-	Harness    string    `json:"harness"` // "agy" or "codex"
-	ExternalID string    `json:"external_id,omitempty"`
-	Cwd        string    `json:"cwd"`
-	Model      string    `json:"model,omitempty"`
-	Title      string    `json:"title"`
-	Source     string    `json:"source,omitempty"` // "managed" or "agy-db"
-	CreatedAt  time.Time `json:"created_at"`
-	UpdatedAt  time.Time `json:"updated_at"`
-	Active     bool      `json:"active,omitempty"`
+	ID             string    `json:"id"`
+	Harness        string    `json:"harness"` // "agy" or "codex"
+	ExternalID     string    `json:"external_id,omitempty"`
+	Cwd            string    `json:"cwd"`
+	Model          string    `json:"model,omitempty"`
+	Title          string    `json:"title"`
+	Source         string    `json:"source,omitempty"` // "managed" or "agy-db"
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
+	Active         bool      `json:"active,omitempty"`
+	OpenInTerminal bool      `json:"open_in_terminal,omitempty"`
 }
 
 // Usage captures token counts reported by a CLI harness.
