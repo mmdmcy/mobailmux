@@ -364,6 +364,87 @@ func isAgyDBLockedInProcLocks(base, externalID string, lockedInodes map[string]b
 	return lockedInodes[devInodeKey(uint64(st.Dev), uint64(st.Ino))]
 }
 
+// lockedAgyParentIDs finds any conversation IDs in <base>/conversations/*.db
+// currently locked in procLocks and returns their parent/spawner conversation
+// IDs from conversation_summaries.db so a parent conversation waiting on a live
+// terminal subagent also reports open_in_terminal=true.
+func lockedAgyParentIDs(ctx context.Context, base string, procLocks map[string]bool) map[string]bool {
+	if base == "" || len(procLocks) == 0 {
+		return nil
+	}
+	convDir := filepath.Join(base, "conversations")
+	entries, err := os.ReadDir(convDir)
+	if err != nil {
+		return nil
+	}
+	var lockedIDs []string
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".db") {
+			continue
+		}
+		id := strings.TrimSuffix(e.Name(), ".db")
+		if !safeIDRe.MatchString(id) || strings.ContainsAny(id, "'\"\\") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok || st == nil {
+			continue
+		}
+		if procLocks[devInodeKey(uint64(st.Dev), uint64(st.Ino))] {
+			lockedIDs = append(lockedIDs, id)
+		}
+	}
+	if len(lockedIDs) == 0 {
+		return nil
+	}
+	dbPath := filepath.Join(base, "conversation_summaries.db")
+	if _, err := os.Stat(dbPath); err != nil {
+		return nil
+	}
+	sqliteBin, err := exec.LookPath("sqlite3")
+	if err != nil {
+		return nil
+	}
+	quoted := make([]string, 0, len(lockedIDs))
+	for _, id := range lockedIDs {
+		quoted = append(quoted, "'"+id+"'")
+	}
+	qctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	query := "SELECT COALESCE(parent_conversation_id, '') AS parent_id, " +
+		"COALESCE(spawner_conversation_id, '') AS spawner_id " +
+		"FROM conversation_summaries WHERE conversation_id IN (" + strings.Join(quoted, ",") + ");"
+	cmd := exec.CommandContext(qctx, sqliteBin, "-readonly", "-cmd", ".timeout 1000", "-json", dbPath, query)
+	out, err := cmd.Output()
+	if err != nil || len(strings.TrimSpace(string(out))) == 0 {
+		return nil
+	}
+	var rows []struct {
+		ParentID  string `json:"parent_id"`
+		SpawnerID string `json:"spawner_id"`
+	}
+	if err := json.Unmarshal(out, &rows); err != nil {
+		return nil
+	}
+	parents := make(map[string]bool)
+	for _, r := range rows {
+		if safeIDRe.MatchString(r.ParentID) {
+			parents[r.ParentID] = true
+		}
+		if safeIDRe.MatchString(r.SpawnerID) {
+			parents[r.SpawnerID] = true
+		}
+	}
+	if len(parents) == 0 {
+		return nil
+	}
+	return parents
+}
+
 // isAgySessionLocked reports whether a live CLI process currently holds an
 // exclusive advisory flock on presence/<id>.lock or a POSIX advisory lock on
 // conversations/<id>.db in /proc/locks.

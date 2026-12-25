@@ -1583,6 +1583,20 @@ func TestProcLocksAgyDBDetection(t *testing.T) {
 	if isAgySessionLockedInBaseWithLocks(base, "live-db-1", ignoredLocks) {
 		t.Fatal("lock held only by ignored PID must not report open in terminal")
 	}
+
+	// Verify locked subagent propagates open_in_terminal to its parent conversation.
+	if sqliteBin, err := exec.LookPath("sqlite3"); err == nil {
+		dbPath := filepath.Join(base, "conversation_summaries.db")
+		sql := `CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT, spawner_conversation_id TEXT);
+INSERT INTO conversation_summaries VALUES ('live-db-1', 'parent-conv-9', 'parent-conv-9');`
+		if out, err := exec.Command(sqliteBin, dbPath, sql).CombinedOutput(); err != nil {
+			t.Fatalf("seed summaries db: %v: %s", err, out)
+		}
+		parents := lockedAgyParentIDs(context.Background(), base, locks)
+		if !parents["parent-conv-9"] {
+			t.Fatalf("expected parent-conv-9 in locked parent IDs, got %+v", parents)
+		}
+	}
 }
 
 func TestCodexResumeModelSwitchNoticeIgnored(t *testing.T) {
