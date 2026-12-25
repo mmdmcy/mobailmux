@@ -1,0 +1,584 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+var tinyPNG = []byte{
+	0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+	0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+	0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+	0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+	0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41,
+	0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+	0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+	0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+	0x42, 0x60, 0x82,
+}
+
+func newTestServer(t *testing.T, agyBin, codexBin string) (*server, *httptest.Server, string, string, string) {
+	t.Helper()
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	rootDir := filepath.Join(tmp, "workspace")
+	outsideDir := filepath.Join(tmp, "outside")
+	if err := os.MkdirAll(rootDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outsideDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokFile := filepath.Join(tmp, "web.token")
+	tok, created, err := loadOrCreateToken(tokFile, true)
+	if err != nil || !created {
+		t.Fatalf("loadOrCreateToken: created=%v err=%v", created, err)
+	}
+	auth, err := newTokenAuth(tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions, err := newSessionStore(dataDir, []string{rootDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uploads, err := newUploadStore(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &server{
+		auth:     auth,
+		sessions: sessions,
+		uploads:  uploads,
+		runs:     newRunManager(),
+		agyBin:   agyBin,
+		codexBin: codexBin,
+	}
+	ts := httptest.NewServer(srv.handler())
+	t.Cleanup(ts.Close)
+	return srv, ts, tok, rootDir, outsideDir
+}
+
+func writeScript(t *testing.T, dir, name, body string) string {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func readSSEEvents(t *testing.T, r io.Reader) []struct {
+	Event string
+	Data  map[string]any
+} {
+	t.Helper()
+	var out []struct {
+		Event string
+		Data  map[string]any
+	}
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	var evName string
+	var dataLine string
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if strings.HasPrefix(line, "event:") {
+			evName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+		} else if strings.HasPrefix(line, "data:") {
+			dataLine = strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		} else if line == "" && dataLine != "" {
+			var m map[string]any
+			if err := json.Unmarshal([]byte(dataLine), &m); err == nil {
+				out = append(out, struct {
+					Event string
+					Data  map[string]any
+				}{Event: evName, Data: m})
+			}
+			evName = ""
+			dataLine = ""
+		}
+	}
+	return out
+}
+
+func TestAuthAndSecurityHeaders(t *testing.T) {
+	_, ts, tok, _, _ := newTestServer(t, "nonexistent-agy", "nonexistent-codex")
+
+	// Health succeeds without auth and sets security headers.
+	res, err := http.Get(ts.URL + "/api/health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("health status=%d want 200", res.StatusCode)
+	}
+	if res.Header.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("missing nosniff header")
+	}
+	if res.Header.Get("Referrer-Policy") != "no-referrer" {
+		t.Fatalf("missing referrer policy header")
+	}
+	if res.Header.Get("X-Frame-Options") != "DENY" {
+		t.Fatalf("missing frame options header")
+	}
+
+	// Protected routes fail closed without token.
+	for _, path := range []string{"/api/meta", "/api/sessions"} {
+		r, err := http.Get(ts.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Body.Close()
+		if r.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("%s without auth got %d want 401", path, r.StatusCode)
+		}
+	}
+
+	// Bad login rejected.
+	badRes, err := http.Post(ts.URL+"/api/auth/login", "application/json", strings.NewReader(`{"token":"wrong-token-value"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	badRes.Body.Close()
+	if badRes.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("bad login got %d want 401", badRes.StatusCode)
+	}
+
+	// Good login over simulated HTTPS sets HttpOnly, SameSite=Strict, Secure cookie.
+	req, _ := http.NewRequest("POST", ts.URL+"/api/auth/login", strings.NewReader(`{"token":"`+tok+`"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Forwarded-Proto", "https")
+	goodRes, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	goodRes.Body.Close()
+	if goodRes.StatusCode != http.StatusOK {
+		t.Fatalf("good login got %d want 200", goodRes.StatusCode)
+	}
+	cookies := goodRes.Cookies()
+	if len(cookies) == 0 {
+		t.Fatal("expected session cookie")
+	}
+	sc := cookies[0]
+	if !sc.HttpOnly || !sc.Secure || sc.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("cookie flags wrong: HttpOnly=%v Secure=%v SameSite=%v", sc.HttpOnly, sc.Secure, sc.SameSite)
+	}
+
+	// Cookie grants access to /api/meta.
+	metaReq, _ := http.NewRequest("GET", ts.URL+"/api/meta", nil)
+	metaReq.AddCookie(sc)
+	metaRes, err := http.DefaultClient.Do(metaReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaRes.Body.Close()
+	if metaRes.StatusCode != http.StatusOK {
+		t.Fatalf("meta with cookie got %d want 200", metaRes.StatusCode)
+	}
+
+	// Logout clears cookie.
+	outReq, _ := http.NewRequest("POST", ts.URL+"/api/auth/logout", nil)
+	outRes, err := http.DefaultClient.Do(outReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outRes.Body.Close()
+	if len(outRes.Cookies()) == 0 || outRes.Cookies()[0].MaxAge >= 0 {
+		t.Fatal("expected expired cookie on logout")
+	}
+}
+
+func TestCwdValidationAndSymlinkEscape(t *testing.T) {
+	_, ts, tok, rootDir, outsideDir := newTestServer(t, "agy", "codex")
+
+	// Symlink inside root pointing outside root must be rejected.
+	linkPath := filepath.Join(rootDir, "escape")
+	if err := os.Symlink(outsideDir, linkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	doCreate := func(cwd string) int {
+		body, _ := json.Marshal(map[string]string{"harness": "agy", "cwd": cwd})
+		req, _ := http.NewRequest("POST", ts.URL+"/api/sessions", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		return res.StatusCode
+	}
+
+	if code := doCreate(rootDir); code != http.StatusCreated {
+		t.Fatalf("valid cwd got %d want 201", code)
+	}
+	if code := doCreate(outsideDir); code != http.StatusBadRequest {
+		t.Fatalf("outside cwd got %d want 400", code)
+	}
+	if code := doCreate(linkPath); code != http.StatusBadRequest {
+		t.Fatalf("symlink escape got %d want 400", code)
+	}
+}
+
+func TestImageUploadAndTraversal(t *testing.T) {
+	_, ts, tok, _, _ := newTestServer(t, "agy", "codex")
+
+	// Multipart PNG upload succeeds.
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	fw, err := mw.CreateFormFile("file", "shot.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fw.Write(tinyPNG)
+	_ = mw.Close()
+
+	req, _ := http.NewRequest("POST", ts.URL+"/api/upload", &buf)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("upload png got %d want 200", res.StatusCode)
+	}
+	var up uploadResult
+	if err := json.NewDecoder(res.Body).Decode(&up); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(up.ID, ".png") || up.Mime != "image/png" {
+		t.Fatalf("unexpected upload result: %+v", up)
+	}
+
+	// Serve uploaded PNG behind auth with nosniff.
+	getReq, _ := http.NewRequest("GET", ts.URL+up.URL, nil)
+	getReq.Header.Set("Authorization", "Bearer "+tok)
+	getRes, err := http.DefaultClient.Do(getReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	getBytes, _ := io.ReadAll(getRes.Body)
+	getRes.Body.Close()
+	if getRes.StatusCode != http.StatusOK || getRes.Header.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("get upload status=%d nosniff=%q", getRes.StatusCode, getRes.Header.Get("X-Content-Type-Options"))
+	}
+	if !bytes.Equal(getBytes, tinyPNG) {
+		t.Fatal("served image bytes mismatch")
+	}
+
+	// Non-image upload rejected (415).
+	badReq, _ := http.NewRequest("POST", ts.URL+"/api/upload", strings.NewReader("<html><script>alert(1)</script></html>"))
+	badReq.Header.Set("Authorization", "Bearer "+tok)
+	badReq.Header.Set("Content-Type", "application/octet-stream")
+	badRes, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badRes.Body.Close()
+	if badRes.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("html upload got %d want 415", badRes.StatusCode)
+	}
+
+	// Path traversal rejected.
+	travReq, _ := http.NewRequest("GET", ts.URL+"/api/uploads/..%2Fsessions.json", nil)
+	travReq.Header.Set("Authorization", "Bearer "+tok)
+	travRes, err := http.DefaultClient.Do(travReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	travRes.Body.Close()
+	if travRes.StatusCode != http.StatusBadRequest && travRes.StatusCode != http.StatusNotFound {
+		t.Fatalf("traversal got %d want 400/404", travRes.StatusCode)
+	}
+}
+
+func TestMockAgyStreamResumeAndHistory(t *testing.T) {
+	binDir := t.TempDir()
+	argsLog := filepath.Join(binDir, "agy.args")
+	mockAgy := writeScript(t, binDir, "mock-agy", `
+printf '%s\n' "$@" >> "`+argsLog+`"
+echo '---' >> "`+argsLog+`"
+if echo "$*" | grep -q -- '--resume agy-conv-1'; then
+  echo '{"event":"init","conversation_id":"agy-conv-1","init":{"permission_mode":"request-review"}}'
+  echo '{"event":"step_update","step_update":{"conversation_id":"agy-conv-1","step_index":4,"state":"DONE","step_type":"agent_response","text_delta":"RESUMED_OK","usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}}'
+  echo '{"event":"result","result":{"conversation_id":"agy-conv-1","status":"SUCCESS","response":"RESUMED_OK","usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}}'
+else
+  echo '{"event":"init","conversation_id":"agy-conv-1","init":{"permission_mode":"request-review"}}'
+  echo '{"event":"step_update","step_update":{"conversation_id":"agy-conv-1","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Hello "}}'
+  echo '{"event":"step_update","step_update":{"conversation_id":"agy-conv-1","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"world","usage":{"input_tokens":100,"output_tokens":5,"thinking_tokens":2,"total_tokens":105}}}'
+  echo '{"event":"result","result":{"conversation_id":"agy-conv-1","status":"SUCCESS","response":"Hello world","usage":{"input_tokens":100,"output_tokens":5,"thinking_tokens":2,"total_tokens":105}}}'
+fi
+`)
+
+	_, ts, tok, rootDir, _ := newTestServer(t, mockAgy, "codex")
+
+	// Upload image to attach.
+	upReq, _ := http.NewRequest("POST", ts.URL+"/api/upload", bytes.NewReader(tinyPNG))
+	upReq.Header.Set("Authorization", "Bearer "+tok)
+	upRes, err := http.DefaultClient.Do(upReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var up uploadResult
+	_ = json.NewDecoder(upRes.Body).Decode(&up)
+	upRes.Body.Close()
+
+	// Create session.
+	createBody, _ := json.Marshal(map[string]string{"harness": "agy", "cwd": rootDir, "model": "test-model"})
+	cReq, _ := http.NewRequest("POST", ts.URL+"/api/sessions", bytes.NewReader(createBody))
+	cReq.Header.Set("Authorization", "Bearer "+tok)
+	cReq.Header.Set("Content-Type", "application/json")
+	cRes, err := http.DefaultClient.Do(cReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sess Session
+	_ = json.NewDecoder(cRes.Body).Decode(&sess)
+	cRes.Body.Close()
+
+	// Turn 1 with image.
+	send1Body, _ := json.Marshal(map[string]any{"text": "First prompt", "image_ids": []string{up.ID}})
+	s1Req, _ := http.NewRequest("POST", ts.URL+"/api/sessions/"+sess.ID+"/send", bytes.NewReader(send1Body))
+	s1Req.Header.Set("Authorization", "Bearer "+tok)
+	s1Res, err := http.DefaultClient.Do(s1Req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs1 := readSSEEvents(t, s1Res.Body)
+	s1Res.Body.Close()
+
+	var text1 string
+	var gotExtID string
+	for _, ev := range evs1 {
+		if ev.Event == "delta" {
+			text1 += ev.Data["text"].(string)
+		}
+		if ev.Event == "meta" {
+			if id, ok := ev.Data["external_id"].(string); ok && id != "" {
+				gotExtID = id
+			}
+		}
+	}
+	if text1 != "Hello world" || gotExtID != "agy-conv-1" {
+		t.Fatalf("turn 1 got text=%q extID=%q", text1, gotExtID)
+	}
+
+	// Turn 2 resumes with --resume agy-conv-1.
+	send2Body, _ := json.Marshal(map[string]any{"text": "Second prompt"})
+	s2Req, _ := http.NewRequest("POST", ts.URL+"/api/sessions/"+sess.ID+"/send", bytes.NewReader(send2Body))
+	s2Req.Header.Set("Authorization", "Bearer "+tok)
+	s2Res, err := http.DefaultClient.Do(s2Req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs2 := readSSEEvents(t, s2Res.Body)
+	s2Res.Body.Close()
+
+	var text2 string
+	for _, ev := range evs2 {
+		if ev.Event == "delta" {
+			text2 += ev.Data["text"].(string)
+		}
+	}
+	if text2 != "RESUMED_OK" {
+		t.Fatalf("turn 2 got text=%q want RESUMED_OK", text2)
+	}
+
+	rawArgs, _ := os.ReadFile(argsLog)
+	if !strings.Contains(string(rawArgs), up.ID) {
+		t.Fatalf("expected image path in agy prompt args: %s", string(rawArgs))
+	}
+	if !strings.Contains(string(rawArgs), "--resume\nagy-conv-1") {
+		t.Fatalf("expected --resume agy-conv-1 in args: %s", string(rawArgs))
+	}
+
+	// History persisted across GET.
+	hReq, _ := http.NewRequest("GET", ts.URL+"/api/sessions/"+sess.ID, nil)
+	hReq.Header.Set("Authorization", "Bearer "+tok)
+	hRes, err := http.DefaultClient.Do(hReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload struct {
+		Session  Session   `json:"session"`
+		Messages []Message `json:"messages"`
+	}
+	_ = json.NewDecoder(hRes.Body).Decode(&payload)
+	hRes.Body.Close()
+	if len(payload.Messages) != 4 {
+		t.Fatalf("got %d persisted messages want 4", len(payload.Messages))
+	}
+	if payload.Session.ExternalID != "agy-conv-1" {
+		t.Fatalf("session external_id=%q want agy-conv-1", payload.Session.ExternalID)
+	}
+}
+
+func TestMockCodexResumeOmitsCDFlag(t *testing.T) {
+	binDir := t.TempDir()
+	argsLog := filepath.Join(binDir, "codex.args")
+	mockCodex := writeScript(t, binDir, "mock-codex", `
+printf 'CALL:' >> "`+argsLog+`"
+printf ' %s' "$@" >> "`+argsLog+`"
+printf '\n' >> "`+argsLog+`"
+cat > /dev/null
+if [ "$2" = "resume" ]; then
+  echo '{"type":"thread.started","thread_id":"codex-thread-9"}'
+  echo '{"type":"turn.started"}'
+  echo '{"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"CODEX_RESUMED"}}'
+  echo '{"type":"turn.completed","usage":{"input_tokens":20,"cached_input_tokens":10,"output_tokens":4}}'
+else
+  echo '{"type":"thread.started","thread_id":"codex-thread-9"}'
+  echo '{"type":"turn.started"}'
+  echo '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"CODEX_FIRST"}}'
+  echo '{"type":"turn.completed","usage":{"input_tokens":15,"cached_input_tokens":0,"output_tokens":3}}'
+fi
+`)
+
+	_, ts, tok, rootDir, _ := newTestServer(t, "agy", mockCodex)
+
+	createBody, _ := json.Marshal(map[string]string{"harness": "codex", "cwd": rootDir})
+	cReq, _ := http.NewRequest("POST", ts.URL+"/api/sessions", bytes.NewReader(createBody))
+	cReq.Header.Set("Authorization", "Bearer "+tok)
+	cReq.Header.Set("Content-Type", "application/json")
+	cRes, _ := http.DefaultClient.Do(cReq)
+	var sess Session
+	_ = json.NewDecoder(cRes.Body).Decode(&sess)
+	cRes.Body.Close()
+
+	// Turn 1.
+	s1Req, _ := http.NewRequest("POST", ts.URL+"/api/sessions/"+sess.ID+"/send", strings.NewReader(`{"text":"Hi"}`))
+	s1Req.Header.Set("Authorization", "Bearer "+tok)
+	s1Res, err := http.DefaultClient.Do(s1Req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs1 := readSSEEvents(t, s1Res.Body)
+	s1Res.Body.Close()
+	if len(evs1) == 0 {
+		t.Fatal("expected SSE events from mock codex turn 1")
+	}
+
+	// Turn 2 (resume).
+	s2Req, _ := http.NewRequest("POST", ts.URL+"/api/sessions/"+sess.ID+"/send", strings.NewReader(`{"text":"Again"}`))
+	s2Req.Header.Set("Authorization", "Bearer "+tok)
+	s2Res, err := http.DefaultClient.Do(s2Req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs2 := readSSEEvents(t, s2Res.Body)
+	s2Res.Body.Close()
+
+	var text2 string
+	for _, ev := range evs2 {
+		if ev.Event == "delta" {
+			text2 += ev.Data["text"].(string)
+		}
+	}
+	if text2 != "CODEX_RESUMED" {
+		t.Fatalf("got %q want CODEX_RESUMED", text2)
+	}
+
+	lines := strings.Split(strings.TrimSpace(mustReadFile(t, argsLog)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 codex invocations, got %d: %v", len(lines), lines)
+	}
+	if !strings.Contains(lines[0], " -C ") {
+		t.Fatalf("first codex exec call should include -C: %s", lines[0])
+	}
+	if strings.Contains(lines[1], " -C ") || strings.Contains(lines[1], " -s ") || !strings.Contains(lines[1], "codex-thread-9") {
+		t.Fatalf("codex exec resume must omit -C/-s and include thread id: %s", lines[1])
+	}
+}
+
+func TestCancelActiveTurn(t *testing.T) {
+	binDir := t.TempDir()
+	mockSlow := writeScript(t, binDir, "mock-slow", `
+trap 'exit 143' TERM
+echo '{"event":"init","conversation_id":"slow-1"}'
+sleep 30
+`)
+
+	_, ts, tok, rootDir, _ := newTestServer(t, mockSlow, "codex")
+
+	createBody, _ := json.Marshal(map[string]string{"harness": "agy", "cwd": rootDir})
+	cReq, _ := http.NewRequest("POST", ts.URL+"/api/sessions", bytes.NewReader(createBody))
+	cReq.Header.Set("Authorization", "Bearer "+tok)
+	cReq.Header.Set("Content-Type", "application/json")
+	cRes, _ := http.DefaultClient.Do(cReq)
+	var sess Session
+	_ = json.NewDecoder(cRes.Body).Decode(&sess)
+	cRes.Body.Close()
+
+	doneCh := make(chan []struct {
+		Event string
+		Data  map[string]any
+	}, 1)
+	go func() {
+		req, _ := http.NewRequest("POST", ts.URL+"/api/sessions/"+sess.ID+"/send", strings.NewReader(`{"text":"wait"}`))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			doneCh <- nil
+			return
+		}
+		defer res.Body.Close()
+		doneCh <- readSSEEvents(t, res.Body)
+	}()
+
+	time.Sleep(250 * time.Millisecond)
+	cancelReq, _ := http.NewRequest("POST", ts.URL+"/api/sessions/"+sess.ID+"/cancel", nil)
+	cancelReq.Header.Set("Authorization", "Bearer "+tok)
+	cancelRes, err := http.DefaultClient.Do(cancelReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cr map[string]bool
+	_ = json.NewDecoder(cancelRes.Body).Decode(&cr)
+	cancelRes.Body.Close()
+	if !cr["cancelled"] {
+		t.Fatal("expected cancelled=true")
+	}
+
+	select {
+	case evs := <-doneCh:
+		sawCancelDone := false
+		for _, ev := range evs {
+			if ev.Event == "done" && ev.Data["cancelled"] == true {
+				sawCancelDone = true
+			}
+		}
+		if !sawCancelDone {
+			t.Fatalf("expected cancelled done event, got: %+v", evs)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancel did not terminate active turn in time")
+	}
+}
+
+func mustReadFile(t *testing.T, p string) string {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}

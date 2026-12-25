@@ -1,0 +1,693 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// StreamEvent is emitted to SSE subscribers and persisted as turns complete.
+type StreamEvent struct {
+	Type       string     `json:"type"` // meta, delta, thinking, tool, usage, done, error
+	ExternalID string     `json:"external_id,omitempty"`
+	Text       string     `json:"text,omitempty"`
+	Tool       *ToolEntry `json:"tool,omitempty"`
+	Usage      *Usage     `json:"usage,omitempty"`
+	Error      string     `json:"error,omitempty"`
+	Cancelled  bool       `json:"cancelled,omitempty"`
+}
+
+// RunRequest configures a single CLI agent turn.
+type RunRequest struct {
+	SessionID  string
+	Harness    string
+	Binary     string
+	Cwd        string
+	Model      string
+	ExternalID string
+	Prompt     string
+	ImagePaths []string
+}
+
+// ActiveRun tracks a running subprocess group and broadcasts events.
+type ActiveRun struct {
+	mu      sync.Mutex
+	cmd     *exec.Cmd
+	cancel  context.CancelFunc
+	pgid    int
+	killed  bool
+	done    chan struct{}
+	subs    map[chan StreamEvent]struct{}
+	closed  bool
+	started time.Time
+}
+
+// RunManager coordinates active turns per session ID.
+type RunManager struct {
+	mu   sync.Mutex
+	runs map[string]*ActiveRun
+}
+
+func newRunManager() *RunManager {
+	return &RunManager{runs: make(map[string]*ActiveRun)}
+}
+
+func (m *RunManager) isActive(sessionID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, ok := m.runs[sessionID]
+	return ok
+}
+
+func (m *RunManager) start(sessionID string, cancel context.CancelFunc) (*ActiveRun, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, exists := m.runs[sessionID]; exists {
+		return nil, errors.New("session already has an active turn")
+	}
+	run := &ActiveRun{
+		cancel:  cancel,
+		done:    make(chan struct{}),
+		subs:    make(map[chan StreamEvent]struct{}),
+		started: time.Now(),
+	}
+	m.runs[sessionID] = run
+	return run, nil
+}
+
+func (m *RunManager) finish(sessionID string, run *ActiveRun) {
+	run.mu.Lock()
+	run.closed = true
+	for ch := range run.subs {
+		close(ch)
+		delete(run.subs, ch)
+	}
+	run.mu.Unlock()
+	close(run.done)
+
+	m.mu.Lock()
+	if m.runs[sessionID] == run {
+		delete(m.runs, sessionID)
+	}
+	m.mu.Unlock()
+}
+
+func (r *ActiveRun) subscribe() (chan StreamEvent, func()) {
+	ch := make(chan StreamEvent, 128)
+	r.mu.Lock()
+	if r.closed {
+		close(ch)
+		r.mu.Unlock()
+		return ch, func() {}
+	}
+	r.subs[ch] = struct{}{}
+	r.mu.Unlock()
+	unsub := func() {
+		r.mu.Lock()
+		if _, ok := r.subs[ch]; ok {
+			delete(r.subs, ch)
+			close(ch)
+		}
+		r.mu.Unlock()
+	}
+	return ch, unsub
+}
+
+func (r *ActiveRun) emit(ev StreamEvent) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return
+	}
+	for ch := range r.subs {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+}
+
+func (r *ActiveRun) setProcess(cmd *exec.Cmd) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cmd = cmd
+	if cmd.Process != nil {
+		if pgid, err := syscall.Getpgid(cmd.Process.Pid); err == nil {
+			r.pgid = pgid
+		} else {
+			r.pgid = cmd.Process.Pid
+		}
+	}
+}
+
+func (r *ActiveRun) wasKilled() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.killed
+}
+
+func (m *RunManager) cancel(sessionID string) bool {
+	m.mu.Lock()
+	run, ok := m.runs[sessionID]
+	m.mu.Unlock()
+	if !ok {
+		return false
+	}
+	run.mu.Lock()
+	run.killed = true
+	pgid := run.pgid
+	cancel := run.cancel
+	run.mu.Unlock()
+
+	if pgid > 0 {
+		_ = syscall.Kill(-pgid, syscall.SIGTERM)
+		go func(done <-chan struct{}, p int, c context.CancelFunc) {
+			select {
+			case <-done:
+				return
+			case <-time.After(3 * time.Second):
+				_ = syscall.Kill(-p, syscall.SIGKILL)
+				c()
+			}
+		}(run.done, pgid, cancel)
+	} else {
+		cancel()
+	}
+	return true
+}
+
+func (m *RunManager) cancelAll() {
+	m.mu.Lock()
+	ids := make([]string, 0, len(m.runs))
+	for id := range m.runs {
+		ids = append(ids, id)
+	}
+	m.mu.Unlock()
+	for _, id := range ids {
+		m.cancel(id)
+	}
+}
+
+type boundedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+	max int
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Write(p)
+	if b.buf.Len() > b.max {
+		excess := b.buf.Len() - b.max
+		b.buf.Next(excess)
+	}
+	return len(p), nil
+}
+
+func (b *boundedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return strings.TrimSpace(b.buf.String())
+}
+
+func filteredEnv() []string {
+	raw := os.Environ()
+	out := make([]string, 0, len(raw))
+	for _, kv := range raw {
+		if strings.HasPrefix(kv, "MBX_WEB_TOKEN=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
+func buildAgyArgs(req RunRequest) []string {
+	args := []string{"--output-format", "stream-json"}
+	if req.Model != "" {
+		args = append(args, "--model", req.Model)
+	}
+	if req.ExternalID != "" {
+		args = append(args, "--resume", req.ExternalID)
+	}
+	args = append(args, "-p", formatAgyImagePrompt(req.Prompt, req.ImagePaths))
+	return args
+}
+
+func buildCodexArgs(req RunRequest) []string {
+	var args []string
+	if req.ExternalID != "" {
+		// codex exec resume does not accept -C/--cd or -s/--sandbox; cmd.Dir sets cwd.
+		args = append(args, "exec", "resume", "--json", "--skip-git-repo-check")
+	} else {
+		args = append(args, "exec", "--json", "-C", req.Cwd, "--skip-git-repo-check")
+	}
+	if req.Model != "" {
+		args = append(args, "-m", req.Model)
+	}
+	for _, img := range req.ImagePaths {
+		args = append(args, "-i", img)
+	}
+	if req.ExternalID != "" {
+		args = append(args, req.ExternalID)
+	}
+	args = append(args, "-")
+	return args
+}
+
+func executeTurn(ctx context.Context, run *ActiveRun, req RunRequest, onEvent func(StreamEvent)) {
+	var (
+		args      []string
+		stdinText string
+	)
+	switch req.Harness {
+	case "agy":
+		args = buildAgyArgs(req)
+	case "codex":
+		args = buildCodexArgs(req)
+		stdinText = req.Prompt
+	default:
+		onEvent(StreamEvent{Type: "error", Error: "unsupported harness: " + req.Harness})
+		return
+	}
+
+	cmd := exec.CommandContext(ctx, req.Binary, args...)
+	cmd.Dir = req.Cwd
+	cmd.Env = filteredEnv()
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	stderr := &boundedBuffer{max: 8192}
+	cmd.Stderr = stderr
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		onEvent(StreamEvent{Type: "error", Error: "failed to attach stdout: " + err.Error()})
+		return
+	}
+	if stdinText != "" {
+		cmd.Stdin = strings.NewReader(stdinText + "\n")
+	}
+	if err := cmd.Start(); err != nil {
+		onEvent(StreamEvent{Type: "error", Error: fmt.Sprintf("failed to start %s: %v", req.Harness, err)})
+		return
+	}
+	run.setProcess(cmd)
+
+	var (
+		sawDelta bool
+		sawError bool
+	)
+	emit := func(ev StreamEvent) {
+		if ev.Type == "delta" && ev.Text != "" {
+			sawDelta = true
+		}
+		if ev.Type == "error" {
+			sawError = true
+		}
+		onEvent(ev)
+	}
+
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var events []StreamEvent
+		if req.Harness == "agy" {
+			events = parseAgyLine(line, sawDelta)
+		} else {
+			events = parseCodexLine(line)
+		}
+		for _, ev := range events {
+			if ev.Type == "delta" && ev.Text != "" {
+				sawDelta = true
+			}
+			emit(ev)
+		}
+	}
+	scanErr := scanner.Err()
+	waitErr := cmd.Wait()
+
+	if run.wasKilled() || errors.Is(ctx.Err(), context.Canceled) {
+		onEvent(StreamEvent{Type: "done", Cancelled: true})
+		return
+	}
+	if scanErr != nil && !sawError {
+		emit(StreamEvent{Type: "error", Error: "stream read error: " + scanErr.Error()})
+		return
+	}
+	if waitErr != nil {
+		if !sawError {
+			msg := waitErr.Error()
+			if se := stderr.String(); se != "" {
+				msg = se
+			}
+			emit(StreamEvent{Type: "error", Error: msg})
+		}
+		return
+	}
+	onEvent(StreamEvent{Type: "done"})
+}
+
+// parseAgyLine parses verified `agy --output-format stream-json` NDJSON lines.
+func parseAgyLine(line string, sawDelta bool) []StreamEvent {
+	var env struct {
+		Event          string `json:"event"`
+		ConversationID string `json:"conversation_id"`
+		Error          string `json:"error"`
+		StepUpdate     struct {
+			ConversationID string          `json:"conversation_id"`
+			StepIndex      int             `json:"step_index"`
+			State          string          `json:"state"`
+			StepType       string          `json:"step_type"`
+			TextDelta      string          `json:"text_delta"`
+			ThinkingDelta  string          `json:"thinking_delta"`
+			Thinking       string          `json:"thinking"`
+			ToolName       string          `json:"tool_name"`
+			Name           string          `json:"name"`
+			Args           json.RawMessage `json:"args"`
+			Input          json.RawMessage `json:"input"`
+			Output         json.RawMessage `json:"output"`
+			Result         json.RawMessage `json:"result"`
+			Error          string          `json:"error"`
+			Usage          *agyUsage       `json:"usage"`
+		} `json:"step_update"`
+		Result struct {
+			ConversationID string    `json:"conversation_id"`
+			Status         string    `json:"status"`
+			Response       string    `json:"response"`
+			Error          string    `json:"error"`
+			Usage          *agyUsage `json:"usage"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(line), &env); err != nil {
+		return nil
+	}
+	var out []StreamEvent
+	switch env.Event {
+	case "init":
+		if env.ConversationID != "" {
+			out = append(out, StreamEvent{Type: "meta", ExternalID: env.ConversationID})
+		}
+	case "step_update":
+		su := env.StepUpdate
+		if su.ConversationID != "" {
+			out = append(out, StreamEvent{Type: "meta", ExternalID: su.ConversationID})
+		}
+		if su.ThinkingDelta != "" {
+			out = append(out, StreamEvent{Type: "thinking", Text: su.ThinkingDelta})
+		} else if su.Thinking != "" {
+			out = append(out, StreamEvent{Type: "thinking", Text: su.Thinking})
+		}
+		if su.TextDelta != "" {
+			out = append(out, StreamEvent{Type: "delta", Text: su.TextDelta})
+		}
+		toolName := su.ToolName
+		if toolName == "" {
+			toolName = su.Name
+		}
+		if toolName != "" || strings.Contains(su.StepType, "tool") {
+			if toolName == "" {
+				toolName = su.StepType
+			}
+			inStr := rawOrString(su.Args)
+			if inStr == "" {
+				inStr = rawOrString(su.Input)
+			}
+			outStr := rawOrString(su.Output)
+			if outStr == "" {
+				outStr = rawOrString(su.Result)
+			}
+			out = append(out, StreamEvent{
+				Type: "tool",
+				Tool: &ToolEntry{
+					ID:     "step-" + itoa(su.StepIndex),
+					Name:   toolName,
+					Status: strings.ToLower(su.State),
+					Input:  truncateRaw(inStr, 600),
+					Output: truncateRaw(outStr, 800),
+				},
+			})
+		}
+		if su.Error != "" {
+			out = append(out, StreamEvent{Type: "error", Error: su.Error})
+		}
+		if su.Usage != nil {
+			out = append(out, StreamEvent{Type: "usage", Usage: su.Usage.toUsage()})
+		}
+	case "result":
+		res := env.Result
+		if res.ConversationID != "" {
+			out = append(out, StreamEvent{Type: "meta", ExternalID: res.ConversationID})
+		}
+		if !sawDelta && res.Response != "" && strings.EqualFold(res.Status, "SUCCESS") {
+			out = append(out, StreamEvent{Type: "delta", Text: res.Response})
+		}
+		if res.Usage != nil {
+			out = append(out, StreamEvent{Type: "usage", Usage: res.Usage.toUsage()})
+		}
+		if res.Status != "" && !strings.EqualFold(res.Status, "SUCCESS") {
+			msg := res.Error
+			if msg == "" {
+				msg = "agy ended with status " + res.Status
+			}
+			out = append(out, StreamEvent{Type: "error", Error: msg})
+		}
+	case "error":
+		msg := env.Error
+		if msg == "" {
+			msg = "agy returned an error"
+		}
+		out = append(out, StreamEvent{Type: "error", Error: msg})
+	}
+	return out
+}
+
+type agyUsage struct {
+	InputTokens     int64 `json:"input_tokens"`
+	OutputTokens    int64 `json:"output_tokens"`
+	ThinkingTokens  int64 `json:"thinking_tokens"`
+	CacheReadTokens int64 `json:"cache_read_tokens"`
+	TotalTokens     int64 `json:"total_tokens"`
+}
+
+func (u *agyUsage) toUsage() *Usage {
+	tot := u.TotalTokens
+	if tot == 0 {
+		tot = u.InputTokens + u.OutputTokens
+	}
+	return &Usage{
+		InputTokens:     u.InputTokens,
+		OutputTokens:    u.OutputTokens,
+		ThinkingTokens:  u.ThinkingTokens,
+		CacheReadTokens: u.CacheReadTokens,
+		TotalTokens:     tot,
+	}
+}
+
+// parseCodexLine parses verified `codex exec --json` NDJSON lines.
+func parseCodexLine(line string) []StreamEvent {
+	var env struct {
+		Type     string `json:"type"`
+		ThreadID string `json:"thread_id"`
+		Message  string `json:"message"`
+		Error    struct {
+			Message string `json:"message"`
+		} `json:"error"`
+		Item struct {
+			ID               string          `json:"id"`
+			Type             string          `json:"type"`
+			Text             string          `json:"text"`
+			Phase            string          `json:"phase"`
+			Command          string          `json:"command"`
+			AggregatedOutput string          `json:"aggregated_output"`
+			ExitCode         *int            `json:"exit_code"`
+			Status           string          `json:"status"`
+			Server           string          `json:"server"`
+			Tool             string          `json:"tool"`
+			Arguments        json.RawMessage `json:"arguments"`
+			Result           json.RawMessage `json:"result"`
+			Error            json.RawMessage `json:"error"`
+			Query            string          `json:"query"`
+			Changes          json.RawMessage `json:"changes"`
+			Message          string          `json:"message"`
+		} `json:"item"`
+		Usage *struct {
+			InputTokens           int64 `json:"input_tokens"`
+			CachedInputTokens     int64 `json:"cached_input_tokens"`
+			OutputTokens          int64 `json:"output_tokens"`
+			ReasoningOutputTokens int64 `json:"reasoning_output_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal([]byte(line), &env); err != nil {
+		return nil
+	}
+	var out []StreamEvent
+	switch env.Type {
+	case "thread.started":
+		if env.ThreadID != "" {
+			out = append(out, StreamEvent{Type: "meta", ExternalID: env.ThreadID})
+		}
+	case "item.started", "item.updated", "item.completed":
+		it := env.Item
+		status := strings.TrimPrefix(env.Type, "item.")
+		switch it.Type {
+		case "agent_message":
+			if env.Type == "item.completed" && it.Text != "" {
+				out = append(out, StreamEvent{Type: "delta", Text: it.Text})
+			}
+		case "reasoning":
+			if env.Type == "item.completed" && it.Text != "" {
+				out = append(out, StreamEvent{Type: "thinking", Text: it.Text})
+			}
+		case "command_execution":
+			if it.Status != "" {
+				status = it.Status
+			}
+			outStr := it.AggregatedOutput
+			if it.ExitCode != nil && *it.ExitCode != 0 {
+				outStr = fmt.Sprintf("[exit %d] %s", *it.ExitCode, outStr)
+			}
+			out = append(out, StreamEvent{
+				Type: "tool",
+				Tool: &ToolEntry{
+					ID:     it.ID,
+					Name:   "shell",
+					Status: status,
+					Input:  truncateRaw(it.Command, 600),
+					Output: truncateRaw(outStr, 800),
+				},
+			})
+		case "mcp_tool_call":
+			name := strings.Trim(it.Server+"/"+it.Tool, "/")
+			if name == "" {
+				name = "mcp"
+			}
+			resStr := rawOrString(it.Result)
+			if errStr := rawOrString(it.Error); errStr != "" {
+				resStr = errStr
+			}
+			out = append(out, StreamEvent{
+				Type: "tool",
+				Tool: &ToolEntry{
+					ID:     it.ID,
+					Name:   name,
+					Status: status,
+					Input:  truncateRaw(rawOrString(it.Arguments), 600),
+					Output: truncateRaw(resStr, 800),
+				},
+			})
+		case "file_change":
+			out = append(out, StreamEvent{
+				Type: "tool",
+				Tool: &ToolEntry{
+					ID:     it.ID,
+					Name:   "file_change",
+					Status: status,
+					Input:  truncateRaw(rawOrString(it.Changes), 600),
+				},
+			})
+		case "web_search":
+			out = append(out, StreamEvent{
+				Type: "tool",
+				Tool: &ToolEntry{
+					ID:     it.ID,
+					Name:   "web_search",
+					Status: status,
+					Input:  truncateRaw(it.Query, 400),
+				},
+			})
+		case "error":
+			msg := it.Message
+			if msg == "" {
+				msg = it.Text
+			}
+			if msg != "" {
+				out = append(out, StreamEvent{Type: "error", Error: msg})
+			}
+		}
+	case "turn.completed":
+		if env.Usage != nil {
+			out = append(out, StreamEvent{
+				Type: "usage",
+				Usage: &Usage{
+					InputTokens:     env.Usage.InputTokens,
+					OutputTokens:    env.Usage.OutputTokens,
+					ThinkingTokens:  env.Usage.ReasoningOutputTokens,
+					CacheReadTokens: env.Usage.CachedInputTokens,
+					TotalTokens:     env.Usage.InputTokens + env.Usage.OutputTokens,
+				},
+			})
+		}
+	case "turn.failed":
+		msg := env.Error.Message
+		if msg == "" {
+			msg = env.Message
+		}
+		if msg == "" {
+			msg = "codex turn failed"
+		}
+		out = append(out, StreamEvent{Type: "error", Error: msg})
+	case "error":
+		msg := env.Message
+		if msg == "" {
+			msg = env.Error.Message
+		}
+		if msg != "" {
+			out = append(out, StreamEvent{Type: "error", Error: msg})
+		}
+	}
+	return out
+}
+
+func rawOrString(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err == nil {
+		return s
+	}
+	return string(trimmed)
+}
+
+func copyStream(w io.Writer, flush func(), ch <-chan StreamEvent, done <-chan struct{}) {
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-ticker.C:
+			_, _ = io.WriteString(w, ": ping\n\n")
+			flush()
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
+			data, err := json.Marshal(ev)
+			if err != nil {
+				continue
+			}
+			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Type, data)
+			flush()
+			if ev.Type == "done" || ev.Type == "error" {
+				return
+			}
+		}
+	}
+}

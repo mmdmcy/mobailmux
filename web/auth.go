@@ -1,0 +1,181 @@
+package main
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+const (
+	sessionCookieName = "mbx_web_session"
+	cookieMessageTag  = "mbx-web-session-v1"
+)
+
+// TokenAuth validates bearer tokens and derived HttpOnly session cookies.
+type TokenAuth struct {
+	token       []byte
+	cookieValue string
+}
+
+func newTokenAuth(token string) (*TokenAuth, error) {
+	trimmed := strings.TrimSpace(token)
+	if len(trimmed) < 16 {
+		return nil, errors.New("auth token must be at least 16 characters")
+	}
+	raw := []byte(trimmed)
+	mac := hmac.New(sha256.New, raw)
+	mac.Write([]byte(cookieMessageTag))
+	return &TokenAuth{
+		token:       raw,
+		cookieValue: hex.EncodeToString(mac.Sum(nil)),
+	}, nil
+}
+
+func loadOrCreateToken(path string, create bool) (string, bool, error) {
+	data, err := os.ReadFile(path)
+	if err == nil {
+		tok := strings.TrimSpace(string(data))
+		if len(tok) < 16 {
+			return "", false, fmt.Errorf("token file %s is too short", path)
+		}
+		return tok, false, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) || !create {
+		return "", false, err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return "", false, err
+	}
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", false, err
+	}
+	tok := hex.EncodeToString(buf)
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(tok+"\n"), 0o600); err != nil {
+		return "", false, err
+	}
+	if err := os.Chmod(tmp, 0o600); err != nil {
+		_ = os.Remove(tmp)
+		return "", false, err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return "", false, err
+	}
+	return tok, true, nil
+}
+
+func (a *TokenAuth) matchToken(candidate string) bool {
+	c := []byte(strings.TrimSpace(candidate))
+	if len(c) != len(a.token) {
+		return false
+	}
+	return subtle.ConstantTimeCompare(c, a.token) == 1
+}
+
+func (a *TokenAuth) matchCookie(candidate string) bool {
+	c := []byte(candidate)
+	want := []byte(a.cookieValue)
+	if len(c) != len(want) {
+		return false
+	}
+	return subtle.ConstantTimeCompare(c, want) == 1
+}
+
+func (a *TokenAuth) isAuthorized(r *http.Request) bool {
+	if authz := r.Header.Get("Authorization"); authz != "" {
+		if strings.HasPrefix(authz, "Bearer ") {
+			return a.matchToken(strings.TrimPrefix(authz, "Bearer "))
+		}
+		return false
+	}
+	if cookie, err := r.Cookie(sessionCookieName); err == nil {
+		return a.matchCookie(cookie.Value)
+	}
+	return false
+}
+
+func (a *TokenAuth) require(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if !a.isAuthorized(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+			return
+		}
+		next(w, r)
+	}
+}
+
+func isSecureRequest(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	proto := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0])
+	return strings.EqualFold(proto, "https")
+}
+
+func (a *TokenAuth) handleLogin(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	var req struct {
+		Token string `json:"token"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	if !a.matchToken(req.Token) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid access token"})
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    a.cookieValue,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		Secure:   isSecureRequest(r),
+		MaxAge:   30 * 24 * 60 * 60,
+	})
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (a *TokenAuth) handleLogout(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		Secure:   isSecureRequest(r),
+		MaxAge:   -1,
+	})
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}

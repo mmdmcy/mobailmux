@@ -1,0 +1,447 @@
+package main
+
+import (
+	"bufio"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+var safeIDRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
+
+// Session tracks a local mbx-web chat thread and its CLI resume ID.
+type Session struct {
+	ID         string    `json:"id"`
+	Harness    string    `json:"harness"` // "agy" or "codex"
+	ExternalID string    `json:"external_id,omitempty"`
+	Cwd        string    `json:"cwd"`
+	Model      string    `json:"model,omitempty"`
+	Title      string    `json:"title"`
+	Source     string    `json:"source,omitempty"` // "managed" or "agy-db"
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
+	Active     bool      `json:"active,omitempty"`
+}
+
+// Usage captures token counts reported by a CLI harness.
+type Usage struct {
+	InputTokens     int64 `json:"input_tokens,omitempty"`
+	OutputTokens    int64 `json:"output_tokens,omitempty"`
+	ThinkingTokens  int64 `json:"thinking_tokens,omitempty"`
+	CacheReadTokens int64 `json:"cache_read_tokens,omitempty"`
+	TotalTokens     int64 `json:"total_tokens,omitempty"`
+}
+
+// ToolEntry records a single tool call or command summary inside a turn.
+type ToolEntry struct {
+	ID     string `json:"id,omitempty"`
+	Name   string `json:"name"`
+	Status string `json:"status,omitempty"`
+	Input  string `json:"input,omitempty"`
+	Output string `json:"output,omitempty"`
+}
+
+// ImageRef references an uploaded image attached to a user turn.
+type ImageRef struct {
+	ID   string `json:"id"`
+	URL  string `json:"url"`
+	Name string `json:"name,omitempty"`
+	Mime string `json:"mime,omitempty"`
+}
+
+// Message is a persisted user, assistant, or error entry in history JSONL.
+type Message struct {
+	ID        string      `json:"id"`
+	Role      string      `json:"role"` // "user", "assistant", "error"
+	Text      string      `json:"text"`
+	Thinking  string      `json:"thinking,omitempty"`
+	Tools     []ToolEntry `json:"tools,omitempty"`
+	Images    []ImageRef  `json:"images,omitempty"`
+	Usage     *Usage      `json:"usage,omitempty"`
+	CreatedAt time.Time   `json:"created_at"`
+}
+
+// SessionStore persists sessions.json and per-session history JSONL files.
+type SessionStore struct {
+	mu          sync.RWMutex
+	dataDir     string
+	sessions    map[string]*Session
+	allowedRoot []string
+}
+
+func newSessionStore(dataDir string, roots []string) (*SessionStore, error) {
+	if err := os.MkdirAll(filepath.Join(dataDir, "history"), 0o700); err != nil {
+		return nil, err
+	}
+	cleanRoots := make([]string, 0, len(roots))
+	seen := make(map[string]bool)
+	for _, r := range roots {
+		abs, err := canonicalPath(r)
+		if err != nil {
+			continue
+		}
+		if info, err := os.Stat(abs); err != nil || !info.IsDir() {
+			continue
+		}
+		if !seen[abs] {
+			seen[abs] = true
+			cleanRoots = append(cleanRoots, abs)
+		}
+	}
+	s := &SessionStore{
+		dataDir:     dataDir,
+		sessions:    make(map[string]*Session),
+		allowedRoot: cleanRoots,
+	}
+	if err := s.loadLocked(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func canonicalPath(p string) (string, error) {
+	if strings.TrimSpace(p) == "" {
+		return "", errors.New("empty path")
+	}
+	if strings.HasPrefix(p, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		p = filepath.Join(home, p[2:])
+	} else if p == "~" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		p = home
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved, nil
+	}
+	return abs, nil
+}
+
+func (s *SessionStore) roots() []string {
+	out := make([]string, len(s.allowedRoot))
+	copy(out, s.allowedRoot)
+	return out
+}
+
+func (s *SessionStore) validateCwd(raw string) (string, error) {
+	if len(s.allowedRoot) == 0 {
+		return "", errors.New("no allowed workspace roots configured")
+	}
+	abs, err := canonicalPath(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid directory: %w", err)
+	}
+	info, err := os.Stat(abs)
+	if err != nil || !info.IsDir() {
+		return "", errors.New("workspace directory does not exist")
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", errors.New("workspace directory could not be resolved")
+	}
+	for _, root := range s.allowedRoot {
+		if pathWithin(resolved, root) {
+			return resolved, nil
+		}
+	}
+	return "", errors.New("workspace directory is outside allowed roots")
+}
+
+func pathWithin(target, root string) bool {
+	if target == root {
+		return true
+	}
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func (s *SessionStore) discoverDirs() []string {
+	seen := make(map[string]bool)
+	var dirs []string
+	add := func(p string) {
+		if !seen[p] {
+			seen[p] = true
+			dirs = append(dirs, p)
+		}
+	}
+	for _, root := range s.allowedRoot {
+		add(root)
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+				continue
+			}
+			full := filepath.Join(root, e.Name())
+			if resolved, err := filepath.EvalSymlinks(full); err == nil && pathWithin(resolved, root) {
+				add(resolved)
+			}
+			if len(dirs) >= 200 {
+				sort.Strings(dirs)
+				return dirs
+			}
+		}
+	}
+	sort.Strings(dirs)
+	return dirs
+}
+
+func (s *SessionStore) indexPath() string {
+	return filepath.Join(s.dataDir, "sessions.json")
+}
+
+func (s *SessionStore) historyPath(id string) (string, error) {
+	if !safeIDRe.MatchString(id) || strings.Contains(id, "..") {
+		return "", errors.New("invalid session id")
+	}
+	dir := filepath.Join(s.dataDir, "history")
+	target := filepath.Join(dir, id+".jsonl")
+	if !pathWithin(target, dir) {
+		return "", errors.New("invalid session history path")
+	}
+	return target, nil
+}
+
+func (s *SessionStore) loadLocked() error {
+	data, err := os.ReadFile(s.indexPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var list []*Session
+	if err := json.Unmarshal(data, &list); err != nil {
+		return err
+	}
+	for _, sess := range list {
+		if sess != nil && sess.ID != "" {
+			if sess.Source == "" {
+				sess.Source = "managed"
+			}
+			s.sessions[sess.ID] = sess
+		}
+	}
+	return nil
+}
+
+func (s *SessionStore) saveLocked() error {
+	list := make([]*Session, 0, len(s.sessions))
+	for _, sess := range s.sessions {
+		list = append(list, sess)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].UpdatedAt.After(list[j].UpdatedAt)
+	})
+	data, err := json.MarshalIndent(list, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := s.indexPath() + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, s.indexPath())
+}
+
+func newID() string {
+	b := make([]byte, 12)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func (s *SessionStore) create(harness, cwd, model, title, externalID string) (*Session, error) {
+	if harness != "agy" && harness != "codex" {
+		return nil, errors.New("harness must be agy or codex")
+	}
+	validCwd, err := s.validateCwd(cwd)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	if strings.TrimSpace(title) == "" {
+		title = "New conversation"
+	}
+	sess := &Session{
+		ID:         newID(),
+		Harness:    harness,
+		ExternalID: strings.TrimSpace(externalID),
+		Cwd:        validCwd,
+		Model:      strings.TrimSpace(model),
+		Title:      truncateText(strings.TrimSpace(title), 80),
+		Source:     "managed",
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sessions[sess.ID] = sess
+	if err := s.saveLocked(); err != nil {
+		delete(s.sessions, sess.ID)
+		return nil, err
+	}
+	cp := *sess
+	return &cp, nil
+}
+
+func (s *SessionStore) list() []*Session {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]*Session, 0, len(s.sessions))
+	for _, sess := range s.sessions {
+		cp := *sess
+		out = append(out, &cp)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].UpdatedAt.After(out[j].UpdatedAt)
+	})
+	return out
+}
+
+func (s *SessionStore) get(id string) (*Session, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	sess, ok := s.sessions[id]
+	if !ok {
+		return nil, false
+	}
+	cp := *sess
+	return &cp, true
+}
+
+func (s *SessionStore) findByExternalID(harness, externalID string) (*Session, bool) {
+	if externalID == "" {
+		return nil, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, sess := range s.sessions {
+		if sess.Harness == harness && sess.ExternalID == externalID {
+			cp := *sess
+			return &cp, true
+		}
+	}
+	return nil, false
+}
+
+func (s *SessionStore) update(id string, fn func(*Session)) (*Session, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sess, ok := s.sessions[id]
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	fn(sess)
+	sess.UpdatedAt = time.Now().UTC()
+	if err := s.saveLocked(); err != nil {
+		return nil, err
+	}
+	cp := *sess
+	return &cp, nil
+}
+
+func (s *SessionStore) delete(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.sessions[id]; !ok {
+		return os.ErrNotExist
+	}
+	delete(s.sessions, id)
+	return s.saveLocked()
+}
+
+func (s *SessionStore) appendMessage(sessionID string, msg Message) error {
+	path, err := s.historyPath(sessionID)
+	if err != nil {
+		return err
+	}
+	if msg.ID == "" {
+		msg.ID = newID()
+	}
+	if msg.CreatedAt.IsZero() {
+		msg.CreatedAt = time.Now().UTC()
+	}
+	line, err := json.Marshal(msg)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err := f.Write(append(line, '\n')); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *SessionStore) readHistory(sessionID string) ([]Message, error) {
+	path, err := s.historyPath(sessionID)
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return []Message{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var msgs []Message
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var m Message
+		if err := json.Unmarshal([]byte(line), &m); err != nil {
+			continue
+		}
+		msgs = append(msgs, m)
+	}
+	if err := scanner.Err(); err != nil {
+		return msgs, err
+	}
+	if msgs == nil {
+		msgs = []Message{}
+	}
+	return msgs, nil
+}
+
+func truncateText(s string, max int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	runes := []rune(s)
+	if len(runes) <= max {
+		return s
+	}
+	return string(runes[:max-1]) + "…"
+}

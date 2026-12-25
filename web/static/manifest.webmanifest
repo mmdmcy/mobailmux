@@ -1,0 +1,17 @@
+{
+  "name": "mbx-web",
+  "short_name": "mbx-web",
+  "description": "Self-hosted web chat interface for local AI coding agents",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#16181c",
+  "theme_color": "#16181c",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

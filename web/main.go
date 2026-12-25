@@ -1,0 +1,669 @@
+package main
+
+import (
+	"context"
+	"embed"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io/fs"
+	"log"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+//go:embed static/*
+var staticFS embed.FS
+
+type modelOption struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+}
+
+type harnessInfo struct {
+	ID        string        `json:"id"`
+	Label     string        `json:"label"`
+	Available bool          `json:"available"`
+	Models    []modelOption `json:"models"`
+}
+
+type server struct {
+	auth     *TokenAuth
+	sessions *SessionStore
+	uploads  *UploadStore
+	runs     *RunManager
+	agyBin   string
+	codexBin string
+
+	modelMu     sync.Mutex
+	agyModels   []modelOption
+	agyModelsAt time.Time
+}
+
+func envOr(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func defaultPaths() (tokenFile, dataDir, roots string) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ".mbx-web.token", ".mbx-web-data", "."
+	}
+	configHome := envOr("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	dataHome := envOr("XDG_DATA_HOME", filepath.Join(home, ".local", "share"))
+	tokenFile = filepath.Join(configHome, "mobailmux", "web.token")
+	dataDir = filepath.Join(dataHome, "mbx-web")
+	roots = strings.Join([]string{
+		filepath.Join(home, "Documents"),
+		filepath.Join(home, "Code"),
+		home,
+	}, ",")
+	return tokenFile, dataDir, roots
+}
+
+func main() {
+	defToken, defData, defRoots := defaultPaths()
+
+	listen := flag.String("listen", envOr("MBX_WEB_LISTEN", "127.0.0.1:7348"), "HTTP listen address")
+	tokenFile := flag.String("token-file", envOr("MBX_WEB_TOKEN_FILE", defToken), "Path to bearer access token file (0600)")
+	initToken := flag.Bool("init-token", false, "Create token file if missing, print its path, and exit")
+	dataDir := flag.String("data-dir", envOr("MBX_WEB_DATA_DIR", defData), "Directory for sessions, history, and uploads")
+	rootsFlag := flag.String("roots", envOr("MBX_WEB_ROOTS", defRoots), "Comma-separated allowed workspace root directories")
+	agyBin := flag.String("agy-bin", envOr("MBX_WEB_AGY_BIN", "agy"), "Path or name of the agy CLI binary")
+	codexBin := flag.String("codex-bin", envOr("MBX_WEB_CODEX_BIN", "codex"), "Path or name of the codex CLI binary")
+	flag.Parse()
+
+	if *initToken {
+		_, created, err := loadOrCreateToken(*tokenFile, true)
+		if err != nil {
+			log.Fatalf("init token: %v", err)
+		}
+		if created {
+			fmt.Printf("created %s\n", *tokenFile)
+		} else {
+			fmt.Printf("exists %s\n", *tokenFile)
+		}
+		return
+	}
+
+	token := strings.TrimSpace(os.Getenv("MBX_WEB_TOKEN"))
+	if token == "" {
+		var created bool
+		var err error
+		token, created, err = loadOrCreateToken(*tokenFile, true)
+		if err != nil {
+			log.Fatalf("load token: %v", err)
+		}
+		if created {
+			log.Printf("generated access token at %s", *tokenFile)
+		}
+	}
+	auth, err := newTokenAuth(token)
+	if err != nil {
+		log.Fatalf("invalid token: %v", err)
+	}
+
+	var roots []string
+	for _, part := range strings.Split(*rootsFlag, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			roots = append(roots, trimmed)
+		}
+	}
+	sessions, err := newSessionStore(*dataDir, roots)
+	if err != nil {
+		log.Fatalf("init session store: %v", err)
+	}
+	uploads, err := newUploadStore(*dataDir)
+	if err != nil {
+		log.Fatalf("init upload store: %v", err)
+	}
+
+	srv := &server{
+		auth:     auth,
+		sessions: sessions,
+		uploads:  uploads,
+		runs:     newRunManager(),
+		agyBin:   *agyBin,
+		codexBin: *codexBin,
+	}
+
+	httpServer := &http.Server{
+		Addr:              *listen,
+		Handler:           srv.handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		WriteTimeout:      0, // SSE streams remain open for the length of a turn
+		IdleTimeout:       120 * time.Second,
+	}
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		srv.runs.cancelAll()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpServer.Shutdown(ctx)
+	}()
+
+	log.Printf("mbx-web listening on http://%s", *listen)
+	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatalf("server error: %v", err)
+	}
+}
+
+func (s *server) handler() http.Handler {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})
+	mux.HandleFunc("POST /api/auth/login", s.auth.handleLogin)
+	mux.HandleFunc("POST /api/auth/logout", s.auth.handleLogout)
+
+	mux.HandleFunc("GET /api/meta", s.auth.require(s.handleMeta))
+	mux.HandleFunc("GET /api/sessions", s.auth.require(s.handleListSessions))
+	mux.HandleFunc("POST /api/sessions", s.auth.require(s.handleCreateSession))
+	mux.HandleFunc("GET /api/sessions/{id}", s.auth.require(s.handleGetSession))
+	mux.HandleFunc("DELETE /api/sessions/{id}", s.auth.require(s.handleDeleteSession))
+	mux.HandleFunc("POST /api/sessions/{id}/send", s.auth.require(s.handleSend))
+	mux.HandleFunc("POST /api/sessions/{id}/cancel", s.auth.require(s.handleCancel))
+
+	mux.HandleFunc("POST /api/upload", s.auth.require(s.uploads.handleUpload))
+	mux.HandleFunc("GET /api/uploads/{id}", s.auth.require(s.uploads.handleGet))
+
+	sub, err := fs.Sub(staticFS, "static")
+	if err != nil {
+		panic(err)
+	}
+	fileServer := http.FileServer(http.FS(sub))
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		if strings.HasPrefix(p, "/api/") {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+			return
+		}
+		if p == "/sw.js" {
+			w.Header().Set("Cache-Control", "no-cache")
+		}
+		fileServer.ServeHTTP(w, r)
+	})
+
+	return securityHeaders(mux)
+}
+
+func (s *server) resolveBinary(name string) (string, bool) {
+	if strings.ContainsRune(name, filepath.Separator) {
+		info, err := os.Stat(name)
+		if err != nil || info.IsDir() || info.Mode()&0o111 == 0 {
+			return "", false
+		}
+		return name, true
+	}
+	p, err := exec.LookPath(name)
+	return p, err == nil
+}
+
+func (s *server) discoverAgyModels(ctx context.Context, bin string) []modelOption {
+	s.modelMu.Lock()
+	if time.Since(s.agyModelsAt) < 5*time.Minute && len(s.agyModels) > 0 {
+		out := append([]modelOption(nil), s.agyModels...)
+		s.modelMu.Unlock()
+		return out
+	}
+	s.modelMu.Unlock()
+
+	qctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(qctx, bin, "models").Output()
+	if err != nil {
+		return nil
+	}
+	var models []modelOption
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "Fetching") {
+			continue
+		}
+		parts := strings.SplitN(line, "\t", 2)
+		id := strings.TrimSpace(parts[0])
+		if id == "" || strings.Contains(id, " ") {
+			continue
+		}
+		label := id
+		if len(parts) == 2 && strings.TrimSpace(parts[1]) != "" {
+			label = strings.TrimSpace(parts[1])
+		}
+		models = append(models, modelOption{ID: id, Label: label})
+	}
+	if len(models) > 0 {
+		s.modelMu.Lock()
+		s.agyModels = models
+		s.agyModelsAt = time.Now()
+		s.modelMu.Unlock()
+	}
+	return models
+}
+
+func (s *server) handleMeta(w http.ResponseWriter, r *http.Request) {
+	_, hasAgy := s.resolveBinary(s.agyBin)
+	_, hasCodex := s.resolveBinary(s.codexBin)
+
+	agyModels := []modelOption{{ID: "", Label: "Default"}}
+	if hasAgy {
+		if agyBin, ok := s.resolveBinary(s.agyBin); ok {
+			agyModels = append(agyModels, s.discoverAgyModels(r.Context(), agyBin)...)
+		}
+	}
+	harnesses := []harnessInfo{
+		{ID: "agy", Label: "agy", Available: hasAgy, Models: agyModels},
+		{ID: "codex", Label: "codex", Available: hasCodex, Models: []modelOption{{ID: "", Label: "Default"}}},
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"harnesses": harnesses,
+		"roots":     s.sessions.roots(),
+		"dirs":      s.sessions.discoverDirs(),
+	})
+}
+
+func (s *server) handleListSessions(w http.ResponseWriter, r *http.Request) {
+	managed := s.sessions.list()
+	seenAgy := make(map[string]bool)
+	for _, sess := range managed {
+		sess.Active = s.runs.isActive(sess.ID)
+		if sess.Harness == "agy" && sess.ExternalID != "" {
+			seenAgy[sess.ExternalID] = true
+		}
+	}
+	out := make([]*Session, 0, len(managed)+20)
+	out = append(out, managed...)
+	for _, dbSess := range listAgySummaries(r.Context(), 25) {
+		if seenAgy[dbSess.ExternalID] {
+			continue
+		}
+		cp := dbSess
+		out = append(out, &cp)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sessions": out})
+}
+
+func (s *server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Harness    string `json:"harness"`
+		Cwd        string `json:"cwd"`
+		Model      string `json:"model"`
+		Title      string `json:"title"`
+		ExternalID string `json:"external_id"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	if req.ExternalID != "" {
+		if existing, ok := s.sessions.findByExternalID(req.Harness, req.ExternalID); ok {
+			existing.Active = s.runs.isActive(existing.ID)
+			writeJSON(w, http.StatusOK, existing)
+			return
+		}
+	}
+	sess, err := s.sessions.create(req.Harness, req.Cwd, req.Model, req.Title, req.ExternalID)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, sess)
+}
+
+func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if sess, ok := s.sessions.get(id); ok {
+		sess.Active = s.runs.isActive(sess.ID)
+		msgs, err := s.sessions.readHistory(id)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to read history"})
+			return
+		}
+		if len(msgs) == 0 && sess.Harness == "agy" && sess.ExternalID != "" {
+			if imported, err := readAgyTranscript(sess.ExternalID); err == nil {
+				msgs = imported
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"session":  sess,
+			"messages": msgs,
+			"active":   sess.Active,
+		})
+		return
+	}
+
+	if strings.HasPrefix(id, agySessionPrefix) {
+		extID := strings.TrimPrefix(id, agySessionPrefix)
+		if existing, ok := s.sessions.findByExternalID("agy", extID); ok {
+			existing.Active = s.runs.isActive(existing.ID)
+			msgs, _ := s.sessions.readHistory(existing.ID)
+			if len(msgs) == 0 {
+				if imported, err := readAgyTranscript(extID); err == nil {
+					msgs = imported
+				}
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"session":  existing,
+				"messages": msgs,
+				"active":   existing.Active,
+			})
+			return
+		}
+		msgs, err := readAgyTranscript(extID)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
+			return
+		}
+		var meta Session
+		for _, dbSess := range listAgySummaries(r.Context(), 50) {
+			if dbSess.ExternalID == extID {
+				meta = dbSess
+				break
+			}
+		}
+		if meta.ID == "" {
+			meta = Session{
+				ID:         id,
+				Harness:    "agy",
+				ExternalID: extID,
+				Title:      "Conversation " + extID[:min(8, len(extID))],
+				Source:     "agy-db",
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"session":  meta,
+			"messages": msgs,
+			"active":   false,
+		})
+		return
+	}
+	writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
+}
+
+func (s *server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if s.runs.isActive(id) {
+		s.runs.cancel(id)
+	}
+	if err := s.sessions.delete(id); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to delete session"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *server) handleCancel(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	cancelled := s.runs.cancel(id)
+	writeJSON(w, http.StatusOK, map[string]bool{"cancelled": cancelled})
+}
+
+func (s *server) ensureManagedSession(r *http.Request, id string) (*Session, error) {
+	if sess, ok := s.sessions.get(id); ok {
+		return sess, nil
+	}
+	if !strings.HasPrefix(id, agySessionPrefix) {
+		return nil, os.ErrNotExist
+	}
+	extID := strings.TrimPrefix(id, agySessionPrefix)
+	if existing, ok := s.sessions.findByExternalID("agy", extID); ok {
+		return existing, nil
+	}
+	var cwd, title string
+	for _, dbSess := range listAgySummaries(r.Context(), 50) {
+		if dbSess.ExternalID == extID {
+			cwd = dbSess.Cwd
+			title = dbSess.Title
+			break
+		}
+	}
+	if cwd == "" {
+		roots := s.sessions.roots()
+		if len(roots) == 0 {
+			return nil, errors.New("no allowed workspace root for resumed session")
+		}
+		cwd = roots[0]
+	}
+	return s.sessions.create("agy", cwd, "", title, extID)
+}
+
+func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		Text     string   `json:"text"`
+		ImageIDs []string `json:"image_ids"`
+		Model    string   `json:"model"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	prompt := strings.TrimSpace(req.Text)
+	if prompt == "" && len(req.ImageIDs) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "message cannot be empty"})
+		return
+	}
+	if len(req.ImageIDs) > 12 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "too many attached images"})
+		return
+	}
+
+	sess, err := s.ensureManagedSession(r, id)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	var binName string
+	if sess.Harness == "agy" {
+		binName = s.agyBin
+	} else {
+		binName = s.codexBin
+	}
+	binPath, ok := s.resolveBinary(binName)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": sess.Harness + " binary not found"})
+		return
+	}
+
+	imagePaths := make([]string, 0, len(req.ImageIDs))
+	imageRefs := make([]ImageRef, 0, len(req.ImageIDs))
+	for _, imgID := range req.ImageIDs {
+		p, err := s.uploads.resolve(imgID)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid or missing image upload: " + imgID})
+			return
+		}
+		imagePaths = append(imagePaths, p)
+		imageRefs = append(imageRefs, ImageRef{
+			ID:   imgID,
+			URL:  "/api/uploads/" + imgID,
+			Mime: mimeForUploadID(imgID),
+		})
+	}
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "streaming unsupported"})
+		return
+	}
+
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	run, err := s.runs.start(sess.ID, cancelRun)
+	if err != nil {
+		cancelRun()
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+
+	model := sess.Model
+	if strings.TrimSpace(req.Model) != "" {
+		model = strings.TrimSpace(req.Model)
+	}
+	// Update title on first user turn if still generic.
+	if sess.Title == "New conversation" && prompt != "" {
+		title := truncateText(prompt, 72)
+		if updated, err := s.sessions.update(sess.ID, func(cur *Session) {
+			cur.Title = title
+			if model != "" {
+				cur.Model = model
+			}
+		}); err == nil {
+			sess = updated
+		}
+	} else if model != sess.Model {
+		if updated, err := s.sessions.update(sess.ID, func(cur *Session) {
+			cur.Model = model
+		}); err == nil {
+			sess = updated
+		}
+	}
+
+	userMsg := Message{
+		Role:   "user",
+		Text:   prompt,
+		Images: imageRefs,
+	}
+	if err := s.sessions.appendMessage(sess.ID, userMsg); err != nil {
+		s.runs.finish(sess.ID, run)
+		cancelRun()
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to persist user message"})
+		return
+	}
+
+	subCh, unsub := run.subscribe()
+	defer unsub()
+
+	runReq := RunRequest{
+		SessionID:  sess.ID,
+		Harness:    sess.Harness,
+		Binary:     binPath,
+		Cwd:        sess.Cwd,
+		Model:      model,
+		ExternalID: sess.ExternalID,
+		Prompt:     prompt,
+		ImagePaths: imagePaths,
+	}
+
+	// Send initial session meta event immediately before streaming CLI output.
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	initMeta, _ := json.Marshal(map[string]any{
+		"type":        "meta",
+		"session_id":  sess.ID,
+		"external_id": sess.ExternalID,
+		"title":       sess.Title,
+	})
+	_, _ = fmt.Fprintf(w, "event: meta\ndata: %s\n\n", initMeta)
+	flusher.Flush()
+
+	go func() {
+		defer cancelRun()
+		defer s.runs.finish(sess.ID, run)
+
+		var (
+			textBuf     strings.Builder
+			thinkBuf    strings.Builder
+			tools       []ToolEntry
+			toolIdx     = make(map[string]int)
+			finalUsage  *Usage
+			lastErr     string
+			savedExtID  = sess.ExternalID
+		)
+
+		executeTurn(runCtx, run, runReq, func(ev StreamEvent) {
+			switch ev.Type {
+			case "meta":
+				if ev.ExternalID != "" && ev.ExternalID != savedExtID {
+					savedExtID = ev.ExternalID
+					_, _ = s.sessions.update(sess.ID, func(cur *Session) {
+						cur.ExternalID = ev.ExternalID
+					})
+				}
+			case "delta":
+				textBuf.WriteString(ev.Text)
+			case "thinking":
+				thinkBuf.WriteString(ev.Text)
+			case "tool":
+				if ev.Tool != nil {
+					if ev.Tool.ID != "" {
+						if i, exists := toolIdx[ev.Tool.ID]; exists {
+							if ev.Tool.Name != "" {
+								tools[i].Name = ev.Tool.Name
+							}
+							if ev.Tool.Status != "" {
+								tools[i].Status = ev.Tool.Status
+							}
+							if ev.Tool.Input != "" {
+								tools[i].Input = ev.Tool.Input
+							}
+							if ev.Tool.Output != "" {
+								tools[i].Output = ev.Tool.Output
+							}
+						} else {
+							toolIdx[ev.Tool.ID] = len(tools)
+							tools = append(tools, *ev.Tool)
+						}
+					} else {
+						tools = append(tools, *ev.Tool)
+					}
+				}
+			case "usage":
+				if ev.Usage != nil {
+					finalUsage = ev.Usage
+				}
+			case "error":
+				lastErr = ev.Error
+			}
+			run.emit(ev)
+		})
+
+		if textBuf.Len() > 0 || thinkBuf.Len() > 0 || len(tools) > 0 {
+			_ = s.sessions.appendMessage(sess.ID, Message{
+				Role:     "assistant",
+				Text:     textBuf.String(),
+				Thinking: thinkBuf.String(),
+				Tools:    tools,
+				Usage:    finalUsage,
+			})
+		}
+		if lastErr != "" {
+			_ = s.sessions.appendMessage(sess.ID, Message{
+				Role: "error",
+				Text: lastErr,
+			})
+		}
+		_, _ = s.sessions.update(sess.ID, func(cur *Session) {
+			if savedExtID != "" {
+				cur.ExternalID = savedExtID
+			}
+		})
+	}()
+
+	copyStream(w, flusher.Flush, subCh, r.Context().Done())
+}
