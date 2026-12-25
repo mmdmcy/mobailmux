@@ -2,13 +2,20 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -19,6 +26,197 @@ const (
 	untitledSessionTitle = "Untitled session"
 	maxAutoTitleLen      = 64
 )
+
+var genericAgyTitleRe = regexp.MustCompile(`(?i)^conversation[\s_-]+[0-9a-f-]+$`)
+
+type agyServiceMeta struct {
+	Title     string
+	Summary   string
+	UpdatedAt time.Time
+}
+
+func isGenericAgyTitle(s string) bool {
+	clean := strings.Join(strings.Fields(strings.TrimSpace(s)), " ")
+	if clean == "" {
+		return true
+	}
+	if strings.EqualFold(clean, "New conversation") || strings.EqualFold(clean, untitledSessionTitle) {
+		return true
+	}
+	return genericAgyTitleRe.MatchString(clean)
+}
+
+func isLocalServiceAddr(addr string) bool {
+	addr = strings.TrimSpace(addr)
+	if addr == "" || strings.ContainsAny(addr, " \t\r\n/@\\") {
+		return false
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || port == "" {
+		return false
+	}
+	if _, err := strconv.Atoi(port); err != nil {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// fetchAgyServiceTitles performs an optional read-only Connect HTTP+JSON
+// ListConversations call against the local Antigravity language server.
+func fetchAgyServiceTitles(ctx context.Context, addr, csrfToken string) map[string]agyServiceMeta {
+	addr = strings.TrimSpace(addr)
+	csrfToken = strings.TrimSpace(csrfToken)
+	if !isLocalServiceAddr(addr) || csrfToken == "" {
+		return nil
+	}
+	qctx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+	defer cancel()
+
+	endpoint := "http://" + addr + "/product.v1.ConversationService/ListConversations"
+	req, err := http.NewRequestWithContext(qctx, http.MethodPost, endpoint, strings.NewReader(`{"pageSize":100,"includeArchived":false}`))
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Connect-Protocol-Version", "1")
+	req.Header.Set("x-antigravity-csrf-token", csrfToken)
+
+	client := &http.Client{Timeout: 1500 * time.Millisecond}
+	res, err := client.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return nil
+	}
+	body, err := io.ReadAll(io.LimitReader(res.Body, 2*1024*1024))
+	if err != nil {
+		return nil
+	}
+	var payload struct {
+		Conversations []struct {
+			ID          string `json:"id"`
+			Annotations struct {
+				Title string `json:"title"`
+			} `json:"annotations"`
+			State struct {
+				Summary    string `json:"summary"`
+				UpdateTime string `json:"updateTime"`
+			} `json:"state"`
+		} `json:"conversations"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil
+	}
+	out := make(map[string]agyServiceMeta, len(payload.Conversations))
+	for _, c := range payload.Conversations {
+		if !safeIDRe.MatchString(c.ID) {
+			continue
+		}
+		out[c.ID] = agyServiceMeta{
+			Title:     strings.Join(strings.Fields(strings.TrimSpace(c.Annotations.Title)), " "),
+			Summary:   strings.TrimSpace(c.State.Summary),
+			UpdatedAt: parseAgyTime(c.State.UpdateTime),
+		}
+	}
+	return out
+}
+
+// readAgyAnnotationTitle reads a conversation's title from
+// <base>/annotations/<conversationID>.pbtxt without external dependencies.
+func readAgyAnnotationTitle(base, conversationID string) string {
+	if base == "" || !safeIDRe.MatchString(conversationID) || strings.Contains(conversationID, "..") {
+		return ""
+	}
+	annDir := filepath.Join(base, "annotations")
+	path := filepath.Join(annDir, conversationID+".pbtxt")
+	if !pathWithin(path, annDir) {
+		return ""
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, 64*1024))
+	if err != nil {
+		return ""
+	}
+	return parsePbtxtTitle(string(raw))
+}
+
+func parsePbtxtTitle(raw string) string {
+	const key = "title"
+	for i := 0; i < len(raw); i++ {
+		if !strings.HasPrefix(raw[i:], key) {
+			continue
+		}
+		if i > 0 {
+			prev := raw[i-1]
+			if (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') || prev == '_' {
+				continue
+			}
+		}
+		j := i + len(key)
+		for j < len(raw) && (raw[j] == ' ' || raw[j] == '\t') {
+			j++
+		}
+		if j >= len(raw) || raw[j] != ':' {
+			continue
+		}
+		j++
+		for j < len(raw) && (raw[j] == ' ' || raw[j] == '\t') {
+			j++
+		}
+		if j >= len(raw) || raw[j] != '"' {
+			continue
+		}
+		// Scan double-quoted string literal respecting escapes.
+		start := j
+		j++
+		escaped := false
+		for j < len(raw) {
+			ch := raw[j]
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				quoted := raw[start : j+1]
+				if unquoted, err := strconv.Unquote(quoted); err == nil {
+					return strings.Join(strings.Fields(strings.TrimSpace(unquoted)), " ")
+				}
+				// Fallback manual unescape for protobuf octal/escaped sequences.
+				inner := bytes.NewBuffer(nil)
+				for k := start + 1; k < j; k++ {
+					if raw[k] == '\\' && k+1 < j {
+						k++
+						switch raw[k] {
+						case 'n':
+							inner.WriteByte(' ')
+						case 'r', 't':
+							inner.WriteByte(' ')
+						case '"', '\\':
+							inner.WriteByte(raw[k])
+						default:
+							inner.WriteByte(raw[k])
+						}
+					} else {
+						inner.WriteByte(raw[k])
+					}
+				}
+				return strings.Join(strings.Fields(strings.TrimSpace(inner.String())), " ")
+			}
+			j++
+		}
+	}
+	return ""
+}
 
 func agyBaseDir() string {
 	home, err := os.UserHomeDir()
@@ -63,22 +261,65 @@ func listAgySummaries(ctx context.Context, limit int) []Session {
 }
 
 func listAgySummariesFromBase(ctx context.Context, base string, limit int) []Session {
+	return listAgySummariesFromBaseWithService(ctx, base, limit, nil)
+}
+
+func listAgySummariesFromBaseWithService(ctx context.Context, base string, limit int, svcTitles map[string]agyServiceMeta) []Session {
 	if base == "" {
 		return nil
 	}
-	dbPath := filepath.Join(base, "conversation_summaries.db")
-	if _, err := os.Stat(dbPath); err != nil {
-		return nil
-	}
-	sqliteBin, err := exec.LookPath("sqlite3")
-	if err != nil {
-		return nil
-	}
-	qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
 	if limit <= 0 || limit > 50 {
 		limit = 25
 	}
+	if rows, ok := queryAgySummariesSQLite(ctx, base, limit); ok {
+		result := make([]Session, 0, len(rows))
+		for _, r := range rows {
+			if !safeIDRe.MatchString(r.ID) {
+				continue
+			}
+			title := resolveAgyTitleWithService(base, r.ID, r.Title, r.Preview, svcTitles)
+			cwd := parseFirstWorkspaceURI(r.WorkspaceURIs)
+			ts := parseAgyTime(r.Modified)
+			if ts.IsZero() {
+				if sm, ok := svcTitles[r.ID]; ok && !sm.UpdatedAt.IsZero() {
+					ts = sm.UpdatedAt
+				}
+			}
+			result = append(result, Session{
+				ID:         agySessionPrefix + r.ID,
+				Harness:    "agy",
+				ExternalID: r.ID,
+				Cwd:        cwd,
+				Title:      title,
+				Source:     "agy-db",
+				CreatedAt:  ts,
+				UpdatedAt:  ts,
+			})
+		}
+		return result
+	}
+	return listAgySummariesFromFiles(base, limit, svcTitles)
+}
+
+type agySummaryRow struct {
+	ID            string `json:"id"`
+	Title         string `json:"title"`
+	Preview       string `json:"preview"`
+	WorkspaceURIs string `json:"workspace_uris"`
+	Modified      string `json:"last_modified_time"`
+}
+
+func queryAgySummariesSQLite(ctx context.Context, base string, limit int) ([]agySummaryRow, bool) {
+	dbPath := filepath.Join(base, "conversation_summaries.db")
+	if _, err := os.Stat(dbPath); err != nil {
+		return nil, false
+	}
+	sqliteBin, err := exec.LookPath("sqlite3")
+	if err != nil {
+		return nil, false
+	}
+	qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
 	query := "SELECT conversation_id AS id, " +
 		"COALESCE(title, '') AS title, " +
 		"COALESCE(preview, '') AS preview, " +
@@ -94,49 +335,101 @@ func listAgySummariesFromBase(ctx context.Context, base string, limit int) []Ses
 	cmd := exec.CommandContext(qctx, sqliteBin, "-readonly", "-cmd", ".timeout 1000", "-json", dbPath, query)
 	out, err := cmd.Output()
 	if err != nil || len(strings.TrimSpace(string(out))) == 0 {
-		return nil
+		return nil, false
 	}
-	var rows []struct {
-		ID            string `json:"id"`
-		Title         string `json:"title"`
-		Preview       string `json:"preview"`
-		WorkspaceURIs string `json:"workspace_uris"`
-		Modified      string `json:"last_modified_time"`
-	}
+	var rows []agySummaryRow
 	if err := json.Unmarshal(out, &rows); err != nil {
+		return nil, false
+	}
+	return rows, true
+}
+
+// listAgySummariesFromFiles provides a pure-Go fallback when sqlite3 or the
+// summaries DB is unavailable, combining ConversationService metadata,
+// annotations/*.pbtxt, and brain/<id>/ transcripts.
+func listAgySummariesFromFiles(base string, limit int, svcTitles map[string]agyServiceMeta) []Session {
+	seen := make(map[string]time.Time)
+	for id, sm := range svcTitles {
+		if safeIDRe.MatchString(id) {
+			seen[id] = sm.UpdatedAt
+		}
+	}
+	if entries, err := os.ReadDir(filepath.Join(base, "annotations")); err == nil {
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".pbtxt") {
+				continue
+			}
+			id := strings.TrimSuffix(e.Name(), ".pbtxt")
+			if !safeIDRe.MatchString(id) {
+				continue
+			}
+			if _, ok := seen[id]; !ok {
+				if info, err := e.Info(); err == nil {
+					seen[id] = info.ModTime().UTC()
+				}
+			}
+		}
+	}
+	if len(seen) == 0 {
 		return nil
 	}
-	result := make([]Session, 0, len(rows))
-	for _, r := range rows {
-		if !safeIDRe.MatchString(r.ID) {
-			continue
+	result := make([]Session, 0, len(seen))
+	for id, ts := range seen {
+		// Only include conversations with an annotation title, service entry, or transcript.
+		title := resolveAgyTitleWithService(base, id, "", "", svcTitles)
+		if title == untitledSessionTitle {
+			if _, ok := svcTitles[id]; !ok {
+				continue
+			}
 		}
-		title := resolveAgyTitle(base, r.ID, r.Title, r.Preview)
-		cwd := parseFirstWorkspaceURI(r.WorkspaceURIs)
-		ts := parseAgyTime(r.Modified)
 		result = append(result, Session{
-			ID:         agySessionPrefix + r.ID,
+			ID:         agySessionPrefix + id,
 			Harness:    "agy",
-			ExternalID: r.ID,
-			Cwd:        cwd,
+			ExternalID: id,
 			Title:      title,
 			Source:     "agy-db",
 			CreatedAt:  ts,
 			UpdatedAt:  ts,
 		})
 	}
+	sort.Slice(result, func(i, j int) bool {
+		if !result[i].UpdatedAt.Equal(result[j].UpdatedAt) {
+			return result[i].UpdatedAt.After(result[j].UpdatedAt)
+		}
+		return result[i].ExternalID < result[j].ExternalID
+	})
+	if len(result) > limit {
+		result = result[:limit]
+	}
 	return result
 }
 
 func resolveAgyTitle(base, conversationID, title, preview string) string {
-	if clean := strings.Join(strings.Fields(strings.TrimSpace(title)), " "); clean != "" {
+	return resolveAgyTitleWithService(base, conversationID, title, preview, nil)
+}
+
+func resolveAgyTitleWithService(base, conversationID, title, preview string, svcTitles map[string]agyServiceMeta) string {
+	if sm, ok := svcTitles[conversationID]; ok {
+		if clean := strings.Join(strings.Fields(strings.TrimSpace(sm.Title)), " "); !isGenericAgyTitle(clean) {
+			return clean
+		}
+	}
+	if annTitle := readAgyAnnotationTitle(base, conversationID); !isGenericAgyTitle(annTitle) {
+		return annTitle
+	}
+	if clean := strings.Join(strings.Fields(strings.TrimSpace(title)), " "); !isGenericAgyTitle(clean) {
 		return clean
 	}
-	if clean := firstLineTitle(preview, maxAutoTitleLen); clean != "" {
+	if sm, ok := svcTitles[conversationID]; ok {
+		if clean := firstLineTitle(sm.Summary, maxAutoTitleLen); !isGenericAgyTitle(clean) {
+			return clean
+		}
+	}
+	if clean := firstLineTitle(preview, maxAutoTitleLen); !isGenericAgyTitle(clean) {
 		return clean
 	}
 	if prompt := readFirstAgyPromptFromBase(base, conversationID); prompt != "" {
-		if clean := firstLineTitle(prompt, maxAutoTitleLen); clean != "" {
+		if clean := firstLineTitle(prompt, maxAutoTitleLen); !isGenericAgyTitle(clean) {
 			return clean
 		}
 	}

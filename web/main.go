@@ -23,30 +23,32 @@ import (
 //go:embed static/*
 var staticFS embed.FS
 
-type modelOption struct {
-	ID    string `json:"id"`
-	Label string `json:"label"`
-}
-
 type harnessInfo struct {
 	ID        string        `json:"id"`
 	Label     string        `json:"label"`
 	Available bool          `json:"available"`
 	Models    []modelOption `json:"models"`
+	Efforts   []modelOption `json:"efforts,omitempty"`
 }
 
 type server struct {
-	auth     *TokenAuth
-	sessions *SessionStore
-	uploads  *UploadStore
-	runs     *RunManager
-	agyBin   string
-	codexBin string
-	agyBase  string // optional override for tests
+	auth         *TokenAuth
+	sessions     *SessionStore
+	uploads      *UploadStore
+	runs         *RunManager
+	agyBin       string
+	codexBin     string
+	agyBase      string // optional override for tests
+	agyLSAddr    string // optional override for Antigravity ConversationService host:port
+	agyCSRFToken string // optional override for Antigravity CSRF token
 
 	modelMu     sync.Mutex
 	agyModels   []modelOption
 	agyModelsAt time.Time
+
+	svcTitleMu     sync.Mutex
+	agySvcTitles   map[string]agyServiceMeta
+	agySvcTitlesAt time.Time
 }
 
 func (s *server) agyBaseDir() string {
@@ -54,6 +56,47 @@ func (s *server) agyBaseDir() string {
 		return s.agyBase
 	}
 	return agyBaseDir()
+}
+
+func (s *server) agyServiceTitles(ctx context.Context) map[string]agyServiceMeta {
+	addr := strings.TrimSpace(s.agyLSAddr)
+	token := strings.TrimSpace(s.agyCSRFToken)
+	if addr == "" && s.agyBase == "" {
+		addr = strings.TrimSpace(os.Getenv("ANTIGRAVITY_LS_ADDRESS"))
+		token = strings.TrimSpace(os.Getenv("ANTIGRAVITY_CSRF_TOKEN"))
+	}
+	if addr == "" || token == "" {
+		return nil
+	}
+	s.svcTitleMu.Lock()
+	if time.Since(s.agySvcTitlesAt) < 5*time.Second && s.agySvcTitles != nil {
+		out := s.agySvcTitles
+		s.svcTitleMu.Unlock()
+		return out
+	}
+	s.svcTitleMu.Unlock()
+
+	fetched := fetchAgyServiceTitles(ctx, addr, token)
+	if len(fetched) > 0 {
+		s.svcTitleMu.Lock()
+		s.agySvcTitles = fetched
+		s.agySvcTitlesAt = time.Now()
+		s.svcTitleMu.Unlock()
+	}
+	return fetched
+}
+
+func (s *server) enrichManagedAgyTitle(sess *Session, svcTitles map[string]agyServiceMeta) {
+	if sess == nil || sess.Harness != "agy" || sess.ExternalID == "" {
+		return
+	}
+	if !isGenericAgyTitle(sess.Title) {
+		return
+	}
+	resolved := resolveAgyTitleWithService(s.agyBaseDir(), sess.ExternalID, "", "", svcTitles)
+	if !isGenericAgyTitle(resolved) {
+		sess.Title = resolved
+	}
 }
 
 func (s *server) markSessionPresence(sess *Session) {
@@ -290,7 +333,7 @@ func (s *server) handleMeta(w http.ResponseWriter, r *http.Request) {
 	}
 	harnesses := []harnessInfo{
 		{ID: "agy", Label: "agy", Available: hasAgy, Models: agyModels},
-		{ID: "codex", Label: "codex", Available: hasCodex, Models: []modelOption{{ID: "", Label: "Default"}}},
+		{ID: "codex", Label: "codex", Available: hasCodex, Models: codexModels, Efforts: codexEfforts},
 	}
 	dirs, workspaceGroups := s.sessions.discoverWorkspaces()
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -302,18 +345,20 @@ func (s *server) handleMeta(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) handleListSessions(w http.ResponseWriter, r *http.Request) {
+	svcTitles := s.agyServiceTitles(r.Context())
 	managed := s.sessions.list()
 	seenAgy := make(map[string]bool)
 	for _, sess := range managed {
 		sess.Active = s.runs.isActive(sess.ID)
 		s.markSessionPresence(sess)
+		s.enrichManagedAgyTitle(sess, svcTitles)
 		if sess.Harness == "agy" && sess.ExternalID != "" {
 			seenAgy[sess.ExternalID] = true
 		}
 	}
 	out := make([]*Session, 0, len(managed)+20)
 	out = append(out, managed...)
-	for _, dbSess := range listAgySummariesFromBase(r.Context(), s.agyBaseDir(), 25) {
+	for _, dbSess := range listAgySummariesFromBaseWithService(r.Context(), s.agyBaseDir(), 25, svcTitles) {
 		if seenAgy[dbSess.ExternalID] {
 			continue
 		}
@@ -329,6 +374,7 @@ func (s *server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		Harness    string `json:"harness"`
 		Cwd        string `json:"cwd"`
 		Model      string `json:"model"`
+		Effort     string `json:"effort"`
 		Title      string `json:"title"`
 		ExternalID string `json:"external_id"`
 	}
@@ -343,7 +389,7 @@ func (s *server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	sess, err := s.sessions.create(req.Harness, req.Cwd, req.Model, req.Title, req.ExternalID)
+	sess, err := s.sessions.create(req.Harness, req.Cwd, req.Model, req.Effort, req.Title, req.ExternalID)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -356,6 +402,7 @@ func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 	if sess, ok := s.sessions.get(id); ok {
 		sess.Active = s.runs.isActive(sess.ID)
 		s.markSessionPresence(sess)
+		s.enrichManagedAgyTitle(sess, s.agyServiceTitles(r.Context()))
 		msgs, err := s.sessions.readHistory(id)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to read history"})
@@ -376,9 +423,11 @@ func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 
 	if strings.HasPrefix(id, agySessionPrefix) {
 		extID := strings.TrimPrefix(id, agySessionPrefix)
+		svcTitles := s.agyServiceTitles(r.Context())
 		if existing, ok := s.sessions.findByExternalID("agy", extID); ok {
 			existing.Active = s.runs.isActive(existing.ID)
 			s.markSessionPresence(existing)
+			s.enrichManagedAgyTitle(existing, svcTitles)
 			msgs, _ := s.sessions.readHistory(existing.ID)
 			if len(msgs) == 0 {
 				if imported, err := readAgyTranscriptFromBase(s.agyBaseDir(), extID); err == nil {
@@ -398,19 +447,21 @@ func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var meta Session
-		for _, dbSess := range listAgySummariesFromBase(r.Context(), s.agyBaseDir(), 50) {
+		for _, dbSess := range listAgySummariesFromBaseWithService(r.Context(), s.agyBaseDir(), 50, svcTitles) {
 			if dbSess.ExternalID == extID {
 				meta = dbSess
 				break
 			}
 		}
 		if meta.ID == "" {
-			title := untitledSessionTitle
-			for _, m := range msgs {
-				if m.Role == "user" {
-					if clean := firstLineTitle(m.Text, maxAutoTitleLen); clean != "" {
-						title = clean
-						break
+			title := resolveAgyTitleWithService(s.agyBaseDir(), extID, "", "", svcTitles)
+			if title == untitledSessionTitle {
+				for _, m := range msgs {
+					if m.Role == "user" {
+						if clean := firstLineTitle(m.Text, maxAutoTitleLen); !isGenericAgyTitle(clean) {
+							title = clean
+							break
+						}
 					}
 				}
 			}
@@ -467,12 +518,16 @@ func (s *server) ensureManagedSession(r *http.Request, id string) (*Session, err
 		return existing, nil
 	}
 	var cwd, title string
-	for _, dbSess := range listAgySummariesFromBase(r.Context(), s.agyBaseDir(), 50) {
+	svcTitles := s.agyServiceTitles(r.Context())
+	for _, dbSess := range listAgySummariesFromBaseWithService(r.Context(), s.agyBaseDir(), 50, svcTitles) {
 		if dbSess.ExternalID == extID {
 			cwd = dbSess.Cwd
 			title = dbSess.Title
 			break
 		}
+	}
+	if isGenericAgyTitle(title) {
+		title = resolveAgyTitleWithService(s.agyBaseDir(), extID, "", "", svcTitles)
 	}
 	if cwd == "" {
 		roots := s.sessions.roots()
@@ -481,7 +536,7 @@ func (s *server) ensureManagedSession(r *http.Request, id string) (*Session, err
 		}
 		cwd = roots[0]
 	}
-	return s.sessions.create("agy", cwd, "", title, extID)
+	return s.sessions.create("agy", cwd, "", "", title, extID)
 }
 
 func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
@@ -490,6 +545,7 @@ func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
 		Text     string   `json:"text"`
 		ImageIDs []string `json:"image_ids"`
 		Model    string   `json:"model"`
+		Effort   string   `json:"effort"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
@@ -511,6 +567,20 @@ func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
 			return
 		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	model := sess.Model
+	if strings.TrimSpace(req.Model) != "" {
+		model = strings.TrimSpace(req.Model)
+	}
+	effort := sess.Effort
+	if strings.TrimSpace(req.Effort) != "" {
+		effort = strings.TrimSpace(req.Effort)
+	}
+	model, effort, err = validateModelAndEffort(sess.Harness, model, effort, sess.Harness == "codex")
+	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -557,11 +627,7 @@ func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	model := sess.Model
-	if strings.TrimSpace(req.Model) != "" {
-		model = strings.TrimSpace(req.Model)
-	}
-	// Update title on first user turn if still generic.
+	// Update title on first user turn if still generic, and persist model/effort changes.
 	if (sess.Title == "New conversation" || sess.Title == untitledSessionTitle || strings.TrimSpace(sess.Title) == "") && prompt != "" {
 		title := firstLineTitle(prompt, maxAutoTitleLen)
 		if title != "" {
@@ -570,13 +636,17 @@ func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
 				if model != "" {
 					cur.Model = model
 				}
+				if effort != "" {
+					cur.Effort = effort
+				}
 			}); err == nil {
 				sess = updated
 			}
 		}
-	} else if model != sess.Model {
+	} else if model != sess.Model || effort != sess.Effort {
 		if updated, err := s.sessions.update(sess.ID, func(cur *Session) {
 			cur.Model = model
+			cur.Effort = effort
 		}); err == nil {
 			sess = updated
 		}
@@ -603,6 +673,7 @@ func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
 		Binary:     binPath,
 		Cwd:        sess.Cwd,
 		Model:      model,
+		Effort:     effort,
 		ExternalID: sess.ExternalID,
 		Prompt:     prompt,
 		ImagePaths: imagePaths,
@@ -618,6 +689,8 @@ func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
 		"session_id":  sess.ID,
 		"external_id": sess.ExternalID,
 		"title":       sess.Title,
+		"model":       sess.Model,
+		"effort":      sess.Effort,
 	})
 	_, _ = fmt.Fprintf(w, "event: meta\ndata: %s\n\n", initMeta)
 	flusher.Flush()

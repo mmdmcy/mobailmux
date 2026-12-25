@@ -919,11 +919,11 @@ func TestIsAgySessionLockedAndPresenceAPI(t *testing.T) {
 	srv, ts, tok, rootDir, _ := newTestServer(t, "nonexistent-agy", "nonexistent-codex")
 	srv.agyBase = base
 
-	liveSess, err := srv.sessions.create("agy", rootDir, "", "Live terminal chat", "live-conv")
+	liveSess, err := srv.sessions.create("agy", rootDir, "", "", "Live terminal chat", "live-conv")
 	if err != nil {
 		t.Fatal(err)
 	}
-	staleSess, err := srv.sessions.create("agy", rootDir, "", "Stale terminal chat", "stale-conv")
+	staleSess, err := srv.sessions.create("agy", rootDir, "", "", "Stale terminal chat", "stale-conv")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -987,7 +987,7 @@ func TestIsAgySessionLockedAndPresenceAPI(t *testing.T) {
 func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 	checks := map[string][]string{
 		"static/sw.js": {
-			"mbx-web-shell-v4",
+			"mbx-web-shell-v5",
 		},
 		"static/style.css": {
 			"--app-height",
@@ -996,6 +996,7 @@ func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 			".call-bar",
 			".terminal-notice",
 			".terminal-pill",
+			".codex-controls",
 		},
 		"static/index.html": {
 			"id=\"btn-mic\"",
@@ -1004,6 +1005,9 @@ func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 			"id=\"terminal-notice\"",
 			"id=\"btn-new-same-folder\"",
 			"id=\"chat-terminal-badge\"",
+			"id=\"codex-controls\"",
+			"id=\"new-effort-field\"",
+			"id=\"effort-options\"",
 		},
 		"static/app.js": {
 			"visualViewport",
@@ -1014,6 +1018,10 @@ func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 			"speakableText",
 			"splitSpeechChunks",
 			"wakeLock",
+			"renderCodexControls",
+			"renderEffortControls",
+			"gpt-6-luna",
+			"gpt-6.1-terra",
 		},
 	}
 
@@ -1028,6 +1036,315 @@ func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 				t.Errorf("%s missing expected marker %q", path, needle)
 			}
 		}
+	}
+}
+
+func TestCodexModelEffortValidationAndCLIArgs(t *testing.T) {
+	binDir := t.TempDir()
+	argsLog := filepath.Join(binDir, "codex.args")
+	mockCodex := writeScript(t, binDir, "mock-codex", `
+printf 'CALL:' >> "`+argsLog+`"
+printf ' %s' "$@" >> "`+argsLog+`"
+printf '\n' >> "`+argsLog+`"
+cat > /dev/null
+echo '{"type":"thread.started","thread_id":"codex-thread-42"}'
+echo '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"OK"}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":2}}'
+`)
+
+	_, ts, tok, rootDir, _ := newTestServer(t, "nonexistent-agy", mockCodex)
+
+	// /api/meta exposes allowed Codex models and reasoning efforts.
+	mReq, _ := http.NewRequest("GET", ts.URL+"/api/meta", nil)
+	mReq.Header.Set("Authorization", "Bearer "+tok)
+	mRes, err := http.DefaultClient.Do(mReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var metaPayload struct {
+		Harnesses []harnessInfo `json:"harnesses"`
+	}
+	if err := json.NewDecoder(mRes.Body).Decode(&metaPayload); err != nil {
+		t.Fatal(err)
+	}
+	mRes.Body.Close()
+
+	var codexMeta *harnessInfo
+	for i := range metaPayload.Harnesses {
+		if metaPayload.Harnesses[i].ID == "codex" {
+			codexMeta = &metaPayload.Harnesses[i]
+		}
+	}
+	if codexMeta == nil || len(codexMeta.Models) != 2 || codexMeta.Models[0].ID != "gpt-6-luna" || codexMeta.Models[1].ID != "gpt-6.1-terra" {
+		t.Fatalf("unexpected codex models in /api/meta: %+v", codexMeta)
+	}
+	if len(codexMeta.Efforts) != 2 || codexMeta.Efforts[0].ID != "medium" || codexMeta.Efforts[1].ID != "high" {
+		t.Fatalf("unexpected codex efforts in /api/meta: %+v", codexMeta)
+	}
+
+	postJSON := func(path string, payload map[string]any) *http.Response {
+		t.Helper()
+		b, _ := json.Marshal(payload)
+		req, _ := http.NewRequest("POST", ts.URL+path, bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+
+	// Reject invalid model/effort combinations on create.
+	badCreates := []map[string]any{
+		{"harness": "codex", "cwd": rootDir, "model": "gpt-4o"},
+		{"harness": "codex", "cwd": rootDir, "model": "--dangerously-bypass-approvals-and-sandbox"},
+		{"harness": "codex", "cwd": rootDir, "model": "gpt-6-luna", "effort": "low"},
+		{"harness": "codex", "cwd": rootDir, "model": "gpt-6-luna", "effort": "high;id"},
+		{"harness": "agy", "cwd": rootDir, "model": "--bad-flag"},
+		{"harness": "agy", "cwd": rootDir, "effort": "high"},
+	}
+	for _, tc := range badCreates {
+		res := postJSON("/api/sessions", tc)
+		res.Body.Close()
+		if res.StatusCode != http.StatusBadRequest {
+			t.Fatalf("create %+v got status %d want 400", tc, res.StatusCode)
+		}
+	}
+
+	// Default Codex session gets gpt-6-luna + medium.
+	cRes := postJSON("/api/sessions", map[string]any{"harness": "codex", "cwd": rootDir})
+	if cRes.StatusCode != http.StatusCreated {
+		t.Fatalf("default codex create got %d want 201", cRes.StatusCode)
+	}
+	var sess Session
+	_ = json.NewDecoder(cRes.Body).Decode(&sess)
+	cRes.Body.Close()
+	if sess.Model != "gpt-6-luna" || sess.Effort != "medium" {
+		t.Fatalf("default codex session got model=%q effort=%q want gpt-6-luna/medium", sess.Model, sess.Effort)
+	}
+
+	// Turn 1 uses default gpt-6-luna + medium.
+	s1Res := postJSON("/api/sessions/"+sess.ID+"/send", map[string]any{"text": "First turn"})
+	if s1Res.StatusCode != http.StatusOK {
+		t.Fatalf("turn 1 got %d want 200", s1Res.StatusCode)
+	}
+	_ = readSSEEvents(t, s1Res.Body)
+	s1Res.Body.Close()
+
+	// Invalid model/effort override on /send fails closed with 400.
+	badSend1 := postJSON("/api/sessions/"+sess.ID+"/send", map[string]any{"text": "bad", "model": "o3"})
+	badSend1.Body.Close()
+	if badSend1.StatusCode != http.StatusBadRequest {
+		t.Fatalf("bad send model got %d want 400", badSend1.StatusCode)
+	}
+	badSend2 := postJSON("/api/sessions/"+sess.ID+"/send", map[string]any{"text": "bad", "effort": "xhigh"})
+	badSend2.Body.Close()
+	if badSend2.StatusCode != http.StatusBadRequest {
+		t.Fatalf("bad send effort got %d want 400", badSend2.StatusCode)
+	}
+
+	// Turn 2 switches to gpt-6.1-terra + high and resumes thread with updated flags.
+	s2Res := postJSON("/api/sessions/"+sess.ID+"/send", map[string]any{
+		"text":   "Second turn",
+		"model":  "gpt-6.1-terra",
+		"effort": "high",
+	})
+	if s2Res.StatusCode != http.StatusOK {
+		t.Fatalf("turn 2 got %d want 200", s2Res.StatusCode)
+	}
+	_ = readSSEEvents(t, s2Res.Body)
+	s2Res.Body.Close()
+
+	lines := strings.Split(strings.TrimSpace(mustReadFile(t, argsLog)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 codex calls, got %d: %v", len(lines), lines)
+	}
+	if !strings.Contains(lines[0], " --model gpt-6-luna -c model_reasoning_effort=medium ") {
+		t.Fatalf("turn 1 codex args missing default model/effort: %s", lines[0])
+	}
+	if !strings.Contains(lines[1], "exec resume --json --skip-git-repo-check --model gpt-6.1-terra -c model_reasoning_effort=high codex-thread-42 -") {
+		t.Fatalf("turn 2 codex resume args mismatch: %s", lines[1])
+	}
+
+	// Verify updated model/effort persisted on GET.
+	gReq, _ := http.NewRequest("GET", ts.URL+"/api/sessions/"+sess.ID, nil)
+	gReq.Header.Set("Authorization", "Bearer "+tok)
+	gRes, err := http.DefaultClient.Do(gReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Session Session `json:"session"`
+	}
+	_ = json.NewDecoder(gRes.Body).Decode(&got)
+	gRes.Body.Close()
+	if got.Session.Model != "gpt-6.1-terra" || got.Session.Effort != "high" {
+		t.Fatalf("persisted codex session got model=%q effort=%q want gpt-6.1-terra/high", got.Session.Model, got.Session.Effort)
+	}
+
+	// Defense in depth: buildCodexArgs drops arbitrary flags even if called directly.
+	unsafeArgs := buildCodexArgs(RunRequest{
+		Cwd:    rootDir,
+		Model:  "--evil-flag",
+		Effort: "high --other",
+	})
+	joined := strings.Join(unsafeArgs, " ")
+	if strings.Contains(joined, "--evil-flag") || strings.Contains(joined, "model_reasoning_effort") {
+		t.Fatalf("buildCodexArgs failed to reject unsafe inputs: %v", unsafeArgs)
+	}
+}
+
+func TestImportedAgyTitleResolutionServiceAndAnnotations(t *testing.T) {
+	base := t.TempDir()
+	annDir := filepath.Join(base, "annotations")
+	if err := os.MkdirAll(annDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Local annotation files (including escaped quotes and missing title).
+	if err := os.WriteFile(filepath.Join(annDir, "conv-ann.pbtxt"), []byte(`title:"Fix \"quoted\" sidebar titles"  last_user_view_time:{seconds:1798198455}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(annDir, "conv-svc.pbtxt"), []byte(`title:"Old annotation title"`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(annDir, "conv-generic.pbtxt"), []byte(`title:"Conversation 123456"`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(annDir, "conv-empty.pbtxt"), []byte(`plan_execute:true`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Transcript fallback for conv-empty.
+	tDir := filepath.Join(base, "brain", "conv-empty", ".system_generated", "logs")
+	if err := os.MkdirAll(tDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tDir, "transcript.jsonl"), []byte(`{"type":"USER_INPUT","content":"<USER_REQUEST>Check fallback transcript title</USER_REQUEST>"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mock local ConversationService HTTP+JSON server.
+	const wantCSRF = "test-csrf-token"
+	ls := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/product.v1.ConversationService/ListConversations" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("x-antigravity-csrf-token") != wantCSRF || r.Header.Get("Connect-Protocol-Version") != "1" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"conversations":[
+			{"id":"conv-svc","annotations":{"title":"Live Service Real Title"},"state":{"summary":"ignored summary","updateTime":"2026-12-25T20:00:00Z"}},
+			{"id":"conv-generic","annotations":{"title":"Conversation 999999"},"state":{"summary":"Real summary from ConversationService\nsecond line","updateTime":"2026-12-25T19:00:00Z"}}
+		]}`))
+	}))
+	defer ls.Close()
+
+	lsAddr := strings.TrimPrefix(ls.URL, "http://")
+	svcTitles := fetchAgyServiceTitles(context.Background(), lsAddr, wantCSRF)
+	if len(svcTitles) != 2 {
+		t.Fatalf("expected 2 service titles, got %+v", svcTitles)
+	}
+
+	// 1. Live ConversationService annotations.title wins.
+	if got := resolveAgyTitleWithService(base, "conv-svc", "Conversation 111", "preview", svcTitles); got != "Live Service Real Title" {
+		t.Fatalf("conv-svc title = %q want Live Service Real Title", got)
+	}
+	// 2. Local annotations/*.pbtxt resolves cleanly when not in service response.
+	if got := resolveAgyTitleWithService(base, "conv-ann", "Conversation 222", "preview", svcTitles); got != `Fix "quoted" sidebar titles` {
+		t.Fatalf("conv-ann title = %q want Fix \"quoted\" sidebar titles", got)
+	}
+	// 3. Generic "Conversation 999999" / "Conversation 123456" falls through to service summary.
+	if got := resolveAgyTitleWithService(base, "conv-generic", "Conversation 777", "", svcTitles); got != "Real summary from ConversationService" {
+		t.Fatalf("conv-generic title = %q want Real summary from ConversationService", got)
+	}
+	// 4. Empty annotation/DB falls back to transcript first prompt.
+	if got := resolveAgyTitleWithService(base, "conv-empty", "", "", svcTitles); got != "Check fallback transcript title" {
+		t.Fatalf("conv-empty title = %q want Check fallback transcript title", got)
+	}
+	// 5. Completely unknown ID falls back to Untitled session.
+	if got := resolveAgyTitleWithService(base, "conv-missing", "Conversation 42", "", svcTitles); got != untitledSessionTitle {
+		t.Fatalf("conv-missing title = %q want %q", got, untitledSessionTitle)
+	}
+	// 6. Non-local addresses are refused.
+	if isLocalServiceAddr("example.com:8080") || isLocalServiceAddr("192.168.1.10:8080") {
+		t.Fatal("non-local service address must be rejected")
+	}
+	if !isLocalServiceAddr("127.0.0.1:40529") || !isLocalServiceAddr("localhost:40529") {
+		t.Fatal("local service address must be accepted")
+	}
+
+	// 7. End-to-end /api/sessions works cleanly without sqlite3 DB (pure-Go fallback)
+	//    and enriches a managed agy session whose title was generic.
+	srv, ts, tok, rootDir, _ := newTestServer(t, "nonexistent-agy", "nonexistent-codex")
+	srv.agyBase = base
+	srv.agyLSAddr = lsAddr
+	srv.agyCSRFToken = wantCSRF
+
+	managed, err := srv.sessions.create("agy", rootDir, "", "", "Conversation 12345", "conv-ann")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req, _ := http.NewRequest("GET", ts.URL+"/api/sessions", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listPayload struct {
+		Sessions []Session `json:"sessions"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&listPayload); err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+
+	byID := make(map[string]Session, len(listPayload.Sessions))
+	for _, s := range listPayload.Sessions {
+		byID[s.ID] = s
+	}
+	if got := byID[managed.ID].Title; got != `Fix "quoted" sidebar titles` {
+		t.Fatalf("managed agy generic title not enriched: got %q", got)
+	}
+	if got := byID["agy-conv-svc"].Title; got != "Live Service Real Title" {
+		t.Fatalf("imported agy-conv-svc title = %q want Live Service Real Title", got)
+	}
+	if got := byID["agy-conv-generic"].Title; got != "Real summary from ConversationService" {
+		t.Fatalf("imported agy-conv-generic title = %q want Real summary from ConversationService", got)
+	}
+
+	// 8. When ConversationService is unreachable, annotations fallback still works cleanly.
+	srv.agyLSAddr = "127.0.0.1:1"
+	srv.svcTitleMu.Lock()
+	srv.agySvcTitles = nil
+	srv.agySvcTitlesAt = time.Time{}
+	srv.svcTitleMu.Unlock()
+
+	req2, _ := http.NewRequest("GET", ts.URL+"/api/sessions", nil)
+	req2.Header.Set("Authorization", "Bearer "+tok)
+	res2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listPayload2 struct {
+		Sessions []Session `json:"sessions"`
+	}
+	if err := json.NewDecoder(res2.Body).Decode(&listPayload2); err != nil {
+		t.Fatal(err)
+	}
+	res2.Body.Close()
+
+	byID2 := make(map[string]Session, len(listPayload2.Sessions))
+	for _, s := range listPayload2.Sessions {
+		byID2[s.ID] = s
+	}
+	if got := byID2["agy-conv-svc"].Title; got != "Old annotation title" {
+		t.Fatalf("fallback annotation title = %q want Old annotation title", got)
 	}
 }
 

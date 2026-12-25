@@ -34,6 +34,7 @@ type RunRequest struct {
 	Binary     string
 	Cwd        string
 	Model      string
+	Effort     string
 	ExternalID string
 	Prompt     string
 	ImagePaths []string
@@ -235,8 +236,9 @@ func filteredEnv() []string {
 
 func buildAgyArgs(req RunRequest) []string {
 	args := []string{"--output-format", "stream-json"}
-	if req.Model != "" {
-		args = append(args, "--model", req.Model)
+	model := strings.TrimSpace(req.Model)
+	if model != "" && !strings.HasPrefix(model, "-") && safeModelRe.MatchString(model) {
+		args = append(args, "--model", model)
 	}
 	if req.ExternalID != "" {
 		args = append(args, "--resume", req.ExternalID)
@@ -253,8 +255,13 @@ func buildCodexArgs(req RunRequest) []string {
 	} else {
 		args = append(args, "exec", "--json", "-C", req.Cwd, "--skip-git-repo-check")
 	}
-	if req.Model != "" {
-		args = append(args, "-m", req.Model)
+	model := strings.TrimSpace(req.Model)
+	if isValidCodexModel(model) {
+		args = append(args, "--model", model)
+	}
+	effort := strings.TrimSpace(req.Effort)
+	if isValidCodexEffort(effort) {
+		args = append(args, "-c", "model_reasoning_effort="+effort)
 	}
 	for _, img := range req.ImagePaths {
 		args = append(args, "-i", img)

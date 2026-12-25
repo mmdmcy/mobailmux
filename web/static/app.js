@@ -59,6 +59,7 @@
     recoveryTriggerNow: null,
     dismissedTerminalNotices: new Set(),
     selectedHarness: "agy",
+    selectedEffort: "medium",
     filter: "",
     collapsedGroups: loadCollapsedGroups(),
     selectedCwd: "",
@@ -107,6 +108,9 @@
     btnNewSameFolder: document.getElementById("btn-new-same-folder"),
     btnDismissTerminalNotice: document.getElementById("btn-dismiss-terminal-notice"),
     attachmentStrip: document.getElementById("attachment-strip"),
+    codexControls: document.getElementById("codex-controls"),
+    codexModelGroup: document.getElementById("codex-model-group"),
+    codexEffortGroup: document.getElementById("codex-effort-group"),
     dropHint: document.getElementById("drop-hint"),
     fileInput: document.getElementById("file-input"),
     btnAttach: document.getElementById("btn-attach"),
@@ -129,6 +133,8 @@
     newCwdSelectedPath: document.getElementById("new-cwd-selected-path"),
     newCwdList: document.getElementById("new-cwd-list"),
     newModelSelect: document.getElementById("new-model-select"),
+    newEffortField: document.getElementById("new-effort-field"),
+    effortOptions: document.getElementById("effort-options"),
     newTitleInput: document.getElementById("new-title-input"),
     newError: document.getElementById("new-error"),
     lightbox: document.getElementById("lightbox"),
@@ -691,6 +697,71 @@
     el.terminalNotice.hidden = !show;
   }
 
+  function getHarnessMeta(id) {
+    return (state.meta.harnesses || []).find((x) => x.id === id) || null;
+  }
+
+  function renderCodexControls() {
+    const s = state.activeSession;
+    const h = getHarnessMeta("codex");
+    const models = (h && h.models && h.models.length > 0) ? h.models : [
+      { id: "gpt-6-luna", label: "GPT-6 Luna" },
+      { id: "gpt-6.1-terra", label: "GPT-6.1 Terra" },
+    ];
+    const efforts = (h && h.efforts && h.efforts.length > 0) ? h.efforts : [
+      { id: "medium", label: "Medium" },
+      { id: "high", label: "High" },
+    ];
+    if (!s || s.harness !== "codex") {
+      el.codexControls.hidden = true;
+      return;
+    }
+    const curModel = models.some((m) => m.id === s.model) ? s.model : models[0].id;
+    const curEffort = efforts.some((e) => e.id === s.effort) ? s.effort : efforts[0].id;
+    s.model = curModel;
+    s.effort = curEffort;
+
+    el.codexModelGroup.textContent = "";
+    for (const m of models) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const isSel = m.id === curModel;
+      btn.className = "compact-seg-btn" + (isSel ? " selected" : "");
+      btn.setAttribute("role", "radio");
+      btn.setAttribute("aria-checked", isSel ? "true" : "false");
+      btn.dataset.model = m.id;
+      btn.textContent = m.label || m.id;
+      btn.addEventListener("click", () => {
+        if (!state.activeSession || state.activeSession.harness !== "codex") return;
+        state.activeSession.model = m.id;
+        renderHeader();
+        renderCodexControls();
+      });
+      el.codexModelGroup.appendChild(btn);
+    }
+
+    el.codexEffortGroup.textContent = "";
+    for (const ef of efforts) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const isSel = ef.id === curEffort;
+      btn.className = "compact-seg-btn" + (isSel ? " selected" : "");
+      btn.setAttribute("role", "radio");
+      btn.setAttribute("aria-checked", isSel ? "true" : "false");
+      btn.dataset.effort = ef.id;
+      btn.textContent = ef.label || ef.id;
+      btn.addEventListener("click", () => {
+        if (!state.activeSession || state.activeSession.harness !== "codex") return;
+        state.activeSession.effort = ef.id;
+        renderHeader();
+        renderCodexControls();
+      });
+      el.codexEffortGroup.appendChild(btn);
+    }
+
+    el.codexControls.hidden = false;
+  }
+
   function renderHeader() {
     const s = state.activeSession;
     if (!s) {
@@ -700,12 +771,14 @@
       el.chatBadge.hidden = true;
       el.btnDeleteSession.hidden = true;
       renderTerminalNotice();
+      renderCodexControls();
       return;
     }
     el.chatTitle.textContent = s.title || "Untitled session";
     const subParts = [];
     if (s.cwd) subParts.push(basename(s.cwd));
     if (s.model) subParts.push(s.model);
+    if (s.effort) subParts.push(s.effort);
     if (s.source === "agy-db") subParts.push("imported");
     el.chatSubtitle.textContent = subParts.join("  ");
     el.chatTerminalBadge.hidden = !Boolean(s.open_in_terminal);
@@ -714,6 +787,7 @@
     el.chatBadge.hidden = false;
     el.btnDeleteSession.hidden = s.source !== "managed";
     renderTerminalNotice();
+    renderCodexControls();
   }
 
   function buildDisclosure(summaryText, statusText, sections) {
@@ -1041,6 +1115,7 @@
         state.selectedHarness = h.id;
         renderHarnessControls();
         renderModelOptions();
+        renderEffortControls();
       });
       el.harnessOptions.appendChild(btn);
     }
@@ -1048,14 +1123,43 @@
 
   function renderModelOptions() {
     el.newModelSelect.textContent = "";
-    const h = (state.meta.harnesses || []).find((x) => x.id === state.selectedHarness);
-    const models = (h && h.models) || [{ id: "", label: "Default" }];
+    const h = getHarnessMeta(state.selectedHarness);
+    const models = (h && h.models && h.models.length > 0) ? h.models : [{ id: "", label: "Default" }];
     for (const m of models) {
       const opt = document.createElement("option");
       opt.value = m.id;
       opt.textContent = m.label || m.id || "Default";
       el.newModelSelect.appendChild(opt);
     }
+  }
+
+  function renderEffortControls() {
+    const h = getHarnessMeta(state.selectedHarness);
+    const efforts = (h && Array.isArray(h.efforts)) ? h.efforts : [];
+    el.effortOptions.textContent = "";
+    if (efforts.length === 0) {
+      el.newEffortField.hidden = true;
+      return;
+    }
+    if (!efforts.some((ef) => ef.id === state.selectedEffort)) {
+      state.selectedEffort = efforts[0].id;
+    }
+    for (const ef of efforts) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const isSel = state.selectedEffort === ef.id;
+      btn.className = "seg-btn" + (isSel ? " selected" : "");
+      btn.setAttribute("role", "radio");
+      btn.setAttribute("aria-checked", isSel ? "true" : "false");
+      btn.dataset.effort = ef.id;
+      btn.textContent = ef.label || ef.id;
+      btn.addEventListener("click", () => {
+        state.selectedEffort = ef.id;
+        renderEffortControls();
+      });
+      el.effortOptions.appendChild(btn);
+    }
+    el.newEffortField.hidden = false;
   }
 
   function getWorkspaceGroups() {
@@ -1319,8 +1423,10 @@
     el.newTitleInput.value = "";
     state.cwdFilter = "";
     el.newCwdSearch.value = "";
+    state.selectedEffort = "medium";
     renderHarnessControls();
     renderModelOptions();
+    renderEffortControls();
 
     const groups = getWorkspaceGroups();
     const index = buildWorkspaceIndex(groups);
@@ -1549,13 +1655,18 @@
     let httpFailed = false;
 
     try {
+      const sendPayload = {
+        text,
+        image_ids: images.map((i) => i.id),
+      };
+      if (state.activeSession.harness === "codex") {
+        if (state.activeSession.model) sendPayload.model = state.activeSession.model;
+        if (state.activeSession.effort) sendPayload.effort = state.activeSession.effort;
+      }
       const res = await apiFetch(`/api/sessions/${encodeURIComponent(targetId)}/send`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          text,
-          image_ids: images.map((i) => i.id),
-        }),
+        body: JSON.stringify(sendPayload),
         signal: ac.signal,
       });
 
@@ -1590,6 +1701,8 @@
             }
             if (ev.external_id) state.activeSession.external_id = ev.external_id;
             if (ev.title) state.activeSession.title = ev.title;
+            if (ev.model) state.activeSession.model = ev.model;
+            if (ev.effort) state.activeSession.effort = ev.effort;
             renderHeader();
             break;
           case "delta":
@@ -2469,6 +2582,8 @@
       el.newCwdSearch.focus();
       return;
     }
+    const h = getHarnessMeta(state.selectedHarness);
+    const hasEfforts = Boolean(h && Array.isArray(h.efforts) && h.efforts.length > 0);
     const res = await apiFetch("/api/sessions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -2476,6 +2591,7 @@
         harness: state.selectedHarness,
         cwd,
         model: el.newModelSelect.value || "",
+        effort: hasEfforts ? state.selectedEffort : "",
         title: el.newTitleInput.value.trim(),
       }),
     });

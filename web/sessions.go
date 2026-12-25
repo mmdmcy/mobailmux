@@ -16,7 +16,80 @@ import (
 	"time"
 )
 
-var safeIDRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
+var (
+	safeIDRe    = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
+	safeModelRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$`)
+)
+
+const (
+	defaultCodexModel  = "gpt-6-luna"
+	defaultCodexEffort = "medium"
+)
+
+type modelOption struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+}
+
+var (
+	codexModels = []modelOption{
+		{ID: "gpt-6-luna", Label: "GPT-6 Luna"},
+		{ID: "gpt-6.1-terra", Label: "GPT-6.1 Terra"},
+	}
+	codexEfforts = []modelOption{
+		{ID: "medium", Label: "Medium"},
+		{ID: "high", Label: "High"},
+	}
+)
+
+func isValidCodexModel(model string) bool {
+	for _, opt := range codexModels {
+		if opt.ID == model {
+			return true
+		}
+	}
+	return false
+}
+
+func isValidCodexEffort(effort string) bool {
+	for _, opt := range codexEfforts {
+		if opt.ID == effort {
+			return true
+		}
+	}
+	return false
+}
+
+func validateModelAndEffort(harness, model, effort string, applyDefaults bool) (string, string, error) {
+	model = strings.TrimSpace(model)
+	effort = strings.TrimSpace(effort)
+	switch harness {
+	case "codex":
+		if model == "" && applyDefaults {
+			model = defaultCodexModel
+		}
+		if model != "" && !isValidCodexModel(model) {
+			return "", "", errors.New("unsupported codex model")
+		}
+		if effort == "" && applyDefaults {
+			effort = defaultCodexEffort
+		}
+		if effort != "" && !isValidCodexEffort(effort) {
+			return "", "", errors.New("unsupported codex reasoning effort")
+		}
+		return model, effort, nil
+	case "agy":
+		if model != "" && (strings.HasPrefix(model, "-") || !safeModelRe.MatchString(model)) {
+			return "", "", errors.New("invalid model")
+		}
+		if effort != "" {
+			return "", "", errors.New("reasoning effort is only supported for codex")
+		}
+		return model, "", nil
+	default:
+		return "", "", errors.New("harness must be agy or codex")
+	}
+}
 
 // Session tracks a local mbx-web chat thread and its CLI resume ID.
 type Session struct {
@@ -25,6 +98,7 @@ type Session struct {
 	ExternalID     string    `json:"external_id,omitempty"`
 	Cwd            string    `json:"cwd"`
 	Model          string    `json:"model,omitempty"`
+	Effort         string    `json:"effort,omitempty"`
 	Title          string    `json:"title"`
 	Source         string    `json:"source,omitempty"` // "managed" or "agy-db"
 	CreatedAt      time.Time `json:"created_at"`
@@ -392,9 +466,10 @@ func newID() string {
 	return hex.EncodeToString(b)
 }
 
-func (s *SessionStore) create(harness, cwd, model, title, externalID string) (*Session, error) {
-	if harness != "agy" && harness != "codex" {
-		return nil, errors.New("harness must be agy or codex")
+func (s *SessionStore) create(harness, cwd, model, effort, title, externalID string) (*Session, error) {
+	validModel, validEffort, err := validateModelAndEffort(harness, model, effort, true)
+	if err != nil {
+		return nil, err
 	}
 	validCwd, err := s.validateCwd(cwd)
 	if err != nil {
@@ -409,7 +484,8 @@ func (s *SessionStore) create(harness, cwd, model, title, externalID string) (*S
 		Harness:    harness,
 		ExternalID: strings.TrimSpace(externalID),
 		Cwd:        validCwd,
-		Model:      strings.TrimSpace(model),
+		Model:      validModel,
+		Effort:     validEffort,
 		Title:      truncateText(strings.TrimSpace(title), 80),
 		Source:     "managed",
 		CreatedAt:  now,

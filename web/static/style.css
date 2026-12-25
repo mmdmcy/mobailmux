@@ -796,6 +796,50 @@ body {
   gap: 8px;
 }
 
+.codex-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.compact-seg {
+  display: inline-flex;
+  align-items: center;
+  background: var(--bg-rail);
+  border: 1px solid var(--border-hair);
+  border-radius: 8px;
+  padding: 2px;
+  gap: 2px;
+  min-width: 0;
+}
+
+.compact-seg-btn {
+  border: none;
+  background: transparent;
+  color: var(--ink-muted);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 550;
+  padding: 4px 9px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  line-height: 1.25;
+  min-height: 26px;
+}
+
+.compact-seg-btn:hover {
+  color: var(--ink-primary);
+}
+
+.compact-seg-btn.selected {
+  background: rgba(217, 155, 67, 0.18);
+  color: var(--accent-amber);
+  font-weight: 600;
+}
+
 .attach-chip {
   position: relative;
   width: 60px;
@@ -1558,6 +1602,15 @@ a:focus-visible {
 
   .composer-bar {
     padding: 7px 10px max(8px, calc(env(safe-area-inset-bottom) - 18px));
+  }
+
+  .codex-controls {
+    gap: 6px;
+  }
+
+  .compact-seg-btn {
+    font-size: 11.5px;
+    padding: 4px 7px;
   }
 
   .modal {

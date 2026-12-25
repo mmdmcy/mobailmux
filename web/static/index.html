@@ -98,6 +98,10 @@
             </div>
           </div>
           <div id="attachment-strip" class="attachment-strip" hidden></div>
+          <div id="codex-controls" class="codex-controls" role="region" aria-label="Codex model and reasoning effort" hidden>
+            <div id="codex-model-group" class="compact-seg" role="radiogroup" aria-label="Codex model"></div>
+            <div id="codex-effort-group" class="compact-seg" role="radiogroup" aria-label="Reasoning effort"></div>
+          </div>
           <div class="composer-row">
             <input id="file-input" type="file" accept="image/*" multiple hidden>
             <button id="btn-attach" class="icon-btn attach-btn" type="button" title="Attach image" aria-label="Attach image">
@@ -177,6 +181,11 @@
         <span class="field-label">Model</span>
         <select id="new-model-select" class="input"></select>
       </label>
+
+      <div id="new-effort-field" class="field" hidden>
+        <span class="field-label">Reasoning effort</span>
+        <div id="effort-options" class="segmented" role="radiogroup" aria-label="Reasoning effort"></div>
+      </div>
 
       <label class="field">
         <span class="field-label">Title (optional)</span>
