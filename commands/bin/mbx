@@ -1,4 +1,23 @@
 #!/usr/bin/env bash
+# Ensure Homebrew / local binaries (tmux, bash 5+, jq) are reachable even under
+# minimal non-interactive macOS SSH PATH, and re-exec under Bash 4+ if Apple's
+# stock /bin/bash 3.2 launched this script.
+for _mbx_dir in /opt/homebrew/bin /usr/local/bin; do
+  if [[ -d "$_mbx_dir" && ":$PATH:" != *":$_mbx_dir:"* ]]; then
+    PATH="$_mbx_dir:$PATH"
+  fi
+done
+unset _mbx_dir
+export PATH
+if (( BASH_VERSINFO[0] < 4 )); then
+  for _mbx_bash in /opt/homebrew/bin/bash /usr/local/bin/bash; do
+    if [[ -x "$_mbx_bash" ]]; then
+      exec "$_mbx_bash" "$0" "$@"
+    fi
+  done
+  printf '%s: Bash 4 or newer is required (on macOS: brew install bash)\n' "$(basename "$0")" >&2
+  exit 1
+fi
 set -euo pipefail
 
 program="$(basename "$0")"
@@ -120,15 +139,20 @@ attach_session() {
   if [[ -n "${TMUX:-}" ]]; then
     tmux switch-client -t "$session"
   else
-    exec tmux attach-session -t "$session"
+    exec tmux -u attach-session -t "$session"
   fi
 }
 
 enable_mouse() {
   local session="$1"
-  tmux set-option -t "$session" mouse on
-  enable_clipboard
-  tune_scroll_and_keys
+  if [[ "$(tmux show-options -qv -t "$session" mouse 2>/dev/null || true)" != on ]]; then
+    tmux set-option -t "$session" mouse on
+  fi
+  if [[ "$(tmux show-options -gqv @mbx_server_tuned 2>/dev/null || true)" != v2 ]]; then
+    enable_clipboard
+    tune_scroll_and_keys
+    tmux set-option -g @mbx_server_tuned v2 >/dev/null 2>&1 || true
+  fi
 }
 
 # Reduce Escape delay for nested tmux (default 500ms applies per layer, so Esc
@@ -204,8 +228,18 @@ enable_clipboard() {
 copy_feedback() {
   local table
   for table in copy-mode copy-mode-vi; do
-    tmux bind-key -T "$table" MouseDragEnd1Pane send-keys -X copy-pipe-and-cancel '\;' run-shell -b "$1"
-    tmux bind-key -T "$table" C-c send-keys -X copy-pipe-and-cancel '\;' run-shell -b "$1"
+    tmux bind-key -T "$table" MouseDown1Pane \
+      if-shell -F -t = '#{==:#{@mbx_role},scroll}' \
+      'select-pane -t = ; select-pane -D' \
+      'select-pane -t ='
+    tmux bind-key -T "$table" MouseDragEnd1Pane \
+      if-shell -F '#{==:#{@mbx_role},scroll}' \
+      "send-keys -X copy-pipe ; run-shell -b \"$1\" ; select-pane -D" \
+      "send-keys -X copy-pipe-and-cancel ; run-shell -b \"$1\""
+    tmux bind-key -T "$table" C-c \
+      if-shell -F '#{selection_present}' \
+      "send-keys -X copy-pipe-and-cancel ; run-shell -b \"$1\"" \
+      'send-keys -X cancel'
   done
 }
 
@@ -681,11 +715,15 @@ pane_agent() {
 # The home of the account a process runs as when it is not yours (an
 # agent mbx agent started as agent-user), else nothing.
 pid_home() {
-  local uid
+  local uid user
   [[ "$1" =~ ^[0-9]+$ ]] || return 0
   uid="$(ps -o uid= -p "$1" 2>/dev/null | tr -d ' ')"
   [[ -n "$uid" && "$uid" != "$(id -u)" ]] || return 0
-  getent passwd "$uid" 2>/dev/null | cut -d: -f6
+  if command -v getent >/dev/null 2>&1; then
+    getent passwd "$uid" 2>/dev/null | cut -d: -f6
+  elif command -v id >/dev/null 2>&1 && user="$(id -un "$uid" 2>/dev/null)" && [[ -n "$user" ]]; then
+    dscl . -read "/Users/$user" NFSHomeDirectory 2>/dev/null | awk '{print $2}'
+  fi
 }
 
 # An agent's own folders: agent_home (set from pid_home) when it runs as
@@ -718,15 +756,24 @@ agy_home() {
 
 # An Antigravity CLI process holds an open lock file at presence/<uuid>.lock.
 agy_session_id() {
-  local pid="$1" fd target
-  [[ "$pid" =~ ^[0-9]+$ && -d "/proc/$pid/fd" ]] || return 0
-  for fd in "/proc/$pid/fd"/*; do
-    target="$(readlink "$fd" 2>/dev/null || true)"
-    if [[ "$target" =~ /presence/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.lock$ ]]; then
-      printf '%s\n' "${BASH_REMATCH[1]}"
-      return 0
-    fi
-  done
+  local pid="$1" fd target line
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 0
+  if [[ -d "/proc/$pid/fd" ]]; then
+    for fd in "/proc/$pid/fd"/*; do
+      target="$(readlink "$fd" 2>/dev/null || true)"
+      if [[ "$target" =~ /presence/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.lock$ ]]; then
+        printf '%s\n' "${BASH_REMATCH[1]}"
+        return 0
+      fi
+    done
+  elif command -v lsof >/dev/null 2>&1; then
+    while IFS= read -r line; do
+      if [[ "$line" =~ ^n.*/presence/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.lock$ ]]; then
+        printf '%s\n' "${BASH_REMATCH[1]}"
+        return 0
+      fi
+    done < <(lsof -Fn -p "$pid" 2>/dev/null || true)
+  fi
   return 0
 }
 
@@ -779,7 +826,7 @@ codex_thread_dir() {
 scan_slots() {
   local table line slot session pane_pid path agent pid args id json
   local rows="" dir
-  table="$(ps -A -o pid= -o ppid= -o command= 2>/dev/null || true)"
+  table="$(ps -A -ww -o pid= -o ppid= -o command= 2>/dev/null || true)"
 
   while IFS=$'\t' read -r session pane_pid path; do
     [[ "$session" =~ ^${MBX_SESSION_PREFIX:-mbx}-([a-j])$ ]] || continue
@@ -1173,7 +1220,7 @@ open_ui() {
     size=(-x "$(tput cols)" -y "$(tput lines)")
   fi
   ui="$(ui_prefix)$$"
-  view="$(tmux new-session -d -P -F '#{pane_id}' -s "$ui" -n ui ${size[@]+"${size[@]}"} \
+  view="$(tmux -u new-session -d -P -F '#{pane_id}' -s "$ui" -n ui ${size[@]+"${size[@]}"} \
     "$(printf '%q __ui-view %q' "$self" "$ui")")"
   sidebar="$(tmux split-window -h -b -d -P -F '#{pane_id}' -l "$width" -t "$view" \
     "$(printf '%q __ui-sidebar %q' "$self" "$ui")")"
@@ -1202,10 +1249,16 @@ open_ui() {
   tmux set-hook -t "=$ui:" window-resized \
     "run-shell -b \"$(printf '%q' "$self") __ui-layout $ui\""
   ui_layout "$ui"
-  # Taps on the sidebar pick a slot; everything else reaches the slot client.
+  # Taps on the sidebar pick a slot; clicks on the read-only scroll split never
+  # steal keyboard focus from the live view pane; everything else reaches the slot.
   click="run-shell -b \"$(printf '%q' "$self") __ui-click '#{session_name}' '#{mouse_y}' '#{mouse_x}'\""
   tmux bind-key -T mbx-ui MouseDown1Pane \
-    if-shell -F '#{==:#{@mbx_role},sidebar}' "$click" 'select-pane -t = ; send-keys -M'
+    if-shell -F -t = '#{==:#{@mbx_role},sidebar}' "$click" \
+    'if-shell -F -t = "#{==:#{@mbx_role},scroll}" "select-pane -t = ; select-pane -D" "select-pane -t = ; send-keys -M"'
+  tmux bind-key -T mbx-ui MouseDrag1Pane \
+    if-shell -F -t = '#{==:#{@mbx_role},scroll}' \
+    'select-pane -t = ; send-keys -X -t = begin-selection' \
+    'if-shell -F -t = "#{==:#{@mbx_role},view}" "select-pane -t = ; send-keys -M" ""'
   # Scroll the read-only scrollback split without stealing keyboard focus from
   # the live slot below; ignore wheel events over the sidebar.
   tmux bind-key -T mbx-ui WheelUpPane \
@@ -1219,28 +1272,31 @@ open_ui() {
   # Quick repeated taps arrive as double/triple clicks; treat them as taps too.
   for event in DoubleClick1Pane TripleClick1Pane; do
     tmux bind-key -T mbx-ui "$event" \
-      if-shell -F '#{==:#{@mbx_role},sidebar}' "$click" 'send-keys -M'
+      if-shell -F -t = '#{==:#{@mbx_role},sidebar}' "$click" \
+      'if-shell -F -t = "#{==:#{@mbx_role},scroll}" "select-pane -t = ; select-pane -D" "select-pane -t = ; send-keys -M"'
   done
   tmux select-pane -t "$view"
 
   if [[ -n "${TMUX:-}" ]]; then
     tmux switch-client -t "=$ui"
   else
-    exec tmux attach-session -t "=$ui"
+    exec tmux -u attach-session -t "=$ui"
   fi
 }
 
 ui_show() {
   local ui="$1" session="$2" client view_pane
-  enable_mouse "$session" >/dev/null
   ui_scroll_close "$ui"
   view_pane="$(ui_get "$ui" @mbx_view_pane)"
-  [[ -n "$view_pane" ]] && tmux copy-mode -q -t "$view_pane" 2>/dev/null || true
+  if [[ -n "$view_pane" ]]; then
+    tmux copy-mode -q -t "$view_pane" 2>/dev/null || true
+  fi
   tmux copy-mode -q -t "=$session:" 2>/dev/null || true
   tmux set-option -t "=$ui:" @mbx_view "$session"
   if client="$(ui_view_client "$ui")"; then
     tmux switch-client -c "${client%% *}" -t "=$session"
   fi
+  enable_mouse "$session" >/dev/null
   ui_redraw "$ui"
 }
 
@@ -1275,7 +1331,7 @@ ui_view() {
   while tmux has-session -t "=$ui" 2>/dev/null; do
     target="$(ui_get "$ui" @mbx_view)"
     if [[ -n "$target" ]] && tmux has-session -t "=$target" 2>/dev/null; then
-      env -u TMUX tmux -S "$socket" attach-session -t "=$target" >/dev/null 2>&1 || true
+      env -u TMUX tmux -u -S "$socket" attach-session -t "=$target" >/dev/null 2>&1 || true
       target="$(ui_get "$ui" @mbx_view)"
       if [[ -n "$target" ]] && tmux has-session -t "=$target" 2>/dev/null; then
         # The slot still exists, so the user detached: close the whole UI.
@@ -1737,7 +1793,7 @@ agents_who() {
       else . end;
     def pad($n): . + (" " * ([$n - length, 0] | max));
     [["SLOT", "STATE", "PROGRAM", "NAME", "FOLDER", "DOING"]]
-    + map([.slot + (if .you then "*" else "" end), (.state | cell), (.program | cell),
+    + map([.slot + (if .you then "*" else "" end), (.state | cell), (.agent // .program | cell),
            (.name | cell), (.folder // "-" | home),
            ((.title // .last_prompt // "-") | split("\n")[0])])
     | (transpose | map(map(length) | max)) as $w
@@ -1819,7 +1875,9 @@ main() {
       [[ $# -eq 1 ]] || die "save does not accept arguments"
       need_tmux
       save_snapshot
-      ensure_saver
+      if any_slot_running; then
+        ensure_saver
+      fi
       printf 'Saved %s\n' "$(snapshot_file)"
       ;;
     restore)

@@ -47,6 +47,8 @@ read_value() {
   [[ -f "$directory/$field" ]] && head -n 1 "$directory/$field"
 }
 
+[[ "${1:-}" == -u ]] && shift
+
 case "${1:-}" in
   has-session)
     directory="$(session_dir "${3:-}")"
@@ -230,13 +232,18 @@ class MbxCliTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("set-option -s set-clipboard on", log)
         # Every copy says so: a mouse release and Ctrl+C in a highlight copy,
-        # then show "Copied N characters" (mbx __copied).
+        # then show "Copied N characters" (mbx __copied). Ctrl+C with no
+        # selection cancels copy-mode without firing a stale copy toast, and
+        # dragging inside a scroll split returns focus to the live view pane.
         for table in ("copy-mode", "copy-mode-vi"):
-            for key in ("MouseDragEnd1Pane", "C-c"):
-                self.assertRegex(
-                    log,
-                    rf"bind-key -T {table} {key} send-keys -X copy-pipe-and-cancel \\; run-shell -b \S*mbx __copied",
-                )
+            self.assertRegex(
+                log,
+                rf"bind-key -T {table} MouseDragEnd1Pane if-shell -F #\{{\==:#\{{@mbx_role\}},scroll\}} .*select-pane -D.*send-keys -X copy-pipe-and-cancel ; run-shell -b \".*mbx __copied",
+            )
+            self.assertRegex(
+                log,
+                rf"bind-key -T {table} C-c if-shell -F #\{{\s*selection_present\}} send-keys -X copy-pipe-and-cancel ; run-shell -b \".*mbx __copied.*send-keys -X cancel",
+            )
         if shutil.which("pbcopy"):
             self.assertIn("set-option -s copy-command pbcopy", log)
             self.assertIn("set-hook -g pane-set-clipboard", log)
@@ -829,6 +836,32 @@ class MbxUiTmuxTest(unittest.TestCase):
             int(self.tmux(self.inner, "display-message", "-p", "-t", scroll_pane, "#{scroll_position}").stdout.strip() or "0"),
             0,
         )
+
+        # Clicking inside the scroll split must NOT steal focus from the live view pane.
+        self.tmux(self.outer, "send-keys", "-t", "harness", "-l", "\x1b[<0;40;3M\x1b[<0;40;3m")
+        time.sleep(0.15)
+        self.assertEqual(
+            self.tmux(self.inner, "display-message", "-p", "-t", view_pane, "#{pane_active}").stdout.strip(),
+            "1",
+        )
+        self.tmux(self.outer, "send-keys", "-t", "harness", "-l", "after-scroll-click")
+        self.wait_for(lambda: b"after-scroll-click" in out.read_bytes())
+
+        # Drag-selecting inside the scroll split copies without trapping focus in sleep.
+        self.tmux(self.outer, "send-keys", "-t", "harness", "-l", "\x1b[<0;25;3M\x1b[<32;35;3M\x1b[<0;35;3m")
+        self.wait_for(lambda: self.tmux(
+            self.inner, "display-message", "-p", "-t", view_pane, "#{pane_active}"
+        ).stdout.strip() == "1", timeout=2.0)
+        self.tmux(self.outer, "send-keys", "-t", "harness", "-l", "after-scroll-drag")
+        self.wait_for(lambda: b"after-scroll-drag" in out.read_bytes())
+
+        # If the sidebar ever becomes active, clicking inside view focuses view (-t =).
+        sidebar_pane = self.ui_option("@mbx_sidebar_pane")
+        self.tmux(self.inner, "select-pane", "-t", sidebar_pane)
+        self.tmux(self.outer, "send-keys", "-t", "harness", "-l", "\x1b[<0;50;22M\x1b[<0;50;22m")
+        self.wait_for(lambda: self.tmux(
+            self.inner, "display-message", "-p", "-t", view_pane, "#{pane_active}"
+        ).stdout.strip() == "1", timeout=2.0)
 
         # Resizing wider keeps the scroll split intact (no 3-column scramble).
         self.tmux(self.outer, "resize-window", "-t", "harness", "-x", "180", "-y", "40")
