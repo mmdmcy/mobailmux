@@ -987,7 +987,8 @@ func TestIsAgySessionLockedAndPresenceAPI(t *testing.T) {
 func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 	checks := map[string][]string{
 		"static/sw.js": {
-			"mbx-web-shell-v5",
+			"mbx-web-shell-v6",
+			"Response.error()",
 		},
 		"static/style.css": {
 			"--app-height",
@@ -997,6 +998,7 @@ func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 			".terminal-notice",
 			".terminal-pill",
 			".codex-controls",
+			".load-earlier-btn",
 		},
 		"static/index.html": {
 			"id=\"btn-mic\"",
@@ -1022,6 +1024,9 @@ func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 			"renderEffortControls",
 			"gpt-6-luna",
 			"gpt-6.1-terra",
+			"loadEarlierMessages",
+			"btn-load-earlier",
+			"formatFetchError",
 		},
 	}
 
@@ -1345,6 +1350,189 @@ func TestImportedAgyTitleResolutionServiceAndAnnotations(t *testing.T) {
 	}
 	if got := byID2["agy-conv-svc"].Title; got != "Old annotation title" {
 		t.Fatalf("fallback annotation title = %q want Old annotation title", got)
+	}
+}
+
+func TestTranscriptWindowPaginationAndSpanIndex(t *testing.T) {
+	// Verify depth-1 JSON type extraction ignores nested keys and string contents.
+	if got := extractTopLevelJSONString([]byte(`{"nested":{"type":"USER_INPUT"},"content":"\"type\":\"PLANNER_RESPONSE\"","type":"GENERIC"}`), "type"); got != "GENERIC" {
+		t.Fatalf("extractTopLevelJSONString = %q want GENERIC", got)
+	}
+	if got := extractTopLevelJSONString([]byte(`{"step_index":0,"source":"USER","type":"USER_INPUT","content":"hi"}`), "type"); got != "USER_INPUT" {
+		t.Fatalf("extractTopLevelJSONString = %q want USER_INPUT", got)
+	}
+
+	base := t.TempDir()
+	const convID = "conv-window-1"
+	tDir := filepath.Join(base, "brain", convID, ".system_generated", "logs")
+	if err := os.MkdirAll(tDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tPath := filepath.Join(tDir, "transcript.jsonl")
+
+	// Build 60 real messages (30 user + 29 assistant + 1 error) interleaved with
+	// SYSTEM_MESSAGE, CHECKPOINT, empty PLANNER_RESPONSE, and GENERIC tool outputs
+	// containing tricky embedded JSON strings.
+	var lines []string
+	step := 0
+	for i := 0; i < 30; i++ {
+		lines = append(lines, `{"step_index":`+itoa(step)+`,"type":"SYSTEM_MESSAGE","content":"huge ignored system prompt"}`)
+		step++
+		lines = append(lines, `{"step_index":`+itoa(step)+`,"type":"USER_INPUT","created_at":"2026-12-25T10:00:00Z","content":"<USER_REQUEST>\nPrompt #`+itoa(i)+`\n</USER_REQUEST>"}`)
+		step++
+		if i == 10 {
+			// Empty planner response must be ignored cleanly.
+			lines = append(lines, `{"step_index":`+itoa(step)+`,"type":"PLANNER_RESPONSE","content":"","thinking":""}`)
+			step++
+			lines = append(lines, `{"step_index":`+itoa(step)+`,"type":"ERROR_MESSAGE","error":"Transient failure"}`)
+			step++
+			continue
+		}
+		lines = append(lines, `{"step_index":`+itoa(step)+`,"type":"PLANNER_RESPONSE","created_at":"2026-12-25T10:00:05Z","content":"Reply #`+itoa(i)+`","thinking":"thought `+itoa(i)+`","input_tokens":10,"output_tokens":5,"tool_calls":[{"name":"read_file","args":{"Path":"a.go"}},{"name":"run_command","args":{"CommandLine":"echo ok"}}]}`)
+		step++
+		lines = append(lines, `{"step_index":`+itoa(step)+`,"type":"GENERIC","content":"file contains \"type\":\"USER_INPUT\" and PLANNER_RESPONSE marker for `+itoa(i)+`"}`)
+		step++
+		lines = append(lines, `{"step_index":`+itoa(step)+`,"type":"GENERIC","content":"second tool output `+itoa(i)+`"}`)
+		step++
+		if i%10 == 0 {
+			lines = append(lines, `{"step_index":`+itoa(step)+`,"type":"CHECKPOINT","content":"cp"}`)
+			step++
+		}
+	}
+	if err := os.WriteFile(tPath, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	full, err := readAgyTranscriptFromBase(base, convID)
+	if err != nil {
+		t.Fatalf("readAgyTranscriptFromBase: %v", err)
+	}
+	if len(full) != 60 {
+		t.Fatalf("full len=%d want 60", len(full))
+	}
+
+	// Walk backwards in pages of 15 and confirm exact reconstruction.
+	var reconstructed []Message
+	hasBefore := false
+	before := 0
+	for {
+		win, err := readAgyTranscriptWindowFromBase(base, convID, 15, hasBefore, before)
+		if err != nil {
+			t.Fatalf("readAgyTranscriptWindowFromBase: %v", err)
+		}
+		if win.Total != 60 {
+			t.Fatalf("win.Total=%d want 60", win.Total)
+		}
+		reconstructed = append(win.Messages, reconstructed...)
+		if !win.HasMore {
+			if win.NextBefore != 0 {
+				t.Fatalf("expected next_before=0 when has_more=false, got %d", win.NextBefore)
+			}
+			break
+		}
+		hasBefore = true
+		before = win.NextBefore
+	}
+	if len(reconstructed) != len(full) {
+		t.Fatalf("reconstructed len=%d want %d", len(reconstructed), len(full))
+	}
+	for i := range full {
+		if reconstructed[i].ID != full[i].ID || reconstructed[i].Role != full[i].Role || reconstructed[i].Text != full[i].Text || len(reconstructed[i].Tools) != len(full[i].Tools) {
+			t.Fatalf("msg[%d] mismatch:\n got=%+v\nwant=%+v", i, reconstructed[i], full[i])
+		}
+		for j := range full[i].Tools {
+			if reconstructed[i].Tools[j].Output != full[i].Tools[j].Output {
+				t.Fatalf("msg[%d].tool[%d].Output mismatch: got=%q want=%q", i, j, reconstructed[i].Tools[j].Output, full[i].Tools[j].Output)
+			}
+		}
+	}
+
+	// Verify HTTP endpoint defaults to 40 tail messages, paginates, and rejects bad params.
+	srv, ts, tok, rootDir, _ := newTestServer(t, "nonexistent-agy", "nonexistent-codex")
+	srv.agyBase = base
+
+	getJSON := func(path string) (int, map[string]any) {
+		t.Helper()
+		req, _ := http.NewRequest("GET", ts.URL+path, nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(res.Body).Decode(&out)
+		return res.StatusCode, out
+	}
+
+	code, body := getJSON("/api/sessions/agy-" + convID)
+	if code != http.StatusOK {
+		t.Fatalf("default get status=%d want 200", code)
+	}
+	msgs := body["messages"].([]any)
+	if len(msgs) != 40 || int(body["total_messages"].(float64)) != 60 || body["has_more"] != true || int(body["next_before"].(float64)) != 20 {
+		t.Fatalf("unexpected default window: len=%d total=%v has_more=%v next_before=%v", len(msgs), body["total_messages"], body["has_more"], body["next_before"])
+	}
+
+	code2, body2 := getJSON("/api/sessions/agy-" + convID + "?limit=25&before=20")
+	if code2 != http.StatusOK {
+		t.Fatalf("paginated get status=%d want 200", code2)
+	}
+	msgs2 := body2["messages"].([]any)
+	if len(msgs2) != 20 || body2["has_more"] != false || int(body2["next_before"].(float64)) != 0 {
+		t.Fatalf("unexpected second page: len=%d has_more=%v next_before=%v", len(msgs2), body2["has_more"], body2["next_before"])
+	}
+
+	// Refused invalid query params return 400.
+	for _, bad := range []string{"?limit=-1", "?limit=abc", "?before=-5", "?before=nope"} {
+		badCode, _ := getJSON("/api/sessions/agy-" + convID + bad)
+		if badCode != http.StatusBadRequest {
+			t.Fatalf("%s got status %d want 400", bad, badCode)
+		}
+	}
+
+	// Managed agy session with 1 local message must still surface the larger transcript.jsonl.
+	managedAgy, err := srv.sessions.create("agy", rootDir, "", "", "Resumed agy chat", convID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.sessions.appendMessage(managedAgy.ID, Message{Role: "user", Text: "single local msg"}); err != nil {
+		t.Fatal(err)
+	}
+	mCode, mBody := getJSON("/api/sessions/" + managedAgy.ID + "?limit=10")
+	if mCode != http.StatusOK {
+		t.Fatalf("managed agy get status=%d want 200", mCode)
+	}
+	if int(mBody["total_messages"].(float64)) != 60 || len(mBody["messages"].([]any)) != 10 || mBody["has_more"] != true {
+		t.Fatalf("managed agy should prefer larger transcript: total=%v len=%d", mBody["total_messages"], len(mBody["messages"].([]any)))
+	}
+
+	// Verify cache invalidates when transcript.jsonl grows on disk.
+	extra := `{"step_index":999,"type":"USER_INPUT","content":"<USER_REQUEST>Brand new turn</USER_REQUEST>"}` + "\n"
+	f, err := os.OpenFile(tPath, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(extra)
+	_ = f.Close()
+	cCode, cBody := getJSON("/api/sessions/agy-" + convID + "?limit=5")
+	if cCode != http.StatusOK || int(cBody["total_messages"].(float64)) != 61 {
+		t.Fatalf("expected cache refresh to total=61, got code=%d total=%v", cCode, cBody["total_messages"])
+	}
+
+	// Managed codex session history windowing works identically.
+	codexSess, err := srv.sessions.create("codex", rootDir, "", "", "Long codex chat", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 12; i++ {
+		if err := srv.sessions.appendMessage(codexSess.ID, Message{Role: "user", Text: "Codex msg " + itoa(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cxCode, cxBody := getJSON("/api/sessions/" + codexSess.ID + "?limit=5")
+	if cxCode != http.StatusOK || int(cxBody["total_messages"].(float64)) != 12 || len(cxBody["messages"].([]any)) != 5 || cxBody["has_more"] != true || int(cxBody["next_before"].(float64)) != 7 {
+		t.Fatalf("codex history window mismatch: code=%d body=%+v", cxCode, cxBody)
 	}
 }
 

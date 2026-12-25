@@ -2,11 +2,13 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -594,6 +596,81 @@ func (s *SessionStore) appendMessage(sessionID string, msg Message) error {
 		return err
 	}
 	return nil
+}
+
+func (s *SessionStore) readHistoryWindow(sessionID string, limit int, hasBefore bool, before int) (messageWindow, error) {
+	path, err := s.historyPath(sessionID)
+	if err != nil {
+		return messageWindow{}, err
+	}
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return messageWindow{Messages: []Message{}}, nil
+	}
+	if err != nil {
+		return messageWindow{}, err
+	}
+	defer f.Close()
+
+	reader := bufio.NewReaderSize(f, 64*1024)
+	var (
+		offset int64
+		spans  []byteSpan
+	)
+	for {
+		raw, readErr := reader.ReadBytes('\n')
+		lineLen := len(raw)
+		if lineLen > 0 {
+			trimmed := bytes.TrimSpace(raw)
+			if len(trimmed) > 0 && trimmed[0] == '{' {
+				spans = append(spans, byteSpan{off: offset, length: lineLen})
+			}
+			offset += int64(lineLen)
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return messageWindow{}, readErr
+		}
+	}
+
+	total := len(spans)
+	start, end, hasMore, nextBefore := computeWindowBounds(total, limit, hasBefore, before)
+	win := messageWindow{
+		Messages:   make([]Message, 0, end-start),
+		Total:      total,
+		HasMore:    hasMore,
+		NextBefore: nextBefore,
+		Start:      start,
+		End:        end,
+	}
+	if start >= end {
+		return win, nil
+	}
+
+	var buf []byte
+	for i := start; i < end; i++ {
+		sp := spans[i]
+		if cap(buf) < sp.length {
+			buf = make([]byte, sp.length)
+		}
+		slice := buf[:sp.length]
+		n, rerr := f.ReadAt(slice, sp.off)
+		if rerr != nil && !errors.Is(rerr, io.EOF) {
+			return win, rerr
+		}
+		line := bytes.TrimSpace(slice[:n])
+		if len(line) == 0 {
+			continue
+		}
+		var m Message
+		if err := json.Unmarshal(line, &m); err != nil {
+			continue
+		}
+		win.Messages = append(win.Messages, m)
+	}
+	return win, nil
 }
 
 func (s *SessionStore) readHistory(sessionID string) ([]Message, error) {

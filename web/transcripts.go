@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -25,6 +26,72 @@ const (
 	agySessionPrefix     = "agy-"
 	untitledSessionTitle = "Untitled session"
 	maxAutoTitleLen      = 64
+	defaultMessageLimit  = 40
+	maxMessageLimit      = 500
+)
+
+type messageWindow struct {
+	Messages   []Message
+	Total      int
+	HasMore    bool
+	NextBefore int
+	Start      int
+	End        int
+}
+
+func computeWindowBounds(total, limit int, hasBefore bool, before int) (start, end int, hasMore bool, nextBefore int) {
+	if limit <= 0 {
+		limit = defaultMessageLimit
+	}
+	if limit > maxMessageLimit {
+		limit = maxMessageLimit
+	}
+	end = total
+	if hasBefore {
+		end = before
+		if end < 0 {
+			end = 0
+		}
+		if end > total {
+			end = total
+		}
+	}
+	start = end - limit
+	if start < 0 {
+		start = 0
+	}
+	return start, end, start > 0, start
+}
+
+type byteSpan struct {
+	off    int64
+	length int
+}
+
+type transcriptMsgSpan struct {
+	main     byteSpan
+	generics []byteSpan
+}
+
+type transcriptIndexEntry struct {
+	path    string
+	size    int64
+	modNano int64
+	spans   []transcriptMsgSpan
+}
+
+type promptCacheEntry struct {
+	size    int64
+	modNano int64
+	prompt  string
+}
+
+var (
+	transcriptCacheMu sync.Mutex
+	transcriptCache   []transcriptIndexEntry
+
+	firstPromptCacheMu sync.Mutex
+	firstPromptCache   = make(map[string]promptCacheEntry)
 )
 
 var genericAgyTitleRe = regexp.MustCompile(`(?i)^conversation[\s_-]+[0-9a-f-]+$`)
@@ -344,6 +411,53 @@ func queryAgySummariesSQLite(ctx context.Context, base string, limit int) ([]agy
 	return rows, true
 }
 
+// lookupAgySummaryByID looks up a single conversation's summary row without
+// scanning all 50 conversations in SQLite or reading unrelated annotations.
+func lookupAgySummaryByID(ctx context.Context, base, extID string, svcTitles map[string]agyServiceMeta) (Session, bool) {
+	if base == "" || !safeIDRe.MatchString(extID) || strings.ContainsAny(extID, "'\"\\") {
+		return Session{}, false
+	}
+	dbPath := filepath.Join(base, "conversation_summaries.db")
+	if _, err := os.Stat(dbPath); err == nil {
+		if sqliteBin, err := exec.LookPath("sqlite3"); err == nil {
+			qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			query := "SELECT conversation_id AS id, " +
+				"COALESCE(title, '') AS title, " +
+				"COALESCE(preview, '') AS preview, " +
+				"COALESCE(workspace_uris, '') AS workspace_uris, " +
+				"COALESCE(last_modified_time, '') AS last_modified_time " +
+				"FROM conversation_summaries WHERE conversation_id = '" + extID + "' LIMIT 1;"
+			cmd := exec.CommandContext(qctx, sqliteBin, "-readonly", "-cmd", ".timeout 1000", "-json", dbPath, query)
+			if out, err := cmd.Output(); err == nil && len(strings.TrimSpace(string(out))) > 0 {
+				var rows []agySummaryRow
+				if json.Unmarshal(out, &rows) == nil && len(rows) > 0 {
+					r := rows[0]
+					title := resolveAgyTitleWithService(base, r.ID, r.Title, r.Preview, svcTitles)
+					cwd := parseFirstWorkspaceURI(r.WorkspaceURIs)
+					ts := parseAgyTime(r.Modified)
+					if ts.IsZero() {
+						if sm, ok := svcTitles[r.ID]; ok && !sm.UpdatedAt.IsZero() {
+							ts = sm.UpdatedAt
+						}
+					}
+					return Session{
+						ID:         agySessionPrefix + r.ID,
+						Harness:    "agy",
+						ExternalID: r.ID,
+						Cwd:        cwd,
+						Title:      title,
+						Source:     "agy-db",
+						CreatedAt:  ts,
+						UpdatedAt:  ts,
+					}, true
+				}
+			}
+		}
+	}
+	return Session{}, false
+}
+
 // listAgySummariesFromFiles provides a pure-Go fallback when sqlite3 or the
 // summaries DB is unavailable, combining ConversationService metadata,
 // annotations/*.pbtxt, and brain/<id>/ transcripts.
@@ -445,33 +559,475 @@ func readFirstAgyPromptFromBase(base, conversationID string) string {
 	if !pathWithin(path, brainDir) {
 		return ""
 	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return ""
+	}
+	modNano := info.ModTime().UnixNano()
+	firstPromptCacheMu.Lock()
+	if cached, ok := firstPromptCache[path]; ok && cached.size == info.Size() && cached.modNano == modNano {
+		firstPromptCacheMu.Unlock()
+		return cached.prompt
+	}
+	firstPromptCacheMu.Unlock()
+
 	f, err := os.Open(path)
 	if err != nil {
 		return ""
 	}
 	defer f.Close()
 
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
+	var found string
+	reader := bufio.NewReaderSize(f, 64*1024)
+	for {
+		raw, readErr := reader.ReadBytes('\n')
+		line := bytes.TrimSpace(raw)
+		if len(line) > 0 && extractTopLevelJSONString(line, "type") == "USER_INPUT" {
+			var rec struct {
+				Content string `json:"content"`
+			}
+			if json.Unmarshal(line, &rec) == nil {
+				if text := unwrapUserRequest(rec.Content); text != "" {
+					found = text
+					break
+				}
+			}
+		}
+		if readErr != nil {
+			break
+		}
+	}
+
+	firstPromptCacheMu.Lock()
+	if len(firstPromptCache) >= 128 {
+		firstPromptCache = make(map[string]promptCacheEntry)
+	}
+	firstPromptCache[path] = promptCacheEntry{
+		size:    info.Size(),
+		modNano: modNano,
+		prompt:  found,
+	}
+	firstPromptCacheMu.Unlock()
+	return found
+}
+
+// extractTopLevelJSONString scans a single JSON object line at depth 1 for a
+// string field named wantKey without decoding nested objects or large values
+// that appear after wantKey. Returns "" if missing or non-string.
+func extractTopLevelJSONString(line []byte, wantKey string) string {
+	n := len(line)
+	i := 0
+	for i < n && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	if i >= n || line[i] != '{' {
+		return ""
+	}
+	i++
+	for i < n {
+		for i < n && (line[i] == ' ' || line[i] == '\t' || line[i] == ',') {
+			i++
+		}
+		if i >= n || line[i] == '}' {
+			return ""
+		}
+		if line[i] != '"' {
+			return ""
+		}
+		keyStart := i + 1
+		i++
+		keyEsc := false
+		for i < n {
+			if line[i] == '\\' {
+				keyEsc = true
+				i += 2
+				continue
+			}
+			if line[i] == '"' {
+				break
+			}
+			i++
+		}
+		if i >= n {
+			return ""
+		}
+		keyEnd := i
+		i++ // skip closing quote
+		for i < n && (line[i] == ' ' || line[i] == '\t') {
+			i++
+		}
+		if i >= n || line[i] != ':' {
+			return ""
+		}
+		i++
+		for i < n && (line[i] == ' ' || line[i] == '\t') {
+			i++
+		}
+		if i >= n {
+			return ""
+		}
+		matched := !keyEsc && keyEnd-keyStart == len(wantKey) && string(line[keyStart:keyEnd]) == wantKey
+		if line[i] == '"' {
+			valStart := i + 1
+			i++
+			valEsc := false
+			for i < n {
+				if line[i] == '\\' {
+					valEsc = true
+					i += 2
+					continue
+				}
+				if line[i] == '"' {
+					break
+				}
+				i++
+			}
+			if i >= n {
+				return ""
+			}
+			valEnd := i
+			i++
+			if matched {
+				if !valEsc {
+					return string(line[valStart:valEnd])
+				}
+				var decoded string
+				if json.Unmarshal(line[valStart-1:valEnd+1], &decoded) == nil {
+					return decoded
+				}
+				return ""
+			}
 			continue
 		}
-		var rec struct {
-			Type    string `json:"type"`
-			Content string `json:"content"`
+		if matched {
+			return ""
 		}
-		if err := json.Unmarshal([]byte(line), &rec); err != nil {
-			continue
-		}
-		if rec.Type == "USER_INPUT" {
-			if text := unwrapUserRequest(rec.Content); text != "" {
-				return text
+		// Skip non-string value (object, array, number, bool, null).
+		if line[i] == '{' || line[i] == '[' {
+			depth := 1
+			i++
+			for i < n && depth > 0 {
+				switch line[i] {
+				case '"':
+					i++
+					for i < n {
+						if line[i] == '\\' {
+							i += 2
+							continue
+						}
+						if line[i] == '"' {
+							break
+						}
+						i++
+					}
+				case '{', '[':
+					depth++
+				case '}', ']':
+					depth--
+				}
+				i++
+			}
+		} else {
+			for i < n && line[i] != ',' && line[i] != '}' {
+				i++
 			}
 		}
 	}
 	return ""
+}
+
+func transcriptPathForBase(base, conversationID string) (string, error) {
+	if !safeIDRe.MatchString(conversationID) || strings.Contains(conversationID, "..") {
+		return "", errors.New("invalid conversation id")
+	}
+	if base == "" {
+		return "", errors.New("home directory unavailable")
+	}
+	brainDir := filepath.Join(base, "brain")
+	path := filepath.Join(brainDir, conversationID, ".system_generated", "logs", "transcript.jsonl")
+	if !pathWithin(path, brainDir) {
+		return "", errors.New("invalid transcript path")
+	}
+	return path, nil
+}
+
+func getOrBuildTranscriptIndex(path string) ([]transcriptMsgSpan, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	size := info.Size()
+	modNano := info.ModTime().UnixNano()
+
+	transcriptCacheMu.Lock()
+	for idx, entry := range transcriptCache {
+		if entry.path == path && entry.size == size && entry.modNano == modNano {
+			if idx > 0 {
+				copy(transcriptCache[1:idx+1], transcriptCache[0:idx])
+				transcriptCache[0] = entry
+			}
+			spans := entry.spans
+			transcriptCacheMu.Unlock()
+			return spans, nil
+		}
+	}
+	transcriptCacheMu.Unlock()
+
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	reader := bufio.NewReaderSize(f, 128*1024)
+	var (
+		offset       int64
+		spans        []transcriptMsgSpan
+		lastHasTools bool
+	)
+	for {
+		raw, readErr := reader.ReadBytes('\n')
+		lineLen := len(raw)
+		if lineLen > 0 {
+			trimmed := bytes.TrimSpace(raw)
+			if len(trimmed) > 0 {
+				typ := extractTopLevelJSONString(trimmed, "type")
+				switch typ {
+				case "USER_INPUT":
+					var rec struct {
+						Content string `json:"content"`
+					}
+					if json.Unmarshal(trimmed, &rec) == nil && strings.TrimSpace(unwrapUserRequest(rec.Content)) != "" {
+						spans = append(spans, transcriptMsgSpan{
+							main: byteSpan{off: offset, length: lineLen},
+						})
+						lastHasTools = false
+					}
+				case "PLANNER_RESPONSE":
+					var rec struct {
+						Content   string            `json:"content"`
+						Thinking  string            `json:"thinking"`
+						ToolCalls []json.RawMessage `json:"tool_calls"`
+					}
+					if json.Unmarshal(trimmed, &rec) == nil && (rec.Content != "" || rec.Thinking != "" || len(rec.ToolCalls) > 0) {
+						spans = append(spans, transcriptMsgSpan{
+							main: byteSpan{off: offset, length: lineLen},
+						})
+						lastHasTools = len(rec.ToolCalls) > 0
+					}
+				case "GENERIC":
+					if lastHasTools && len(spans) > 0 {
+						spans[len(spans)-1].generics = append(spans[len(spans)-1].generics, byteSpan{
+							off:    offset,
+							length: lineLen,
+						})
+					}
+				case "ERROR_MESSAGE":
+					var rec struct {
+						Error string `json:"error"`
+					}
+					if json.Unmarshal(trimmed, &rec) == nil && rec.Error != "" {
+						spans = append(spans, transcriptMsgSpan{
+							main: byteSpan{off: offset, length: lineLen},
+						})
+						lastHasTools = false
+					}
+				}
+			}
+			offset += int64(lineLen)
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return nil, readErr
+		}
+	}
+
+	transcriptCacheMu.Lock()
+	// Replace any existing entry for path or insert at front (max 8 cached files).
+	entry := transcriptIndexEntry{
+		path:    path,
+		size:    size,
+		modNano: modNano,
+		spans:   spans,
+	}
+	replaced := false
+	for i := range transcriptCache {
+		if transcriptCache[i].path == path {
+			transcriptCache[i] = entry
+			if i > 0 {
+				copy(transcriptCache[1:i+1], transcriptCache[0:i])
+				transcriptCache[0] = entry
+			}
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		const maxCachedTranscripts = 8
+		if len(transcriptCache) >= maxCachedTranscripts {
+			transcriptCache = append([]transcriptIndexEntry{entry}, transcriptCache[:maxCachedTranscripts-1]...)
+		} else {
+			transcriptCache = append([]transcriptIndexEntry{entry}, transcriptCache...)
+		}
+	}
+	transcriptCacheMu.Unlock()
+	return spans, nil
+}
+
+func decodeTranscriptSpan(f *os.File, sp transcriptMsgSpan, buf *[]byte) (Message, bool, error) {
+	readSpan := func(b byteSpan) ([]byte, error) {
+		if cap(*buf) < b.length {
+			*buf = make([]byte, b.length)
+		}
+		slice := (*buf)[:b.length]
+		n, err := f.ReadAt(slice, b.off)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, err
+		}
+		return bytes.TrimSpace(slice[:n]), nil
+	}
+
+	raw, err := readSpan(sp.main)
+	if err != nil || len(raw) == 0 {
+		return Message{}, false, err
+	}
+	var rec struct {
+		StepIndex       int    `json:"step_index"`
+		Source          string `json:"source"`
+		Type            string `json:"type"`
+		CreatedAt       string `json:"created_at"`
+		Content         string `json:"content"`
+		Thinking        string `json:"thinking"`
+		Error           string `json:"error"`
+		InputTokens     int64  `json:"input_tokens"`
+		OutputTokens    int64  `json:"output_tokens"`
+		CacheReadTokens int64  `json:"cache_read_tokens"`
+		ToolCalls       []struct {
+			Name string          `json:"name"`
+			Args json.RawMessage `json:"args"`
+		} `json:"tool_calls"`
+	}
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return Message{}, false, nil
+	}
+	ts := parseAgyTime(rec.CreatedAt)
+	switch rec.Type {
+	case "USER_INPUT":
+		text := unwrapUserRequest(rec.Content)
+		if strings.TrimSpace(text) == "" {
+			return Message{}, false, nil
+		}
+		return Message{
+			ID:        "step-" + itoa(rec.StepIndex),
+			Role:      "user",
+			Text:      text,
+			CreatedAt: ts,
+		}, true, nil
+	case "PLANNER_RESPONSE":
+		var tools []ToolEntry
+		for _, tc := range rec.ToolCalls {
+			tools = append(tools, ToolEntry{
+				Name:   tc.Name,
+				Status: "done",
+				Input:  truncateRaw(string(tc.Args), 600),
+			})
+		}
+		var usage *Usage
+		if rec.InputTokens > 0 || rec.OutputTokens > 0 {
+			usage = &Usage{
+				InputTokens:     rec.InputTokens,
+				OutputTokens:    rec.OutputTokens,
+				CacheReadTokens: rec.CacheReadTokens,
+				TotalTokens:     rec.InputTokens + rec.OutputTokens,
+			}
+		}
+		if rec.Content == "" && rec.Thinking == "" && len(tools) == 0 {
+			return Message{}, false, nil
+		}
+		if len(tools) > 0 && len(sp.generics) > 0 {
+			toolIdx := 0
+			for _, gsp := range sp.generics {
+				if toolIdx >= len(tools) {
+					break
+				}
+				graw, gerr := readSpan(gsp)
+				if gerr != nil || len(graw) == 0 {
+					continue
+				}
+				var grec struct {
+					Content string `json:"content"`
+				}
+				if json.Unmarshal(graw, &grec) != nil {
+					continue
+				}
+				tools[toolIdx].Output = truncateRaw(grec.Content, 800)
+				toolIdx++
+			}
+		}
+		return Message{
+			ID:        "step-" + itoa(rec.StepIndex),
+			Role:      "assistant",
+			Text:      rec.Content,
+			Thinking:  rec.Thinking,
+			Tools:     tools,
+			Usage:     usage,
+			CreatedAt: ts,
+		}, true, nil
+	case "ERROR_MESSAGE":
+		if rec.Error == "" {
+			return Message{}, false, nil
+		}
+		return Message{
+			ID:        "step-" + itoa(rec.StepIndex),
+			Role:      "error",
+			Text:      rec.Error,
+			CreatedAt: ts,
+		}, true, nil
+	}
+	return Message{}, false, nil
+}
+
+func readAgyTranscriptWindowFromBase(base, conversationID string, limit int, hasBefore bool, before int) (messageWindow, error) {
+	path, err := transcriptPathForBase(base, conversationID)
+	if err != nil {
+		return messageWindow{}, err
+	}
+	spans, err := getOrBuildTranscriptIndex(path)
+	if err != nil {
+		return messageWindow{}, err
+	}
+	total := len(spans)
+	start, end, hasMore, nextBefore := computeWindowBounds(total, limit, hasBefore, before)
+	win := messageWindow{
+		Messages:   make([]Message, 0, end-start),
+		Total:      total,
+		HasMore:    hasMore,
+		NextBefore: nextBefore,
+		Start:      start,
+		End:        end,
+	}
+	if start >= end {
+		return win, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return messageWindow{}, err
+	}
+	defer f.Close()
+
+	var buf []byte
+	for i := start; i < end; i++ {
+		msg, ok, err := decodeTranscriptSpan(f, spans[i], &buf)
+		if err != nil {
+			return win, err
+		}
+		if ok {
+			win.Messages = append(win.Messages, msg)
+		}
+	}
+	return win, nil
 }
 
 func readAgyTranscript(conversationID string) ([]Message, error) {
@@ -479,16 +1035,16 @@ func readAgyTranscript(conversationID string) ([]Message, error) {
 }
 
 func readAgyTranscriptFromBase(base, conversationID string) ([]Message, error) {
-	if !safeIDRe.MatchString(conversationID) || strings.Contains(conversationID, "..") {
-		return nil, errors.New("invalid conversation id")
+	path, err := transcriptPathForBase(base, conversationID)
+	if err != nil {
+		return nil, err
 	}
-	if base == "" {
-		return nil, errors.New("home directory unavailable")
+	spans, err := getOrBuildTranscriptIndex(path)
+	if err != nil {
+		return nil, err
 	}
-	brainDir := filepath.Join(base, "brain")
-	path := filepath.Join(brainDir, conversationID, ".system_generated", "logs", "transcript.jsonl")
-	if !pathWithin(path, brainDir) {
-		return nil, errors.New("invalid transcript path")
+	if len(spans) == 0 {
+		return []Message{}, nil
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -496,100 +1052,18 @@ func readAgyTranscriptFromBase(base, conversationID string) ([]Message, error) {
 	}
 	defer f.Close()
 
-	var msgs []Message
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
+	msgs := make([]Message, 0, len(spans))
+	var buf []byte
+	for _, sp := range spans {
+		msg, ok, err := decodeTranscriptSpan(f, sp, &buf)
+		if err != nil {
+			return msgs, err
 		}
-		var rec struct {
-			StepIndex       int    `json:"step_index"`
-			Source          string `json:"source"`
-			Type            string `json:"type"`
-			CreatedAt       string `json:"created_at"`
-			Content         string `json:"content"`
-			Thinking        string `json:"thinking"`
-			Error           string `json:"error"`
-			InputTokens     int64  `json:"input_tokens"`
-			OutputTokens    int64  `json:"output_tokens"`
-			CacheReadTokens int64  `json:"cache_read_tokens"`
-			ToolCalls       []struct {
-				Name string          `json:"name"`
-				Args json.RawMessage `json:"args"`
-			} `json:"tool_calls"`
-		}
-		if err := json.Unmarshal([]byte(line), &rec); err != nil {
-			continue
-		}
-		ts := parseAgyTime(rec.CreatedAt)
-		switch rec.Type {
-		case "USER_INPUT":
-			text := unwrapUserRequest(rec.Content)
-			if strings.TrimSpace(text) != "" {
-				msgs = append(msgs, Message{
-					ID:        "step-" + itoa(rec.StepIndex),
-					Role:      "user",
-					Text:      text,
-					CreatedAt: ts,
-				})
-			}
-		case "PLANNER_RESPONSE":
-			var tools []ToolEntry
-			for _, tc := range rec.ToolCalls {
-				tools = append(tools, ToolEntry{
-					Name:   tc.Name,
-					Status: "done",
-					Input:  truncateRaw(string(tc.Args), 600),
-				})
-			}
-			var usage *Usage
-			if rec.InputTokens > 0 || rec.OutputTokens > 0 {
-				usage = &Usage{
-					InputTokens:     rec.InputTokens,
-					OutputTokens:    rec.OutputTokens,
-					CacheReadTokens: rec.CacheReadTokens,
-					TotalTokens:     rec.InputTokens + rec.OutputTokens,
-				}
-			}
-			if rec.Content == "" && rec.Thinking == "" && len(tools) == 0 {
-				continue
-			}
-			msgs = append(msgs, Message{
-				ID:        "step-" + itoa(rec.StepIndex),
-				Role:      "assistant",
-				Text:      rec.Content,
-				Thinking:  rec.Thinking,
-				Tools:     tools,
-				Usage:     usage,
-				CreatedAt: ts,
-			})
-		case "GENERIC":
-			if len(msgs) > 0 && msgs[len(msgs)-1].Role == "assistant" && len(msgs[len(msgs)-1].Tools) > 0 {
-				last := &msgs[len(msgs)-1]
-				for i := range last.Tools {
-					if last.Tools[i].Output == "" {
-						last.Tools[i].Output = truncateRaw(rec.Content, 800)
-						break
-					}
-				}
-			}
-		case "ERROR_MESSAGE":
-			if rec.Error != "" {
-				msgs = append(msgs, Message{
-					ID:        "step-" + itoa(rec.StepIndex),
-					Role:      "error",
-					Text:      rec.Error,
-					CreatedAt: ts,
-				})
-			}
+		if ok {
+			msgs = append(msgs, msg)
 		}
 	}
-	if msgs == nil {
-		msgs = []Message{}
-	}
-	return msgs, scanner.Err()
+	return msgs, nil
 }
 
 func unwrapUserRequest(s string) string {

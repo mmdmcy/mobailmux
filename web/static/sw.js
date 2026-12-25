@@ -1,4 +1,4 @@
-const SHELL_CACHE = "mbx-web-shell-v5";
+const SHELL_CACHE = "mbx-web-shell-v6";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
@@ -39,6 +39,6 @@ self.addEventListener("fetch", (event) => {
         }
         return res;
       })
-      .catch(() => caches.match(req))
+      .catch(() => caches.match(req).then((cached) => cached || Response.error()))
   );
 });

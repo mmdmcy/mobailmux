@@ -4,6 +4,7 @@
   const COLLAPSED_GROUPS_KEY = "mbx-web-collapsed-groups";
   const VOICE_LANG_KEY = "mbx-web-voice-lang";
   const VALID_VOICE_LANGS = new Set(["", "en-US", "nl-NL"]);
+  const MESSAGE_PAGE_SIZE = 40;
 
   function loadVoiceLang() {
     try {
@@ -49,6 +50,10 @@
     activeId: null,
     activeSession: null,
     messages: [],
+    totalMessages: 0,
+    hasMoreMessages: false,
+    nextBefore: 0,
+    loadingEarlier: false,
     streaming: false,
     streamAbort: null,
     pendingImages: [], // {id, url, name, mime}
@@ -162,6 +167,14 @@
   function openDrawer(open) {
     el.sidebar.classList.toggle("open", open);
     el.drawerScrim.hidden = !open;
+  }
+
+  function formatFetchError(err, fallback) {
+    const raw = err && err.message ? String(err.message) : "";
+    if (!raw || /load failed|failed to fetch|networkerror|network request failed/i.test(raw)) {
+      return "Network error — server unreachable or reconnecting. Tap Refresh to retry.";
+    }
+    return fallback || raw;
   }
 
   async function apiFetch(path, opts = {}) {
@@ -909,6 +922,24 @@
     return wrap;
   }
 
+  function buildLoadEarlierEl() {
+    if (!state.hasMoreMessages || state.nextBefore <= 0) return null;
+    const wrap = document.createElement("div");
+    wrap.className = "load-earlier-wrap";
+    wrap.id = "load-earlier-wrap";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.id = "btn-load-earlier";
+    btn.className = "load-earlier-btn";
+    btn.disabled = state.loadingEarlier;
+    btn.textContent = state.loadingEarlier
+      ? "Loading earlier messages…"
+      : `Load earlier messages (${state.nextBefore} older)`;
+    btn.addEventListener("click", loadEarlierMessages);
+    wrap.appendChild(btn);
+    return wrap;
+  }
+
   function renderMessages() {
     el.messages.textContent = "";
     if (!state.activeSession && state.messages.length === 0) {
@@ -942,12 +973,89 @@
       return;
     }
 
+    const frag = document.createDocumentFragment();
+    const loadMoreEl = buildLoadEarlierEl();
+    if (loadMoreEl) frag.appendChild(loadMoreEl);
     for (let i = 0; i < state.messages.length; i++) {
       const isLast = i === state.messages.length - 1;
       const streamingCursor = isLast && state.streaming && state.messages[i].role === "assistant";
-      el.messages.appendChild(buildMessageEl(state.messages[i], streamingCursor));
+      frag.appendChild(buildMessageEl(state.messages[i], streamingCursor));
     }
+    el.messages.appendChild(frag);
     scrollToBottom(false);
+  }
+
+  async function loadEarlierMessages() {
+    if (!state.activeId || !state.hasMoreMessages || state.loadingEarlier || state.nextBefore <= 0) return;
+    const sessionId = state.activeId;
+    const before = state.nextBefore;
+    state.loadingEarlier = true;
+    const existingBtn = document.getElementById("btn-load-earlier");
+    if (existingBtn) {
+      existingBtn.disabled = true;
+      existingBtn.textContent = "Loading earlier messages…";
+    }
+    try {
+      const res = await apiFetch(
+        `/api/sessions/${encodeURIComponent(sessionId)}?limit=${MESSAGE_PAGE_SIZE}&before=${before}`
+      );
+      if (!res.ok) {
+        setStatus("Could not load earlier messages.", true);
+        return;
+      }
+      const data = await res.json();
+      if (state.activeId !== sessionId && state.activeId !== (data.session && data.session.id)) {
+        return;
+      }
+      const older = Array.isArray(data.messages) ? data.messages : [];
+      state.hasMoreMessages = Boolean(data.has_more);
+      state.nextBefore = typeof data.next_before === "number" ? data.next_before : 0;
+      if (typeof data.total_messages === "number") {
+        state.totalMessages = data.total_messages;
+      }
+
+      const prevScrollHeight = el.messagesWrap.scrollHeight;
+      const prevScrollTop = el.messagesWrap.scrollTop;
+
+      if (older.length > 0) {
+        state.messages = older.concat(state.messages);
+      }
+
+      const oldBar = document.getElementById("load-earlier-wrap");
+      const insertRef = oldBar ? oldBar.nextSibling : el.messages.firstChild;
+      if (older.length > 0) {
+        const frag = document.createDocumentFragment();
+        for (const msg of older) {
+          frag.appendChild(buildMessageEl(msg, false));
+        }
+        el.messages.insertBefore(frag, insertRef);
+      }
+      if (state.hasMoreMessages && state.nextBefore > 0) {
+        const nextBtn = document.getElementById("btn-load-earlier");
+        if (nextBtn) {
+          nextBtn.disabled = false;
+          nextBtn.textContent = `Load earlier messages (${state.nextBefore} older)`;
+        }
+      } else if (oldBar) {
+        oldBar.remove();
+      }
+
+      const delta = el.messagesWrap.scrollHeight - prevScrollHeight;
+      el.messagesWrap.scrollTop = prevScrollTop + delta;
+      state.followBottom = isNearBottom();
+      updateLatestPill();
+    } catch (err) {
+      if (err && err.message !== "Authentication required") {
+        setStatus(formatFetchError(err, "Could not load earlier messages."), true);
+      }
+    } finally {
+      state.loadingEarlier = false;
+      const btn = document.getElementById("btn-load-earlier");
+      if (btn && state.hasMoreMessages && state.nextBefore > 0) {
+        btn.disabled = false;
+        btn.textContent = `Load earlier messages (${state.nextBefore} older)`;
+      }
+    }
   }
 
   function renderAttachments() {
@@ -998,17 +1106,28 @@
         if (avail) state.selectedHarness = avail.id;
       }
       await loadSessions();
-    } catch {
-      // auth dialog already shown on 401
+    } catch (err) {
+      if (err && err.message !== "Authentication required") {
+        setStatus(formatFetchError(err, "Could not connect to mbx-web."), true);
+      }
     }
   }
 
   async function loadSessions() {
-    const res = await apiFetch("/api/sessions");
-    if (!res.ok) return;
-    const data = await res.json();
-    state.sessions = data.sessions || [];
-    renderSessions();
+    try {
+      const res = await apiFetch("/api/sessions");
+      if (!res.ok) {
+        setStatus("Could not refresh conversations.", true);
+        return;
+      }
+      const data = await res.json();
+      state.sessions = data.sessions || [];
+      renderSessions();
+    } catch (err) {
+      if (err && err.message !== "Authentication required") {
+        setStatus(formatFetchError(err, "Could not refresh conversations."), true);
+      }
+    }
   }
 
   function stopPoll() {
@@ -1031,8 +1150,9 @@
   async function selectSession(id, keepScroll = false) {
     stopPoll();
     cancelRecovery();
+    state.loadingEarlier = false;
     try {
-      const res = await apiFetch(`/api/sessions/${encodeURIComponent(id)}`);
+      const res = await apiFetch(`/api/sessions/${encodeURIComponent(id)}?limit=${MESSAGE_PAGE_SIZE}`);
       if (!res.ok) {
         setStatus("Could not load conversation.", true);
         return;
@@ -1041,6 +1161,9 @@
       state.activeId = data.session.id;
       state.activeSession = data.session;
       state.messages = data.messages || [];
+      state.totalMessages = typeof data.total_messages === "number" ? data.total_messages : state.messages.length;
+      state.hasMoreMessages = Boolean(data.has_more);
+      state.nextBefore = typeof data.next_before === "number" ? data.next_before : 0;
       setStatus(data.active ? "Turn running on server…" : "");
       setStreaming(Boolean(data.active) && !state.streamAbort);
       renderHeader();
@@ -1052,8 +1175,10 @@
       if (data.active && !state.streamAbort) {
         state.pollTimer = setTimeout(() => selectSession(state.activeId, true), 1800);
       }
-    } catch {
-      // handled by apiFetch
+    } catch (err) {
+      if (err && err.message !== "Authentication required") {
+        setStatus(formatFetchError(err, "Could not load conversation."), true);
+      }
     }
   }
 
@@ -1088,6 +1213,9 @@
       state.activeId = data.id;
       state.activeSession = data;
       state.messages = [];
+      state.totalMessages = 0;
+      state.hasMoreMessages = false;
+      state.nextBefore = 0;
       setStatus("");
       renderHeader();
       renderMessages();
@@ -1480,7 +1608,7 @@
   }
 
   // --- SSE reconnect recovery ---
-  async function recoverActiveTurn(sessionId, preSendCount) {
+  async function recoverActiveTurn(sessionId, preSendTotal) {
     cancelRecovery();
     state.recovering = true;
     let cancelled = false;
@@ -1524,7 +1652,7 @@
     try {
       while (!cancelled && Date.now() < deadline) {
         try {
-          const res = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}`);
+          const res = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}?limit=${MESSAGE_PAGE_SIZE}`);
           if (!res.ok) {
             consecutiveFailures++;
             if (consecutiveFailures > 10) {
@@ -1543,10 +1671,17 @@
             renderHeader();
 
             const serverMsgs = Array.isArray(data.messages) ? data.messages : [];
+            const serverTotal = typeof data.total_messages === "number" ? data.total_messages : serverMsgs.length;
             if (!data.active) {
               state.messages = serverMsgs;
-              if (serverMsgs.length > preSendCount) {
+              state.totalMessages = serverTotal;
+              state.hasMoreMessages = Boolean(data.has_more);
+              state.nextBefore = typeof data.next_before === "number" ? data.next_before : 0;
+              const lastMsg = serverMsgs.length > 0 ? serverMsgs[serverMsgs.length - 1] : null;
+              if (serverTotal > preSendTotal + 1 || (lastMsg && (lastMsg.role === "assistant" || lastMsg.role === "error"))) {
                 setStatus("");
+              } else if (serverTotal > preSendTotal) {
+                setStatus("Turn interrupted on server before reply completed — resend or tap Refresh.", true);
               } else {
                 setStatus("Connection interrupted before server received message.", true);
               }
@@ -1555,8 +1690,11 @@
               loadSessions();
               return true;
             }
-            if (serverMsgs.length > state.messages.length) {
+            if (serverTotal > state.totalMessages) {
               state.messages = serverMsgs;
+              state.totalMessages = serverTotal;
+              state.hasMoreMessages = Boolean(data.has_more);
+              state.nextBefore = typeof data.next_before === "number" ? data.next_before : 0;
               renderMessages();
             }
           }
@@ -1602,7 +1740,7 @@
     cancelRecovery();
 
     const targetId = state.activeSession.id;
-    const preSendCount = state.messages.length;
+    const preSendTotal = Math.max(state.totalMessages, state.messages.length);
     el.promptInput.value = "";
     autoResizePrompt();
     state.pendingImages = [];
@@ -1615,6 +1753,7 @@
       images,
       created_at: new Date().toISOString(),
     });
+    state.totalMessages = preSendTotal + 1;
     const assistantMsg = {
       role: "assistant",
       text: "",
@@ -1772,7 +1911,7 @@
     }
 
     if (needsRecovery && !httpFailed) {
-      await recoverActiveTurn(recoveryTargetId, preSendCount);
+      await recoverActiveTurn(recoveryTargetId, preSendTotal);
       setStreaming(false);
       renderMessages();
       loadSessions();
@@ -1784,6 +1923,8 @@
     if (!assistantMsg.text && !assistantMsg.thinking && assistantMsg.tools.length === 0) {
       const idx = state.messages.indexOf(assistantMsg);
       if (idx >= 0) state.messages.splice(idx, 1);
+    } else {
+      state.totalMessages = Math.max(state.totalMessages, preSendTotal + 2);
     }
     renderMessages();
     loadSessions();
@@ -2452,6 +2593,9 @@
     state.activeSession = null;
     state.activeId = null;
     state.messages = [];
+    state.totalMessages = 0;
+    state.hasMoreMessages = false;
+    state.nextBefore = 0;
     renderSessions();
     renderHeader();
     renderMessages();
@@ -2509,6 +2653,9 @@
       state.activeId = null;
       state.activeSession = null;
       state.messages = [];
+      state.totalMessages = 0;
+      state.hasMoreMessages = false;
+      state.nextBefore = 0;
       renderHeader();
       renderMessages();
       await loadSessions();
@@ -2524,21 +2671,26 @@
     e.preventDefault();
     el.authError.hidden = true;
     const tok = el.authToken.value.trim();
-    const res = await fetch("/api/auth/login", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      credentials: "same-origin",
-      body: JSON.stringify({ token: tok }),
-    });
-    if (!res.ok) {
-      const data = await res.json().catch(() => ({}));
-      el.authError.textContent = data.error || "Invalid token.";
+    try {
+      const res = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ token: tok }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        el.authError.textContent = data.error || "Invalid token.";
+        el.authError.hidden = false;
+        return;
+      }
+      el.authToken.value = "";
+      el.authDialog.close();
+      bootstrap();
+    } catch (err) {
+      el.authError.textContent = formatFetchError(err, "Could not reach server.");
       el.authError.hidden = false;
-      return;
     }
-    el.authToken.value = "";
-    el.authDialog.close();
-    bootstrap();
   });
 
   document.getElementById("btn-close-new").addEventListener("click", () => el.newDialog.close());
@@ -2605,6 +2757,9 @@
     state.activeId = data.id;
     state.activeSession = data;
     state.messages = [];
+    state.totalMessages = 0;
+    state.hasMoreMessages = false;
+    state.nextBefore = 0;
     renderHeader();
     renderMessages();
     await loadSessions();

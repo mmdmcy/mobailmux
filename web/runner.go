@@ -673,7 +673,7 @@ func rawOrString(raw json.RawMessage) string {
 }
 
 func copyStream(w io.Writer, flush func(), ch <-chan StreamEvent, done <-chan struct{}) {
-	ticker := time.NewTicker(15 * time.Second)
+	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {

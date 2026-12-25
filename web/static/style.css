@@ -760,6 +760,39 @@ body {
   border-color: var(--accent-amber);
 }
 
+.load-earlier-wrap {
+  display: flex;
+  justify-content: center;
+  padding: 2px 0 6px;
+}
+
+.load-earlier-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 36px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-rail);
+  color: var(--ink-muted);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.load-earlier-btn:hover:not(:disabled) {
+  border-color: var(--accent-amber);
+  color: var(--ink-primary);
+}
+
+.load-earlier-btn:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
 .composer-bar {
   position: relative;
   border-top: 1px solid var(--border-hair);

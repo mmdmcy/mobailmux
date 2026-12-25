@@ -34,6 +34,29 @@ On first start, `mbx-web` binds to loopback (`127.0.0.1:7348`) and creates a ran
 
 You can also pass a token directly with `MBX_WEB_TOKEN` (it is stripped from child CLI processes).
 
+### Running under systemd (user service)
+
+When running `mbx-web` as a `systemd --user` unit, remember that spawned agent CLIs (`agy`, `codex`) and any build/test tools they invoke run inside the same cgroup. Give the unit generous memory headroom and set `OOMPolicy=continue` so a memory-heavy child process never OOM-kills the `mbx-web` server itself:
+
+```ini
+[Unit]
+Description=Mobailmux Web/PWA Chat UI
+After=network-online.target
+
+[Service]
+Type=simple
+UMask=0077
+ExecStart=%h/.local/bin/mbx-web --listen 127.0.0.1:7348
+Restart=on-failure
+RestartSec=3
+MemoryHigh=4G
+MemoryMax=6G
+OOMPolicy=continue
+
+[Install]
+WantedBy=default.target
+```
+
 ## Remote HTTPS with Tailscale Serve
 
 Keep `mbx-web` bound to loopback and expose it over HTTPS inside your tailnet using `tailscale serve`:

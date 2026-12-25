@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -397,27 +398,76 @@ func (s *server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, sess)
 }
 
+func parseMessageWindowQuery(r *http.Request) (limit int, hasBefore bool, before int, err error) {
+	q := r.URL.Query()
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		v, convErr := strconv.Atoi(rawLimit)
+		if convErr != nil || v < 0 {
+			return 0, false, 0, errors.New("limit must be a non-negative integer")
+		}
+		limit = v
+	}
+	if q.Has("before") {
+		rawBefore := strings.TrimSpace(q.Get("before"))
+		if rawBefore != "" {
+			v, convErr := strconv.Atoi(rawBefore)
+			if convErr != nil || v < 0 {
+				return 0, false, 0, errors.New("before must be a non-negative integer")
+			}
+			hasBefore = true
+			before = v
+		}
+	}
+	return limit, hasBefore, before, nil
+}
+
+func (s *server) loadSessionWindow(sess *Session, limit int, hasBefore bool, before int) (messageWindow, error) {
+	localWin, err := s.sessions.readHistoryWindow(sess.ID, limit, hasBefore, before)
+	if err != nil {
+		return messageWindow{}, err
+	}
+	if sess.Harness == "agy" && sess.ExternalID != "" {
+		if agyWin, agyErr := readAgyTranscriptWindowFromBase(s.agyBaseDir(), sess.ExternalID, limit, hasBefore, before); agyErr == nil && agyWin.Total > localWin.Total {
+			return agyWin, nil
+		}
+	}
+	return localWin, nil
+}
+
+func writeSessionWindow(w http.ResponseWriter, sess any, active bool, win messageWindow) {
+	if win.Messages == nil {
+		win.Messages = []Message{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session":        sess,
+		"messages":       win.Messages,
+		"active":         active,
+		"total_messages": win.Total,
+		"has_more":       win.HasMore,
+		"next_before":    win.NextBefore,
+		"window_start":   win.Start,
+		"window_end":     win.End,
+	})
+}
+
 func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	limit, hasBefore, before, qerr := parseMessageWindowQuery(r)
+	if qerr != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": qerr.Error()})
+		return
+	}
+
 	if sess, ok := s.sessions.get(id); ok {
 		sess.Active = s.runs.isActive(sess.ID)
 		s.markSessionPresence(sess)
 		s.enrichManagedAgyTitle(sess, s.agyServiceTitles(r.Context()))
-		msgs, err := s.sessions.readHistory(id)
+		win, err := s.loadSessionWindow(sess, limit, hasBefore, before)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to read history"})
 			return
 		}
-		if len(msgs) == 0 && sess.Harness == "agy" && sess.ExternalID != "" {
-			if imported, err := readAgyTranscriptFromBase(s.agyBaseDir(), sess.ExternalID); err == nil {
-				msgs = imported
-			}
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"session":  sess,
-			"messages": msgs,
-			"active":   sess.Active,
-		})
+		writeSessionWindow(w, sess, sess.Active, win)
 		return
 	}
 
@@ -428,35 +478,24 @@ func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 			existing.Active = s.runs.isActive(existing.ID)
 			s.markSessionPresence(existing)
 			s.enrichManagedAgyTitle(existing, svcTitles)
-			msgs, _ := s.sessions.readHistory(existing.ID)
-			if len(msgs) == 0 {
-				if imported, err := readAgyTranscriptFromBase(s.agyBaseDir(), extID); err == nil {
-					msgs = imported
-				}
+			win, err := s.loadSessionWindow(existing, limit, hasBefore, before)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to read history"})
+				return
 			}
-			writeJSON(w, http.StatusOK, map[string]any{
-				"session":  existing,
-				"messages": msgs,
-				"active":   existing.Active,
-			})
+			writeSessionWindow(w, existing, existing.Active, win)
 			return
 		}
-		msgs, err := readAgyTranscriptFromBase(s.agyBaseDir(), extID)
+		win, err := readAgyTranscriptWindowFromBase(s.agyBaseDir(), extID, limit, hasBefore, before)
 		if err != nil {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
 			return
 		}
-		var meta Session
-		for _, dbSess := range listAgySummariesFromBaseWithService(r.Context(), s.agyBaseDir(), 50, svcTitles) {
-			if dbSess.ExternalID == extID {
-				meta = dbSess
-				break
-			}
-		}
-		if meta.ID == "" {
+		meta, found := lookupAgySummaryByID(r.Context(), s.agyBaseDir(), extID, svcTitles)
+		if !found {
 			title := resolveAgyTitleWithService(s.agyBaseDir(), extID, "", "", svcTitles)
 			if title == untitledSessionTitle {
-				for _, m := range msgs {
+				for _, m := range win.Messages {
 					if m.Role == "user" {
 						if clean := firstLineTitle(m.Text, maxAutoTitleLen); !isGenericAgyTitle(clean) {
 							title = clean
@@ -465,20 +504,22 @@ func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
+			var ts time.Time
+			if sm, ok := svcTitles[extID]; ok {
+				ts = sm.UpdatedAt
+			}
 			meta = Session{
 				ID:         id,
 				Harness:    "agy",
 				ExternalID: extID,
 				Title:      title,
 				Source:     "agy-db",
+				CreatedAt:  ts,
+				UpdatedAt:  ts,
 			}
 		}
 		s.markSessionPresence(&meta)
-		writeJSON(w, http.StatusOK, map[string]any{
-			"session":  meta,
-			"messages": msgs,
-			"active":   false,
-		})
+		writeSessionWindow(w, meta, false, win)
 		return
 	}
 	writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
@@ -680,6 +721,7 @@ func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Send initial session meta event immediately before streaming CLI output.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Accel-Buffering", "no")
