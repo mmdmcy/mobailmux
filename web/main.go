@@ -273,10 +273,12 @@ func (s *server) handleMeta(w http.ResponseWriter, r *http.Request) {
 		{ID: "agy", Label: "agy", Available: hasAgy, Models: agyModels},
 		{ID: "codex", Label: "codex", Available: hasCodex, Models: []modelOption{{ID: "", Label: "Default"}}},
 	}
+	dirs, workspaceGroups := s.sessions.discoverWorkspaces()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"harnesses": harnesses,
-		"roots":     s.sessions.roots(),
-		"dirs":      s.sessions.discoverDirs(),
+		"harnesses":        harnesses,
+		"roots":            s.sessions.roots(),
+		"dirs":             dirs,
+		"workspace_groups": workspaceGroups,
 	})
 }
 

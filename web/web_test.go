@@ -574,6 +574,137 @@ sleep 30
 	}
 }
 
+func TestDiscoverWorkspacesAndMetaGroups(t *testing.T) {
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	docsDir := filepath.Join(tmp, "docs")
+	reposDir := filepath.Join(docsDir, "repos")
+	dupA := filepath.Join(tmp, "alpha", "projects")
+	dupB := filepath.Join(tmp, "beta", "projects")
+
+	for _, d := range []string{
+		filepath.Join(reposDir, "api"),
+		filepath.Join(reposDir, "api-wt-fix"),
+		filepath.Join(reposDir, ".hidden"),
+		filepath.Join(reposDir, "old.bak"),
+		filepath.Join(reposDir, "api.bak-20260101"),
+		filepath.Join(docsDir, "notes"),
+		filepath.Join(dupA, "one"),
+		filepath.Join(dupB, "two"),
+	} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	tokFile := filepath.Join(tmp, "web.token")
+	tok, _, err := loadOrCreateToken(tokFile, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth, err := newTokenAuth(tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions, err := newSessionStore(dataDir, []string{docsDir, reposDir, dupA, dupB})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uploads, err := newUploadStore(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &server{
+		auth:     auth,
+		sessions: sessions,
+		uploads:  uploads,
+		runs:     newRunManager(),
+		agyBin:   "nonexistent-agy",
+		codexBin: "nonexistent-codex",
+	}
+	ts := httptest.NewServer(srv.handler())
+	t.Cleanup(ts.Close)
+
+	req, _ := http.NewRequest("GET", ts.URL+"/api/meta", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("meta status=%d want 200", res.StatusCode)
+	}
+
+	var payload struct {
+		Dirs            []string         `json:"dirs"`
+		WorkspaceGroups []WorkspaceGroup `json:"workspace_groups"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&payload); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify dirs are unique and skip hidden/bak clutter.
+	seenDirs := make(map[string]int)
+	for _, d := range payload.Dirs {
+		seenDirs[d]++
+		if seenDirs[d] > 1 {
+			t.Fatalf("duplicate dir in meta.dirs: %s", d)
+		}
+		base := filepath.Base(d)
+		if strings.HasPrefix(base, ".") || strings.Contains(base, ".bak") {
+			t.Fatalf("clutter dir leaked into meta.dirs: %s", d)
+		}
+	}
+
+	// Ensure overlapping child root is present once in groups and owned by its specific group.
+	canon := func(p string) string {
+		r, err := filepath.EvalSymlinks(p)
+		if err != nil {
+			return p
+		}
+		return r
+	}
+	groupByLabel := make(map[string]WorkspaceGroup)
+	pathCount := make(map[string]int)
+	for _, g := range payload.WorkspaceGroups {
+		if _, exists := groupByLabel[g.Label]; exists {
+			t.Fatalf("duplicate group label: %s", g.Label)
+		}
+		groupByLabel[g.Label] = g
+		for _, it := range g.Items {
+			pathCount[it.Path]++
+		}
+	}
+	if pathCount[canon(reposDir)] != 1 {
+		t.Fatalf("overlapping root count=%d want 1", pathCount[canon(reposDir)])
+	}
+	if pathCount[canon(filepath.Join(reposDir, "api"))] != 1 {
+		t.Fatalf("api dir count=%d want 1", pathCount[canon(filepath.Join(reposDir, "api"))])
+	}
+	if pathCount[canon(filepath.Join(reposDir, "api-wt-fix"))] != 1 {
+		t.Fatalf("worktree dir should remain selectable")
+	}
+	if len(payload.Dirs) != len(pathCount) {
+		t.Fatalf("dirs len=%d != grouped item count=%d", len(payload.Dirs), len(pathCount))
+	}
+	if _, ok := groupByLabel["alpha/projects"]; !ok {
+		t.Fatalf("expected disambiguated group alpha/projects, got %v", groupByLabel)
+	}
+	if _, ok := groupByLabel["beta/projects"]; !ok {
+		t.Fatalf("expected disambiguated group beta/projects, got %v", groupByLabel)
+	}
+	reposGroup, ok := groupByLabel["repos"]
+	if !ok {
+		t.Fatalf("expected repos group, got %v", groupByLabel)
+	}
+	// Root item should sit after child repos and carry IsRoot=true.
+	last := reposGroup.Items[len(reposGroup.Items)-1]
+	if last.Path != canon(reposDir) || !last.IsRoot {
+		t.Fatalf("expected root item last with is_root=true, got %+v", last)
+	}
+}
+
 func mustReadFile(t *testing.T, p string) string {
 	t.Helper()
 	b, err := os.ReadFile(p)

@@ -176,36 +176,154 @@ func pathWithin(target, root string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-func (s *SessionStore) discoverDirs() []string {
+// WorkspaceItem describes a single selectable workspace directory.
+type WorkspaceItem struct {
+	Name   string `json:"name"`
+	Path   string `json:"path"`
+	Group  string `json:"group"`
+	IsRoot bool   `json:"is_root,omitempty"`
+}
+
+// WorkspaceGroup clusters selectable workspaces under one configured root.
+type WorkspaceGroup struct {
+	Label string          `json:"label"`
+	Root  string          `json:"root"`
+	Items []WorkspaceItem `json:"items"`
+}
+
+const maxDiscoveredWorkspaces = 500
+
+func isClutterDirName(name string) bool {
+	if name == "" || strings.HasPrefix(name, ".") {
+		return true
+	}
+	lower := strings.ToLower(name)
+	return strings.HasSuffix(lower, ".bak") || strings.Contains(lower, ".bak-")
+}
+
+func workspaceGroupLabels(roots []string) map[string]string {
+	baseCounts := make(map[string]int, len(roots))
+	for _, r := range roots {
+		base := filepath.Base(r)
+		baseCounts[base]++
+	}
+	labels := make(map[string]string, len(roots))
+	labelCounts := make(map[string]int, len(roots))
+	for _, r := range roots {
+		base := filepath.Base(r)
+		lbl := base
+		if baseCounts[base] > 1 {
+			parent := filepath.Base(filepath.Dir(r))
+			if parent != "" && parent != "." && parent != string(filepath.Separator) {
+				lbl = parent + "/" + base
+			}
+		}
+		labels[r] = lbl
+		labelCounts[lbl]++
+	}
+	for _, r := range roots {
+		if labelCounts[labels[r]] > 1 {
+			labels[r] = r
+		}
+	}
+	return labels
+}
+
+func (s *SessionStore) discoverWorkspaces() ([]string, []WorkspaceGroup) {
+	roots := s.roots()
+	if len(roots) == 0 {
+		return []string{}, []WorkspaceGroup{}
+	}
+	// Visit most-specific (longest) roots first so an overlapping child root
+	// owns itself and is never duplicated as a child of a parent root.
+	ordered := make([]string, len(roots))
+	copy(ordered, roots)
+	sort.Slice(ordered, func(i, j int) bool {
+		if len(ordered[i]) != len(ordered[j]) {
+			return len(ordered[i]) > len(ordered[j])
+		}
+		return ordered[i] < ordered[j]
+	})
+
+	labels := workspaceGroupLabels(ordered)
 	seen := make(map[string]bool)
-	var dirs []string
-	add := func(p string) {
-		if !seen[p] {
-			seen[p] = true
-			dirs = append(dirs, p)
+	groups := make([]WorkspaceGroup, 0, len(ordered))
+	dirs := make([]string, 0)
+
+	for _, root := range ordered {
+		if len(dirs) >= maxDiscoveredWorkspaces {
+			break
 		}
-	}
-	for _, root := range s.allowedRoot {
-		add(root)
+		label := labels[root]
+		items := make([]WorkspaceItem, 0)
+
 		entries, err := os.ReadDir(root)
-		if err != nil {
-			continue
+		if err == nil {
+			for _, e := range entries {
+				if len(dirs) >= maxDiscoveredWorkspaces {
+					break
+				}
+				if !e.IsDir() || isClutterDirName(e.Name()) {
+					continue
+				}
+				full := filepath.Join(root, e.Name())
+				resolved, err := filepath.EvalSymlinks(full)
+				if err != nil || !pathWithin(resolved, root) || seen[resolved] {
+					continue
+				}
+				seen[resolved] = true
+				dirs = append(dirs, resolved)
+				items = append(items, WorkspaceItem{
+					Name:  e.Name(),
+					Path:  resolved,
+					Group: label,
+				})
+			}
 		}
-		for _, e := range entries {
-			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
-				continue
+
+		sort.Slice(items, func(i, j int) bool {
+			li := strings.ToLower(items[i].Name)
+			lj := strings.ToLower(items[j].Name)
+			if li != lj {
+				return li < lj
 			}
-			full := filepath.Join(root, e.Name())
-			if resolved, err := filepath.EvalSymlinks(full); err == nil && pathWithin(resolved, root) {
-				add(resolved)
-			}
-			if len(dirs) >= 200 {
-				sort.Strings(dirs)
-				return dirs
-			}
+			return items[i].Path < items[j].Path
+		})
+
+		if !seen[root] && len(dirs) < maxDiscoveredWorkspaces {
+			seen[root] = true
+			dirs = append(dirs, root)
+			items = append(items, WorkspaceItem{
+				Name:   filepath.Base(root),
+				Path:   root,
+				Group:  label,
+				IsRoot: true,
+			})
+		}
+
+		if len(items) > 0 {
+			groups = append(groups, WorkspaceGroup{
+				Label: label,
+				Root:  root,
+				Items: items,
+			})
 		}
 	}
+
+	sort.Slice(groups, func(i, j int) bool {
+		li := strings.ToLower(groups[i].Label)
+		lj := strings.ToLower(groups[j].Label)
+		if li != lj {
+			return li < lj
+		}
+		return groups[i].Root < groups[j].Root
+	})
 	sort.Strings(dirs)
+	return dirs, groups
+}
+
+func (s *SessionStore) discoverDirs() []string {
+	dirs, _ := s.discoverWorkspaces()
 	return dirs
 }
 

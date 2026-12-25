@@ -116,10 +116,30 @@
         <div id="harness-options" class="segmented" role="radiogroup" aria-label="Agent harness"></div>
       </div>
 
-      <label class="field">
-        <span class="field-label">Workspace folder</span>
-        <select id="new-cwd-select" class="input"></select>
-      </label>
+      <div class="field">
+        <label class="field-label" for="new-cwd-search">Workspace folder</label>
+        <div class="cwd-picker">
+          <input id="new-cwd-input" type="hidden" value="">
+          <input
+            id="new-cwd-search"
+            class="input cwd-search-input"
+            type="search"
+            autocomplete="off"
+            autocapitalize="none"
+            spellcheck="false"
+            placeholder="Search repos or folders (e.g. api, docs)..."
+            role="combobox"
+            aria-expanded="true"
+            aria-controls="new-cwd-list"
+            aria-autocomplete="list"
+          >
+          <div id="new-cwd-selected" class="cwd-selected" aria-live="polite" hidden>
+            <span id="new-cwd-selected-name" class="cwd-selected-name"></span>
+            <span id="new-cwd-selected-path" class="cwd-selected-path"></span>
+          </div>
+          <div id="new-cwd-list" class="cwd-list" role="listbox" aria-label="Workspace folders"></div>
+        </div>
+      </div>
 
       <label class="field">
         <span class="field-label">Model</span>
