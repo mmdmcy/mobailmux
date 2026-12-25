@@ -1466,7 +1466,7 @@ def agy_tooltext:
   (.args | unquote) as $a
   | if ($a | type) == "object" then
       (($a.CommandLine // $a.Path // $a.path // $a.url // $a.query)
-       | if . != null then unquote else $a end)
+       | if . != null then unquote else ($a | with_entries(.value |= unquote)) end)
     else $a end
   | tostring;
 def entries:

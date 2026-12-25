@@ -1134,6 +1134,7 @@ class MbxAgentsTmuxTest(unittest.TestCase):
                  "content": "", "thinking": "hidden",
                  "tool_calls": [
                      {"name": "read_file", "args": {"Path": json.dumps(str(self.project / "README.md"))}},
+                     {"name": "invoke_subagent", "args": {"Model": '"inherit"', "Role": '"Verifier"'}},
                      {"name": "run_command", "args": json.dumps({"CommandLine": "git status\ngit diff"})},
                  ]},
                 {"step_index": 2, "type": "USER_INPUT", "created_at": t,
@@ -1222,6 +1223,7 @@ class MbxAgentsTmuxTest(unittest.TestCase):
             [
                 ("user", "prompt", "inspect the router"),
                 ("agy", "tool", str(self.project / "README.md")),
+                ("agy", "tool", '{"Model":"inherit","Role":"Verifier"}'),
                 ("agy", "tool", "git status\ngit diff"),
                 ("user", "prompt", "summarize findings"),
                 ("agy", "text", "Router is healthy.\nNo drops."),
@@ -1229,6 +1231,12 @@ class MbxAgentsTmuxTest(unittest.TestCase):
         )
         self.assertNotIn("USER_REQUEST", log_json.stdout)
         self.assertNotIn("hidden", log_json.stdout)
+        self.assertNotIn('\\"inherit\\"', log["entries"][2]["text"])
+
+        log_text_all = self.mbx("log", "d")
+        self.assertEqual(log_text_all.returncode, 0, log_text_all.stderr)
+        self.assertIn('agy: → invoke_subagent: {"Model":"inherit","Role":"Verifier"}', log_text_all.stdout)
+        self.assertNotIn('\\"inherit\\"', log_text_all.stdout)
 
         log_text = self.mbx("log", "d", "-n", "3")
         self.assertEqual(log_text.returncode, 0, log_text.stderr)
