@@ -45,6 +45,7 @@ type ActiveRun struct {
 	mu      sync.Mutex
 	cmd     *exec.Cmd
 	cancel  context.CancelFunc
+	pid     int
 	pgid    int
 	killed  bool
 	done    chan struct{}
@@ -138,11 +139,32 @@ func (r *ActiveRun) emit(ev StreamEvent) {
 	}
 }
 
+func (m *RunManager) activePIDs() map[int]bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.runs) == 0 {
+		return nil
+	}
+	out := make(map[int]bool, len(m.runs)*2)
+	for _, run := range m.runs {
+		run.mu.Lock()
+		if run.pid > 0 {
+			out[run.pid] = true
+		}
+		if run.pgid > 0 {
+			out[run.pgid] = true
+		}
+		run.mu.Unlock()
+	}
+	return out
+}
+
 func (r *ActiveRun) setProcess(cmd *exec.Cmd) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.cmd = cmd
 	if cmd.Process != nil {
+		r.pid = cmd.Process.Pid
 		if pgid, err := syscall.Getpgid(cmd.Process.Pid); err == nil {
 			r.pgid = pgid
 		} else {
@@ -505,6 +527,13 @@ func (u *agyUsage) toUsage() *Usage {
 	}
 }
 
+// isNonFatalCodexNotice identifies informational resume notices that codex
+// emits on an error item/event even though the turn succeeds normally.
+func isNonFatalCodexNotice(msg string) bool {
+	m := strings.TrimSpace(msg)
+	return strings.HasPrefix(m, "This session was recorded with model ") && strings.Contains(m, "is resuming with")
+}
+
 // parseCodexLine parses verified `codex exec --json` NDJSON lines.
 func parseCodexLine(line string) []StreamEvent {
 	var env struct {
@@ -622,7 +651,7 @@ func parseCodexLine(line string) []StreamEvent {
 			if msg == "" {
 				msg = it.Text
 			}
-			if msg != "" {
+			if msg != "" && !isNonFatalCodexNotice(msg) {
 				out = append(out, StreamEvent{Type: "error", Error: msg})
 			}
 		}
@@ -653,7 +682,7 @@ func parseCodexLine(line string) []StreamEvent {
 		if msg == "" {
 			msg = env.Error.Message
 		}
-		if msg != "" {
+		if msg != "" && !isNonFatalCodexNotice(msg) {
 			out = append(out, StreamEvent{Type: "error", Error: msg})
 		}
 	}

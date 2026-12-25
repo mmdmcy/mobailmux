@@ -100,12 +100,22 @@ func (s *server) enrichManagedAgyTitle(sess *Session, svcTitles map[string]agySe
 	}
 }
 
-func (s *server) markSessionPresence(sess *Session) {
+func (s *server) currentProcLocks() map[string]bool {
+	ignore := s.runs.activePIDs()
+	if ignore == nil {
+		ignore = map[int]bool{os.Getpid(): true}
+	} else {
+		ignore[os.Getpid()] = true
+	}
+	return readProcLocks(ignore)
+}
+
+func (s *server) markSessionPresence(sess *Session, procLocks map[string]bool) {
 	if sess == nil {
 		return
 	}
 	if sess.Harness == "agy" && sess.ExternalID != "" && !sess.Active {
-		sess.OpenInTerminal = isAgySessionLockedInBase(s.agyBaseDir(), sess.ExternalID)
+		sess.OpenInTerminal = isAgySessionLockedInBaseWithLocks(s.agyBaseDir(), sess.ExternalID, procLocks)
 	} else {
 		sess.OpenInTerminal = false
 	}
@@ -347,11 +357,12 @@ func (s *server) handleMeta(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	svcTitles := s.agyServiceTitles(r.Context())
+	procLocks := s.currentProcLocks()
 	managed := s.sessions.list()
 	seenAgy := make(map[string]bool)
 	for _, sess := range managed {
 		sess.Active = s.runs.isActive(sess.ID)
-		s.markSessionPresence(sess)
+		s.markSessionPresence(sess, procLocks)
 		s.enrichManagedAgyTitle(sess, svcTitles)
 		if sess.Harness == "agy" && sess.ExternalID != "" {
 			seenAgy[sess.ExternalID] = true
@@ -364,7 +375,7 @@ func (s *server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		cp := dbSess
-		s.markSessionPresence(&cp)
+		s.markSessionPresence(&cp, procLocks)
 		out = append(out, &cp)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": out})
@@ -460,7 +471,7 @@ func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 
 	if sess, ok := s.sessions.get(id); ok {
 		sess.Active = s.runs.isActive(sess.ID)
-		s.markSessionPresence(sess)
+		s.markSessionPresence(sess, s.currentProcLocks())
 		s.enrichManagedAgyTitle(sess, s.agyServiceTitles(r.Context()))
 		win, err := s.loadSessionWindow(sess, limit, hasBefore, before)
 		if err != nil {
@@ -476,7 +487,7 @@ func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		svcTitles := s.agyServiceTitles(r.Context())
 		if existing, ok := s.sessions.findByExternalID("agy", extID); ok {
 			existing.Active = s.runs.isActive(existing.ID)
-			s.markSessionPresence(existing)
+			s.markSessionPresence(existing, s.currentProcLocks())
 			s.enrichManagedAgyTitle(existing, svcTitles)
 			win, err := s.loadSessionWindow(existing, limit, hasBefore, before)
 			if err != nil {
@@ -518,7 +529,7 @@ func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 				UpdatedAt:  ts,
 			}
 		}
-		s.markSessionPresence(&meta)
+		s.markSessionPresence(&meta, s.currentProcLocks())
 		writeSessionWindow(w, meta, false, win)
 		return
 	}

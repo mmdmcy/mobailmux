@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -293,33 +294,111 @@ func agyBaseDir() string {
 	return filepath.Join(home, ".gemini", "antigravity-cli")
 }
 
+func linuxDevMajor(dev uint64) uint64 {
+	return ((dev >> 8) & 0xfff) | ((dev >> 32) &^ 0xfff)
+}
+
+func linuxDevMinor(dev uint64) uint64 {
+	return (dev & 0xff) | ((dev >> 12) &^ 0xff)
+}
+
+func devInodeKey(dev, ino uint64) string {
+	return fmt.Sprintf("%02x:%02x:%d", linuxDevMajor(dev), linuxDevMinor(dev), ino)
+}
+
+// parseProcLocks parses Linux /proc/locks content and returns a set of
+// "MM:mm:inode" keys currently locked by any PID not in ignorePIDs.
+func parseProcLocks(raw []byte, ignorePIDs map[int]bool) map[string]bool {
+	var out map[string]bool
+	scanner := bufio.NewScanner(bytes.NewReader(raw))
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		// Format: "88: POSIX ADVISORY READ 3445297 08:02:9994201 1073741826 1073742335"
+		if len(fields) < 6 {
+			continue
+		}
+		pid, err := strconv.Atoi(fields[4])
+		if err != nil || pid <= 0 {
+			continue
+		}
+		if ignorePIDs[pid] {
+			continue
+		}
+		inodeSpec := fields[5]
+		if strings.Count(inodeSpec, ":") != 2 {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]bool)
+		}
+		out[inodeSpec] = true
+	}
+	return out
+}
+
+func readProcLocks(ignorePIDs map[int]bool) map[string]bool {
+	raw, err := os.ReadFile("/proc/locks")
+	if err != nil {
+		return nil
+	}
+	return parseProcLocks(raw, ignorePIDs)
+}
+
+func isAgyDBLockedInProcLocks(base, externalID string, lockedInodes map[string]bool) bool {
+	if base == "" || len(lockedInodes) == 0 || !safeIDRe.MatchString(externalID) || strings.Contains(externalID, "..") {
+		return false
+	}
+	convDir := filepath.Join(base, "conversations")
+	dbPath := filepath.Join(convDir, externalID+".db")
+	if !pathWithin(dbPath, convDir) {
+		return false
+	}
+	info, err := os.Stat(dbPath)
+	if err != nil {
+		return false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st == nil {
+		return false
+	}
+	return lockedInodes[devInodeKey(uint64(st.Dev), uint64(st.Ino))]
+}
+
 // isAgySessionLocked reports whether a live CLI process currently holds an
-// exclusive advisory flock on the agy presence lock file for externalID.
+// exclusive advisory flock on presence/<id>.lock or a POSIX advisory lock on
+// conversations/<id>.db in /proc/locks.
 func isAgySessionLocked(externalID string) bool {
 	return isAgySessionLockedInBase(agyBaseDir(), externalID)
 }
 
 func isAgySessionLockedInBase(base, externalID string) bool {
+	return isAgySessionLockedInBaseWithLocks(base, externalID, nil)
+}
+
+func isAgySessionLockedInBaseWithLocks(base, externalID string, procLocks map[string]bool) bool {
 	if base == "" || !safeIDRe.MatchString(externalID) || strings.Contains(externalID, "..") {
 		return false
 	}
 	presenceDir := filepath.Join(base, "presence")
 	lockPath := filepath.Join(presenceDir, externalID+".lock")
-	if !pathWithin(lockPath, presenceDir) {
-		return false
+	if pathWithin(lockPath, presenceDir) {
+		if f, err := os.Open(lockPath); err == nil {
+			err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+			if err != nil {
+				_ = f.Close()
+				if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+					return true
+				}
+			} else {
+				_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+				_ = f.Close()
+			}
+		}
 	}
-	f, err := os.Open(lockPath)
-	if err != nil {
-		return false
+	if procLocks == nil {
+		procLocks = readProcLocks(map[int]bool{os.Getpid(): true})
 	}
-	defer f.Close()
-
-	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-	if err != nil {
-		return errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)
-	}
-	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-	return false
+	return isAgyDBLockedInProcLocks(base, externalID, procLocks)
 }
 
 // listAgySummaries performs an optional read-only query of agy's summaries DB.

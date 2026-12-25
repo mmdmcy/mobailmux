@@ -567,7 +567,13 @@ func (s *SessionStore) delete(id string) error {
 		return os.ErrNotExist
 	}
 	delete(s.sessions, id)
-	return s.saveLocked()
+	if err := s.saveLocked(); err != nil {
+		return err
+	}
+	if histPath, err := s.historyPath(id); err == nil {
+		_ = os.Remove(histPath)
+	}
+	return nil
 }
 
 func (s *SessionStore) appendMessage(sessionID string, msg Message) error {

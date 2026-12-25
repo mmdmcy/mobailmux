@@ -987,7 +987,7 @@ func TestIsAgySessionLockedAndPresenceAPI(t *testing.T) {
 func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 	checks := map[string][]string{
 		"static/sw.js": {
-			"mbx-web-shell-v6",
+			"mbx-web-shell-v7",
 			"Response.error()",
 		},
 		"static/style.css": {
@@ -1010,6 +1010,7 @@ func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 			"id=\"codex-controls\"",
 			"id=\"new-effort-field\"",
 			"id=\"effort-options\"",
+			"placeholder=\"Message...\"",
 		},
 		"static/app.js": {
 			"visualViewport",
@@ -1533,6 +1534,104 @@ func TestTranscriptWindowPaginationAndSpanIndex(t *testing.T) {
 	cxCode, cxBody := getJSON("/api/sessions/" + codexSess.ID + "?limit=5")
 	if cxCode != http.StatusOK || int(cxBody["total_messages"].(float64)) != 12 || len(cxBody["messages"].([]any)) != 5 || cxBody["has_more"] != true || int(cxBody["next_before"].(float64)) != 7 {
 		t.Fatalf("codex history window mismatch: code=%d body=%+v", cxCode, cxBody)
+	}
+}
+
+func TestProcLocksAgyDBDetection(t *testing.T) {
+	base := t.TempDir()
+	convDir := filepath.Join(base, "conversations")
+	if err := os.MkdirAll(convDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lockedDB := filepath.Join(convDir, "live-db-1.db")
+	closedDB := filepath.Join(convDir, "closed-db-2.db")
+	if err := os.WriteFile(lockedDB, []byte("sqlite"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(closedDB, []byte("sqlite"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(lockedDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st == nil {
+		t.Skip("syscall.Stat_t unavailable on this platform")
+	}
+	key := devInodeKey(uint64(st.Dev), uint64(st.Ino))
+
+	rawLocks := []byte(
+		"1: POSIX  ADVISORY  READ 424242 " + key + " 1073741826 1073742335\n" +
+			"2: POSIX  ADVISORY  WRITE 999999 08:02:12345 0 EOF\n",
+	)
+
+	// Held by external PID 424242 -> detected as locked.
+	locks := parseProcLocks(rawLocks, map[int]bool{os.Getpid(): true})
+	if !isAgySessionLockedInBaseWithLocks(base, "live-db-1", locks) {
+		t.Fatalf("expected live-db-1 locked via /proc/locks key %s", key)
+	}
+	if isAgySessionLockedInBaseWithLocks(base, "closed-db-2", locks) {
+		t.Fatal("closed-db-2 must not report locked")
+	}
+	if isAgySessionLockedInBaseWithLocks(base, "../escape", locks) {
+		t.Fatal("invalid traversal id must not report locked")
+	}
+
+	// Held only by an ignored PID (e.g. mbx-web's own runner child) -> NOT locked in terminal.
+	ignoredLocks := parseProcLocks(rawLocks, map[int]bool{os.Getpid(): true, 424242: true})
+	if isAgySessionLockedInBaseWithLocks(base, "live-db-1", ignoredLocks) {
+		t.Fatal("lock held only by ignored PID must not report open in terminal")
+	}
+}
+
+func TestCodexResumeModelSwitchNoticeIgnored(t *testing.T) {
+	noticeItem := `{"type":"item.completed","item":{"id":"e1","type":"error","message":"This session was recorded with model ` + "`gpt-6-luna`" + ` but is resuming with ` + "`gpt-6.1-terra`" + `. Consider switching back to ` + "`gpt-6-luna`" + ` as it may affect Codex performance."}}`
+	if evs := parseCodexLine(noticeItem); len(evs) != 0 {
+		t.Fatalf("expected non-fatal codex model-switch notice to be ignored, got %+v", evs)
+	}
+
+	noticeTop := `{"type":"error","message":"This session was recorded with model ` + "`gpt-6-luna`" + ` but is resuming with ` + "`gpt-6.1-terra`" + `."}`
+	if evs := parseCodexLine(noticeTop); len(evs) != 0 {
+		t.Fatalf("expected top-level non-fatal codex notice to be ignored, got %+v", evs)
+	}
+
+	realErr := `{"type":"item.completed","item":{"id":"e2","type":"error","message":"authentication failed"}}`
+	evs := parseCodexLine(realErr)
+	if len(evs) != 1 || evs[0].Type != "error" || evs[0].Error != "authentication failed" {
+		t.Fatalf("expected real codex error to surface, got %+v", evs)
+	}
+}
+
+func TestDeleteSessionRemovesHistoryFile(t *testing.T) {
+	srv, ts, tok, rootDir, _ := newTestServer(t, "nonexistent-agy", "nonexistent-codex")
+	sess, err := srv.sessions.create("codex", rootDir, "", "", "Temp chat", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.sessions.appendMessage(sess.ID, Message{Role: "user", Text: "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	histPath, err := srv.sessions.historyPath(sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(histPath); err != nil {
+		t.Fatalf("expected history file to exist before delete: %v", err)
+	}
+
+	req, _ := http.NewRequest("DELETE", ts.URL+"/api/sessions/"+sess.ID, nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE got status %d want 200", res.StatusCode)
+	}
+	if _, err := os.Stat(histPath); !os.IsNotExist(err) {
+		t.Fatalf("expected history file %s to be deleted, stat err=%v", histPath, err)
 	}
 }
 
