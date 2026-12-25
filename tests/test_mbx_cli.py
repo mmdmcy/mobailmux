@@ -79,7 +79,8 @@ case "${1:-}" in
     directory="$(session_dir "$target")"
     rm -rf -- "$directory"
     ;;
-  set-option|set-hook|bind-key|attach-session|switch-client|show-options|run-shell)
+  set-option|set-hook|bind-key|attach-session|switch-client|show-options|run-shell|source-file)
+    [[ "${1:-}" == source-file ]] && cat >/dev/null || true
     ;;
   *)
     printf 'unexpected tmux command: %s\n' "$*" >&2
@@ -696,6 +697,164 @@ class MbxUiTmuxTest(unittest.TestCase):
                 self.inner, "display-message", "-p", "-t", "mbx-b:0.0", "#{pane_in_mode}"
             ).stdout.strip() == "0"
         )
+
+    def test_scroll_type_exits_copy_mode_and_forwards_keys(self) -> None:
+        out = Path(self.outer) / "typed.bin"
+        self.tmux(
+            self.inner, "new-session", "-d", "-s", "mbx-a", "-x", "100", "-y", "24",
+            f"bash -c 'for i in $(seq 1 80); do echo line-$i; done; stty -echo -icanon min 1 time 0; exec cat >> {out}'",
+        )
+        command = f"env -u TMUX TMUX_TMPDIR={self.inner} {MBX} ui; sleep 600"
+        self.tmux(
+            self.outer, "new-session", "-d", "-s", "harness",
+            "-x", "120", "-y", "24", command,
+        )
+        self.wait_for(lambda: self.viewed_sessions() == ["mbx-a"])
+        self.wait_for(lambda: "↑ scroll" in self.screen())
+        # Low escape-time and raised history-limit are applied to the server.
+        self.assertEqual(
+            self.tmux(self.inner, "show-options", "-sv", "escape-time").stdout.strip(), "10"
+        )
+        self.assertGreaterEqual(
+            int(self.tmux(self.inner, "show-options", "-gv", "history-limit").stdout.strip()),
+            10000,
+        )
+
+        # Wait until cat is listening on stdin.
+        self.wait_for(lambda: "line-80" in self.tmux(
+            self.inner, "capture-pane", "-p", "-t", "mbx-a:0.0"
+        ).stdout)
+        time.sleep(0.2)
+
+        def in_mode(target: str) -> str:
+            return self.tmux(
+                self.inner, "display-message", "-p", "-t", target, "#{pane_in_mode}"
+            ).stdout.strip()
+
+        def read_after(offset: int) -> bytes:
+            if not out.exists():
+                return b""
+            return out.read_bytes()[offset:]
+
+        # Wheel up over the view pane enters copy-mode; wheel up over sidebar does not.
+        self.tmux(self.outer, "send-keys", "-t", "harness", "-l", "\x1b[<64;40;10M")
+        self.wait_for(lambda: in_mode("mbx-a:0.0") == "1")
+        sidebar = self.ui_option("@mbx_sidebar_pane")
+        self.tmux(self.outer, "send-keys", "-t", "harness", "-l", "\x1b[<64;5;5M")
+        time.sleep(0.15)
+        self.assertEqual(in_mode(sidebar), "0")
+
+        # Escape exits copy-mode promptly (nested escape-time=10 instead of 2x500ms).
+        t0 = time.monotonic()
+        self.tmux(self.outer, "send-keys", "-t", "harness", "Escape")
+        self.wait_for(lambda: in_mode("mbx-a:0.0") == "0", timeout=2.0)
+        elapsed_ms = (time.monotonic() - t0) * 1000
+        self.assertLess(elapsed_ms, 500, f"Escape took {elapsed_ms:.0f} ms")
+
+        # Typing printable characters (including former copy-mode traps g, q, f,
+        # t, Space, quotes, #, $, \) exits copy-mode and forwards the character.
+        for code in range(0x20, 0x7f):
+            ch = chr(code)
+            self.tmux(self.inner, "copy-mode", "-e", "-t", "mbx-a:0.0")
+            before = out.stat().st_size if out.exists() else 0
+            if ch == ";":
+                self.tmux(self.outer, "send-keys", "-t", "harness", "-H", "3b")
+            else:
+                self.tmux(self.outer, "send-keys", "-t", "harness", "-l", ch)
+            self.wait_for(lambda: in_mode("mbx-a:0.0") == "0" and read_after(before) == ch.encode(), timeout=2.0)
+
+        # Special keys BSpace, Enter, Tab also exit copy-mode and pass through.
+        for key, expected in (("BSpace", (b"\x7f", b"\x08")), ("Enter", (b"\r", b"\n")), ("Tab", (b"\t",))):
+            self.tmux(self.inner, "copy-mode", "-e", "-t", "mbx-a:0.0")
+            before = out.stat().st_size if out.exists() else 0
+            self.tmux(self.outer, "send-keys", "-t", "harness", key)
+            self.wait_for(lambda: in_mode("mbx-a:0.0") == "0" and read_after(before) in expected, timeout=2.0)
+
+        # copy-mode-vi Escape is rebound to cancel instead of clear-selection.
+        vi_esc = [
+            line for line in self.tmux(self.inner, "list-keys", "-T", "copy-mode-vi").stdout.splitlines()
+            if " Escape " in line
+        ]
+        self.assertTrue(any("cancel" in line for line in vi_esc), vi_esc)
+
+    def test_scroll_split_allows_scrolling_while_typing(self) -> None:
+        out = Path(self.outer) / "split-typed.bin"
+        self.tmux(
+            self.inner, "new-session", "-d", "-s", "mbx-a", "-x", "100", "-y", "24",
+            f"bash -c 'for i in $(seq 1 80); do echo convo-$i; done; stty -echo -icanon min 1 time 0; exec cat >> {out}'",
+        )
+        command = f"env -u TMUX TMUX_TMPDIR={self.inner} {MBX} ui; sleep 600"
+        self.tmux(
+            self.outer, "new-session", "-d", "-s", "harness",
+            "-x", "120", "-y", "30", command,
+        )
+        self.wait_for(lambda: self.viewed_sessions() == ["mbx-a"])
+        self.wait_for(lambda: "↑ scroll" in self.screen())
+        self.wait_for(lambda: "convo-80" in self.tmux(
+            self.inner, "capture-pane", "-p", "-t", "mbx-a:0.0"
+        ).stdout)
+
+        # Open the read-only scrollback split by tapping "↑ scroll".
+        rows = self.ui_option("@mbx_rows")
+        self.tap(rows.index("S") + 1)
+        self.wait_for(lambda: self.ui_option("@mbx_scroll_pane") != "")
+        scroll_pane = self.ui_option("@mbx_scroll_pane")
+        view_pane = self.ui_option("@mbx_view_pane")
+        self.wait_for(lambda: "× scroll" in self.screen())
+
+        # The slot session itself stays a single pane (other devices unaffected).
+        self.assertEqual(
+            len(self.tmux(self.inner, "list-panes", "-t", "mbx-a").stdout.splitlines()), 1
+        )
+        # Focus stays in the live view pane.
+        self.assertEqual(
+            self.tmux(self.inner, "display-message", "-p", "-t", view_pane, "#{pane_active}").stdout.strip(),
+            "1",
+        )
+
+        # Wheel up in the top scroll pane scrolls it without stealing focus.
+        self.tmux(self.outer, "send-keys", "-t", "harness", "-l", "\x1b[<64;40;3M")
+        self.wait_for(lambda: int(
+            self.tmux(self.inner, "display-message", "-p", "-t", scroll_pane, "#{scroll_position}").stdout.strip() or "0"
+        ) > 0)
+        self.assertEqual(
+            self.tmux(self.inner, "display-message", "-p", "-t", view_pane, "#{pane_active}").stdout.strip(),
+            "1",
+        )
+
+        # Typing lands in the live slot while the scroll split stays scrolled up.
+        self.tmux(self.outer, "send-keys", "-t", "harness", "-l", "reading while typing")
+        self.wait_for(lambda: out.exists() and b"reading while typing" in out.read_bytes())
+        self.assertGreater(
+            int(self.tmux(self.inner, "display-message", "-p", "-t", scroll_pane, "#{scroll_position}").stdout.strip() or "0"),
+            0,
+        )
+
+        # Resizing wider keeps the scroll split intact (no 3-column scramble).
+        self.tmux(self.outer, "resize-window", "-t", "harness", "-x", "180", "-y", "40")
+        self.wait_for(lambda: self.tmux(
+            self.inner, "display-message", "-p", "-t", view_pane, "#{pane_width}"
+        ).stdout.strip() == "163")
+        self.assertEqual(self.ui_option("@mbx_scroll_pane"), scroll_pane)
+        self.assertEqual(
+            self.tmux(self.inner, "display-message", "-p", "-t", scroll_pane, "#{pane_width}").stdout.strip(),
+            "163",
+        )
+
+        # Shrinking to narrow tab layout closes the scroll split cleanly.
+        self.tmux(self.outer, "resize-window", "-t", "harness", "-x", "50", "-y", "24")
+        self.wait_for(lambda: self.ui_option("@mbx_layout") == "top")
+        self.wait_for(lambda: self.ui_option("@mbx_scroll_pane") == "")
+
+        # Back to wide layout: toggle open and closed via sidebar tap.
+        self.tmux(self.outer, "resize-window", "-t", "harness", "-x", "120", "-y", "30")
+        self.wait_for(lambda: "↑ scroll" in self.screen())
+        rows = self.ui_option("@mbx_rows")
+        self.tap(rows.index("S") + 1)
+        self.wait_for(lambda: self.ui_option("@mbx_scroll_pane") != "")
+        self.tap(rows.index("S") + 1)
+        self.wait_for(lambda: self.ui_option("@mbx_scroll_pane") == "")
+        self.wait_for(lambda: "↑ scroll" in self.screen())
 
 
 

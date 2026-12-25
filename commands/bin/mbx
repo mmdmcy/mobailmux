@@ -128,6 +128,42 @@ enable_mouse() {
   local session="$1"
   tmux set-option -t "$session" mouse on
   enable_clipboard
+  tune_scroll_and_keys
+}
+
+# Reduce Escape delay for nested tmux (default 500ms applies per layer, so Esc
+# out of scrollback takes ~1s), keep generous scrollback history, and let
+# ordinary typing in emacs copy-mode return straight to the prompt instead of
+# firing tmux copy-mode commands such as goto-line (g) or jump prompts (f/t).
+# Ctrl-C, mouse drag/wheel, arrows, PageUp/PageDown, Home/End, Ctrl search/move
+# keys, and Esc stay intact. In vi copy-mode, only Esc is rebound to exit.
+tune_scroll_and_keys() {
+  local limit code hex ch key cfg=""
+  limit="$(tmux show-options -gv history-limit 2>/dev/null || true)"
+  cfg+=$'set-option -s escape-time 10\n'
+  if [[ "$limit" =~ ^[0-9]+$ ]] && (( limit < 10000 )); then
+    cfg+=$'set-option -g history-limit 10000\n'
+  fi
+  for (( code = 0x21; code <= 0x7e; code++ )); do
+    printf -v hex '%02x' "$code"
+    if (( code == 39 )); then
+      key='"'$'\'''"'
+    else
+      # shellcheck disable=SC2059
+      printf -v ch "\\x$hex"
+      key="'$ch'"
+    fi
+    cfg+="bind-key -T copy-mode $key copy-mode -q \\; send-keys -H $hex"$'\n'
+  done
+  cfg+=$'bind-key -T copy-mode Space copy-mode -q \\; send-keys -H 20\n'
+  cfg+=$'bind-key -T copy-mode BSpace copy-mode -q \\; send-keys BSpace\n'
+  cfg+=$'bind-key -T copy-mode Enter copy-mode -q \\; send-keys Enter\n'
+  cfg+=$'bind-key -T copy-mode Tab copy-mode -q \\; send-keys Tab\n'
+  # Keep focus in the live view pane when scrolling the read-only scroll split.
+  cfg+=$'bind-key -T copy-mode WheelUpPane if-shell -F -t = "#{==:#{@mbx_role},scroll}" "send-keys -X -N 5 scroll-up" "select-pane -t = ; send-keys -X -N 5 scroll-up"\n'
+  cfg+=$'bind-key -T copy-mode WheelDownPane if-shell -F -t = "#{==:#{@mbx_role},scroll}" "send-keys -X -N 5 scroll-down" "select-pane -t = ; send-keys -X -N 5 scroll-down"\n'
+  cfg+=$'bind-key -T copy-mode-vi Escape send-keys -X cancel\n'
+  tmux source-file - <<<"$cfg" >/dev/null 2>&1 || true
 }
 
 # The command that writes this device's system clipboard, if it has one.
@@ -380,6 +416,7 @@ config_apply() {
     [[ "$ui" == "$(ui_prefix)"* && -n "$(ui_get "$ui" @mbx_layout_choice)" ]] || continue
     tmux set-option -t "=$ui:" "$option" "$value"
     ui_layout "$ui"
+    ui_redraw "$ui"
     count=$(( count + 1 ))
   done < <(tmux list-sessions -F '#{session_name}' 2>/dev/null || true)
   printf '%s\n' "$count"
@@ -961,18 +998,37 @@ ui_get() {
 # (80), and runs again whenever the window is resized (a phone turned
 # sideways) or a setting changes.
 ui_layout() {
-  local ui="$1" sidebar layout cols below current
+  local ui="$1" sidebar layout cols below current target_dim actual_dim scroll_pane pane_h pane_w
   sidebar="$(ui_get "$ui" @mbx_sidebar_pane)"
   [[ -n "$sidebar" ]] || return 0
+  IFS=' ' read -r cols pane_w pane_h < <(tmux display-message -p -t "$sidebar" \
+    '#{window_width} #{pane_width} #{pane_height}' 2>/dev/null) || return 0
   layout="$(ui_get "$ui" @mbx_layout_choice)"
   if [[ "$layout" != side && "$layout" != top ]]; then
-    cols="$(tmux display-message -p -t "$sidebar" '#{window_width}' 2>/dev/null)" || return 0
     below="$(ui_get "$ui" @mbx_tabs_below)"
     [[ "$below" =~ ^[0-9]+$ ]] || below=80
     layout=side
     [[ "$cols" =~ ^[0-9]+$ ]] && (( cols < below )) && layout=top
   fi
   current="$(ui_get "$ui" @mbx_layout)"
+  if [[ "$layout" == top ]]; then
+    target_dim=1
+    actual_dim="$pane_h"
+  else
+    target_dim="$(ui_get "$ui" @mbx_width)"
+    actual_dim="$pane_w"
+  fi
+  # Skip redundant resizes and redraws when the layout and sidebar size match.
+  if [[ "$current" == "$layout" && "$actual_dim" == "$target_dim" ]]; then
+    return 0
+  fi
+  # Close the read-only scrollback split before switching to the narrow tab bar
+  # or rebuilding the horizontal split, so tmux never scrambles 3 panes.
+  scroll_pane="$(ui_get "$ui" @mbx_scroll_pane)"
+  if [[ -n "$scroll_pane" && "$layout" == top ]]; then
+    ui_scroll_close "$ui"
+    scroll_pane=""
+  fi
   # Rebuilding an unchanged layout briefly halves the view, sending needless
   # resizes to the nested terminal when a phone keyboard opens or closes.
   # The sidebar pane comes first, so even layouts put it left or on top.
@@ -980,10 +1036,67 @@ ui_layout() {
     [[ "$current" == top ]] || tmux select-layout -t "$sidebar" even-vertical
     tmux resize-pane -t "$sidebar" -y 1
   else
-    [[ "$current" == side ]] || tmux select-layout -t "$sidebar" even-horizontal
-    tmux resize-pane -t "$sidebar" -x "$(ui_get "$ui" @mbx_width)"
+    if [[ -z "$scroll_pane" ]]; then
+      [[ "$current" == side ]] || tmux select-layout -t "$sidebar" even-horizontal
+    fi
+    tmux resize-pane -t "$sidebar" -x "$target_dim"
   fi
   tmux set-option -t "=$ui:" @mbx_layout "$layout"
+  ui_redraw "$ui"
+}
+
+ui_scroll_close() {
+  local ui="$1" scroll_pane view_pane
+  scroll_pane="$(ui_get "$ui" @mbx_scroll_pane)"
+  if [[ -n "$scroll_pane" ]]; then
+    tmux kill-pane -t "$scroll_pane" 2>/dev/null || true
+    tmux set-option -u -t "=$ui:" @mbx_scroll_pane 2>/dev/null || true
+  fi
+  view_pane="$(ui_get "$ui" @mbx_view_pane)"
+  if [[ -n "$view_pane" ]]; then
+    tmux select-pane -t "$view_pane" 2>/dev/null || true
+  fi
+}
+
+# Toggle a read-only scrollback split above the live slot inside this UI session
+# only, leaving the slot session (and any other attached device) untouched.
+ui_scroll_toggle() {
+  local ui="$1" scroll_pane view_pane view view_h tmp socket chan cmd
+  scroll_pane="$(ui_get "$ui" @mbx_scroll_pane)"
+  if [[ -n "$scroll_pane" ]] && tmux display-message -p -t "$scroll_pane" '#{pane_id}' >/dev/null 2>&1; then
+    ui_scroll_close "$ui"
+    ui_redraw "$ui"
+    return 0
+  fi
+  if [[ -n "$scroll_pane" ]]; then
+    tmux set-option -u -t "=$ui:" @mbx_scroll_pane 2>/dev/null || true
+  fi
+  view_pane="$(ui_get "$ui" @mbx_view_pane)"
+  view="$(ui_get "$ui" @mbx_view)"
+  [[ -n "$view_pane" && -n "$view" ]] || return 0
+  tmux has-session -t "=$view" 2>/dev/null || return 0
+  view_h="$(tmux display-message -p -t "$view_pane" '#{pane_height}' 2>/dev/null || true)"
+  [[ "$view_h" =~ ^[0-9]+$ ]] && (( view_h >= 10 )) || return 0
+  tmux copy-mode -q -t "=$view:" 2>/dev/null || true
+  tmp="$(mktemp "${TMPDIR:-/tmp}/mbx-scroll.XXXXXX")" || return 0
+  tmux capture-pane -p -e -J -S - -t "=$view:" \
+    | awk '{ line[NR] = $0; clean = $0; gsub(/\033\[[0-9;]*[A-Za-z]/, "", clean); if (clean ~ /[^ \t]/) last = NR }
+           END { for (i = 1; i <= last; i++) print line[i] }' > "$tmp" || { rm -f -- "$tmp"; return 0; }
+  socket="$(tmux display-message -p -t "$view_pane" '#{socket_path}' 2>/dev/null || true)"
+  chan="mbx-scroll-$ui-$$"
+  # shellcheck disable=SC2016
+  printf -v cmd 'sh -c %q _ %q %q %q' \
+    'cat -- "$1"; rm -f -- "$1"; [ -z "$2" ] || tmux -S "$2" wait-for -S "$3" 2>/dev/null || true; exec sleep 2147483647' \
+    "$tmp" "$socket" "$chan"
+  scroll_pane="$(tmux split-window -v -b -d -P -F '#{pane_id}' -l 50% -t "$view_pane" "$cmd" 2>/dev/null)" \
+    || { rm -f -- "$tmp"; return 0; }
+  tmux set-option -p -t "$scroll_pane" @mbx_role scroll
+  tmux set-option -t "=$ui:" @mbx_scroll_pane "$scroll_pane"
+  if [[ -n "$socket" ]]; then
+    tmux -S "$socket" wait-for "$chan" 2>/dev/null || true
+  fi
+  tmux copy-mode -t "$scroll_pane" 2>/dev/null || true
+  tmux select-pane -t "$view_pane" 2>/dev/null || true
   ui_redraw "$ui"
 }
 
@@ -1093,6 +1206,16 @@ open_ui() {
   click="run-shell -b \"$(printf '%q' "$self") __ui-click '#{session_name}' '#{mouse_y}' '#{mouse_x}'\""
   tmux bind-key -T mbx-ui MouseDown1Pane \
     if-shell -F '#{==:#{@mbx_role},sidebar}' "$click" 'select-pane -t = ; send-keys -M'
+  # Scroll the read-only scrollback split without stealing keyboard focus from
+  # the live slot below; ignore wheel events over the sidebar.
+  tmux bind-key -T mbx-ui WheelUpPane \
+    if-shell -F -t = '#{==:#{@mbx_role},scroll}' \
+    'run-shell -b "tmux -S \"#{socket_path}\" copy-mode -t \"#{mouse_pane}\" 2>/dev/null || true; tmux -S \"#{socket_path}\" send-keys -X -t \"#{mouse_pane}\" -N 5 scroll-up 2>/dev/null || true"' \
+    'if-shell -F -t = "#{==:#{@mbx_role},view}" "send-keys -M" ""'
+  tmux bind-key -T mbx-ui WheelDownPane \
+    if-shell -F -t = '#{==:#{@mbx_role},scroll}' \
+    'run-shell -b "tmux -S \"#{socket_path}\" send-keys -X -t \"#{mouse_pane}\" -N 5 scroll-down 2>/dev/null || true"' \
+    'if-shell -F -t = "#{==:#{@mbx_role},view}" "send-keys -M" ""'
   # Quick repeated taps arrive as double/triple clicks; treat them as taps too.
   for event in DoubleClick1Pane TripleClick1Pane; do
     tmux bind-key -T mbx-ui "$event" \
@@ -1110,6 +1233,7 @@ open_ui() {
 ui_show() {
   local ui="$1" session="$2" client view_pane
   enable_mouse "$session" >/dev/null
+  ui_scroll_close "$ui"
   view_pane="$(ui_get "$ui" @mbx_view_pane)"
   [[ -n "$view_pane" ]] && tmux copy-mode -q -t "$view_pane" 2>/dev/null || true
   tmux copy-mode -q -t "=$session:" 2>/dev/null || true
@@ -1139,6 +1263,9 @@ ui_click() {
       slot="$(first_slot empty)" || return 0
       create_slot "$slot"
       ui_show "$ui" "$(session_name "$slot")"
+      ;;
+    S)
+      ui_scroll_toggle "$ui"
       ;;
   esac
 }
@@ -1174,7 +1301,7 @@ ui_view() {
 # call fails once the UI session is gone, which ends the drawing loop.
 ui_state() {
   tmux display-message -p -t "${TMUX_PANE:-}" \
-    '#{pane_width}|#{@mbx_quiet}|#{@mbx_layout}|#{@mbx_tab_label}|#{@mbx_view}|#{@mbx_view_pane}' \; \
+    '#{pane_width}|#{@mbx_quiet}|#{@mbx_layout}|#{@mbx_tab_label}|#{@mbx_view}|#{@mbx_view_pane}|#{@mbx_scroll_pane}' \; \
     list-panes -a -F \
     'P|#{session_name}|#{&&:#{window_active},#{pane_active}}|#{pane_id}|#{pane_tty}|#{pane_dead}|#{window_activity}|#{pane_current_command}|#{pane_current_path}' \; \
     list-clients -F 'C|#{client_tty}|#{client_session}'
@@ -1183,18 +1310,19 @@ ui_state() {
 # Builds the frame from ui_state's text into the caller's frame, map_name and
 # map, forking nothing: ui_draw writes it only when it differs from the last.
 ui_render() {
-  local ui="$1" state="$2" width threshold layout tab_label view_session view_pane
+  local ui="$1" state="$2" width threshold layout tab_label view_session view_pane scroll_pane
   local kind name active pane tty command path dead activity view_tty="" client_session=""
-  local slot dot label dir selected plus=0 rows=".." out now
-  local -A current=() cwd=() is_dead=() active_at=() alive=()
+  local slot dot label dir selected plus=0 scroll_open=0 rows=".." out now
+  local -A current=() cwd=() is_dead=() active_at=() alive=() alive_pane=()
   local tab_slots=() tab_dots=() tab_labels=() tab_selected=()
-  IFS='|' read -r width threshold layout tab_label view_session view_pane <<<"${state%%$'\n'*}"
+  IFS='|' read -r width threshold layout tab_label view_session view_pane scroll_pane <<<"${state%%$'\n'*}"
   [[ "$width" =~ ^[0-9]+$ ]] || width=16
   [[ "$threshold" =~ ^[1-9][0-9]*$ ]] || threshold=5
   printf -v now '%(%s)T' -1
   while IFS='|' read -r kind name active pane tty dead activity command path; do
     if [[ "$kind" == P ]]; then
       alive["$name"]=1
+      alive_pane["$pane"]=1
       [[ "$pane" == "$view_pane" ]] && view_tty="$tty"
       [[ "$active" == 1 && -z "${current[$name]+set}" ]] || continue
       current["$name"]="$command" cwd["$name"]="$path"
@@ -1251,6 +1379,15 @@ ui_render() {
     out+=$'\033[K\n'" "$'\033[36m'"+ new"$'\033[0m\033[K\n'
     rows+=".+"
   fi
+  [[ -n "$scroll_pane" && -n "${alive_pane[$scroll_pane]+set}" ]] && scroll_open=1
+  if (( scroll_open )); then
+    printf -v label ' %-*.*s' "$((width - 1))" "$((width - 1))" "× scroll"
+    out+=$'\033[K\n\033[7m'"$label"$'\033[0m\033[K\n'
+  else
+    printf -v label ' %-*.*s' "$((width - 1))" "$((width - 1))" "↑ scroll"
+    out+=$'\033[K\n\033[2m'"$label"$'\033[0m\033[K\n'
+  fi
+  rows+=".S"
   map_name=@mbx_rows map="$rows"
   frame=$'\033[H'"$out"$'\033[J'
 }
@@ -1697,6 +1834,7 @@ main() {
     __ui-sidebar) ui_sidebar "$2" ;;
     __ui-click) ui_click "$2" "$3" "${4:-}" ;;
     __ui-layout) ui_layout "$2" ;;
+    __ui-scroll) ui_scroll_toggle "$2" ;;
     __copied) copied_message "$2" ;;
     r|resume)
       [[ $# -eq 2 ]] || die "resume needs exactly one slot"

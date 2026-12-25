@@ -34,9 +34,26 @@ returns to exactly the terminal you left.
 
 Mouse support is enabled for each Mobailmux slot, including existing slots when
 you resume them. Use the mouse wheel or a touchpad to scroll through tmux
-history; press `q` or `Esc` to leave scrollback mode. Selecting a slot in
+history; start typing to exit scrollback and send the key straight to your
+prompt, or press `Esc` to leave scrollback without typing. Selecting a slot in
 `mbx ui` (including re-tapping the currently open slot) or resuming with
 `mbx r <slot>` also exits scrollback (`copy-mode`) automatically.
+
+In the sidebar layout of `mbx ui`, click `↑ scroll` to open a read-only
+scrollback split above the live slot. Mouse-wheel scrolling inside that top
+pane does not move keyboard focus, so you can read earlier output while typing
+into the live prompt below. Click `× scroll` (or switch slots) to close it.
+Because the split lives inside your own UI session, other devices viewing the
+same slot are unaffected.
+
+Mobailmux sets tmux's `escape-time` to `10` ms (so `Esc` in nested `mbx ui`
+sessions exits quickly instead of waiting for two 500 ms delays) and raises
+`history-limit` to at least `10000` lines.
+
+Note that in a single tmux pane, scrolling back replaces the live bottom view
+with history; use `↑ scroll` in `mbx ui` when you want both visible at once.
+Non-ASCII keys typed while in `copy-mode` are not individually rebound, so
+press `Esc` first (or use `↑ scroll`) when composing non-ASCII text.
 
 ## Sidebar UI
 
