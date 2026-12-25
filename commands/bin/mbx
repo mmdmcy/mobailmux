@@ -756,7 +756,7 @@ agy_home() {
 
 # An Antigravity CLI process holds an open lock file at presence/<uuid>.lock.
 agy_session_id() {
-  local pid="$1" fd target line
+  local pid="$1" fd target line lsof_bin=""
   [[ "$pid" =~ ^[0-9]+$ ]] || return 0
   if [[ -d "/proc/$pid/fd" ]]; then
     for fd in "/proc/$pid/fd"/*; do
@@ -766,13 +766,17 @@ agy_session_id() {
         return 0
       fi
     done
-  elif command -v lsof >/dev/null 2>&1; then
-    while IFS= read -r line; do
-      if [[ "$line" =~ ^n.*/presence/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.lock$ ]]; then
-        printf '%s\n' "${BASH_REMATCH[1]}"
-        return 0
-      fi
-    done < <(lsof -Fn -p "$pid" 2>/dev/null || true)
+  else
+    lsof_bin="$(command -v lsof 2>/dev/null || true)"
+    [[ -n "$lsof_bin" || ! -x /usr/sbin/lsof ]] || lsof_bin=/usr/sbin/lsof
+    if [[ -n "$lsof_bin" ]]; then
+      while IFS= read -r line; do
+        if [[ "$line" =~ ^n.*/presence/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.lock$ ]]; then
+          printf '%s\n' "${BASH_REMATCH[1]}"
+          return 0
+        fi
+      done < <("$lsof_bin" -Fn -p "$pid" 2>/dev/null || true)
+    fi
   fi
   return 0
 }
@@ -1285,40 +1289,65 @@ open_ui() {
 }
 
 ui_show() {
-  local ui="$1" session="$2" client view_pane
-  ui_scroll_close "$ui"
-  view_pane="$(ui_get "$ui" @mbx_view_pane)"
+  local ui="$1" session="$2" view_pane="${3:-}" scroll_pane="${4:-}" client_tty="${5:-}" client
+  if [[ -z "$client_tty" ]] && client="$(ui_view_client "$ui")"; then
+    client_tty="${client%% *}"
+  fi
+  # Switch the live client and record @mbx_view in a single tmux round-trip so
+  # immediate keystrokes after a click always land in the newly selected slot.
+  if [[ -n "$client_tty" ]]; then
+    tmux switch-client -c "$client_tty" -t "=$session" \; \
+      set-option -t "=$ui:" @mbx_view "$session" 2>/dev/null || return 0
+  else
+    tmux set-option -t "=$ui:" @mbx_view "$session" 2>/dev/null || return 0
+  fi
+  tmux copy-mode -q -t "=$session:" 2>/dev/null || true
+  if [[ -z "$view_pane" ]]; then
+    view_pane="$(ui_get "$ui" @mbx_view_pane)"
+  fi
   if [[ -n "$view_pane" ]]; then
     tmux copy-mode -q -t "$view_pane" 2>/dev/null || true
   fi
-  tmux copy-mode -q -t "=$session:" 2>/dev/null || true
-  tmux set-option -t "=$ui:" @mbx_view "$session"
-  if client="$(ui_view_client "$ui")"; then
-    tmux switch-client -c "${client%% *}" -t "=$session"
+  if [[ -n "$scroll_pane" ]] || [[ -n "$(ui_get "$ui" @mbx_scroll_pane)" ]]; then
+    ui_scroll_close "$ui"
   fi
   enable_mouse "$session" >/dev/null
   ui_redraw "$ui"
 }
 
 ui_click() {
-  local ui="$1" row="$2" col="${3:-}" map at key slot
-  # The sidebar is read by row, the tab bar by column.
-  if [[ "$(ui_get "$ui" @mbx_layout)" == top ]]; then
-    map="$(ui_get "$ui" @mbx_cols)" at="$col"
+  local ui="$1" row="$2" col="${3:-}" state layout rows cols view_pane scroll_pane
+  local kind a b view_tty="" client_tty="" map at key slot
+  # Read layout, hit-maps, pane IDs, and attached clients in a single tmux call
+  # so slot clicks complete in ~25-40ms instead of 14 sequential forks.
+  state="$(tmux display-message -p -t "=$ui:" \
+    '#{@mbx_layout}|#{@mbx_rows}|#{@mbx_cols}|#{@mbx_view_pane}|#{@mbx_scroll_pane}' \; \
+    list-panes -t "=$ui:" -F 'P|#{pane_id}|#{pane_tty}' \; \
+    list-clients -F 'C|#{client_tty}|#{client_session}' 2>/dev/null)" || return 0
+  IFS='|' read -r layout rows cols view_pane scroll_pane <<<"${state%%$'\n'*}"
+  if [[ "$layout" == top ]]; then
+    map="$cols" at="$col"
   else
-    map="$(ui_get "$ui" @mbx_rows)" at="$row"
+    map="$rows" at="$row"
   fi
   [[ "$at" =~ ^[0-9]+$ ]] || return 0
   key="${map:at:1}"
+  while IFS='|' read -r kind a b; do
+    if [[ "$kind" == P && "$a" == "$view_pane" ]]; then
+      view_tty="$b"
+    elif [[ "$kind" == C && -n "$view_tty" && "$a" == "$view_tty" ]]; then
+      client_tty="$a"
+      break
+    fi
+  done <<<"${state#*$'\n'}"
   case "$key" in
     [a-j])
-      tmux has-session -t "=$(session_name "$key")" 2>/dev/null || return 0
-      ui_show "$ui" "$(session_name "$key")"
+      ui_show "$ui" "$(session_name "$key")" "$view_pane" "$scroll_pane" "$client_tty"
       ;;
     +)
       slot="$(first_slot empty)" || return 0
       create_slot "$slot"
-      ui_show "$ui" "$(session_name "$slot")"
+      ui_show "$ui" "$(session_name "$slot")" "$view_pane" "$scroll_pane" "$client_tty"
       ;;
     S)
       ui_scroll_toggle "$ui"

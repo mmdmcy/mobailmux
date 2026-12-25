@@ -609,6 +609,7 @@ class MbxUiTmuxTest(unittest.TestCase):
         self.wait_for(lambda: self.viewed_sessions() == ["mbx-a"])
 
         # Taps pick a tab by column: c's tab, then "+" for the first empty slot.
+        self.wait_for(lambda: "c" in self.ui_option("@mbx_cols"))
         cols = self.ui_option("@mbx_cols")
         self.tap(1, cols.index("c") + 1)
         self.wait_for(lambda: self.viewed_sessions() == ["mbx-c"])
@@ -682,6 +683,7 @@ class MbxUiTmuxTest(unittest.TestCase):
         ).stdout.strip()
         self.assertNotEqual(in_mode, "0")
 
+        self.wait_for(lambda: "b" in self.ui_option("@mbx_cols"))
         cols = self.ui_option("@mbx_cols")
         self.tap(1, cols.index("b") + 1)
         self.wait_for(lambda: self.viewed_sessions() == ["mbx-b"])
