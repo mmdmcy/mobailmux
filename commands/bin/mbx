@@ -1328,42 +1328,57 @@ open_ui() {
 }
 
 ui_show() {
-  local ui="$1" session="$2" view_pane="${3:-}" scroll_pane="${4:-}" client_tty="${5:-}" client
+  local ui="$1" session="$2" view_pane="${3:-}" scroll_pane="${4-__unset__}" client_tty="${5:-}" sidebar_pid="${6:-}" tuned="${7:-}" client
   if [[ -z "$client_tty" ]] && client="$(ui_view_client "$ui")"; then
     client_tty="${client%% *}"
   fi
-  # Switch the live client and record @mbx_view in a single tmux round-trip so
-  # immediate keystrokes after a click always land in the newly selected slot.
-  if [[ -n "$client_tty" ]]; then
-    tmux switch-client -c "$client_tty" -t "=$session" \; \
-      set-option -t "=$ui:" @mbx_view "$session" 2>/dev/null || return 0
-  else
-    tmux set-option -t "=$ui:" @mbx_view "$session" 2>/dev/null || return 0
-  fi
-  tmux copy-mode -q -t "=$session:" 2>/dev/null || true
   if [[ -z "$view_pane" ]]; then
     view_pane="$(ui_get "$ui" @mbx_view_pane)"
   fi
-  if [[ -n "$view_pane" ]]; then
-    tmux copy-mode -q -t "$view_pane" 2>/dev/null || true
+  # Exit copy-mode, switch the live client, record @mbx_view, and enable mouse
+  # in a single atomic tmux round-trip so immediate keystrokes land right away.
+  if [[ -n "$client_tty" && -n "$view_pane" ]]; then
+    tmux copy-mode -q -t "=$session:" \; \
+      copy-mode -q -t "$view_pane" \; \
+      switch-client -c "$client_tty" -t "=$session" \; \
+      set-option -t "=$ui:" @mbx_view "$session" \; \
+      set-option -t "=$session" mouse on 2>/dev/null || return 0
+  elif [[ -n "$client_tty" ]]; then
+    tmux copy-mode -q -t "=$session:" \; \
+      switch-client -c "$client_tty" -t "=$session" \; \
+      set-option -t "=$ui:" @mbx_view "$session" \; \
+      set-option -t "=$session" mouse on 2>/dev/null || return 0
+  else
+    tmux copy-mode -q -t "=$session:" \; \
+      set-option -t "=$ui:" @mbx_view "$session" \; \
+      set-option -t "=$session" mouse on 2>/dev/null || return 0
   fi
-  if [[ -n "$scroll_pane" ]] || [[ -n "$(ui_get "$ui" @mbx_scroll_pane)" ]]; then
+  if [[ "$scroll_pane" == __unset__ ]]; then
+    scroll_pane="$(ui_get "$ui" @mbx_scroll_pane)"
+  fi
+  if [[ -n "$scroll_pane" ]]; then
     ui_scroll_close "$ui"
   fi
-  enable_mouse "$session" >/dev/null
-  ui_redraw "$ui"
+  if [[ "$tuned" != v2 ]]; then
+    enable_mouse "$session" >/dev/null
+  fi
+  if [[ "$sidebar_pid" =~ ^[0-9]+$ ]]; then
+    kill -USR1 "$sidebar_pid" 2>/dev/null || true
+  else
+    ui_redraw "$ui"
+  fi
 }
 
 ui_click() {
-  local ui="$1" row="$2" col="${3:-}" state layout rows cols view_pane scroll_pane
-  local kind a b view_tty="" client_tty="" map at key slot
-  # Read layout, hit-maps, pane IDs, and attached clients in a single tmux call
-  # so slot clicks complete in ~25-40ms instead of 14 sequential forks.
+  local ui="$1" row="$2" col="${3:-}" state layout rows cols view_pane scroll_pane tuned
+  local kind a b c d view_tty="" client_tty="" sidebar_pid="" map at key slot
+  # Read layout, hit-maps, pane IDs, sidebar pid, server tuning state, and
+  # attached clients in a single tmux call so slot clicks need minimal forks.
   state="$(tmux display-message -p -t "=$ui:" \
-    '#{@mbx_layout}|#{@mbx_rows}|#{@mbx_cols}|#{@mbx_view_pane}|#{@mbx_scroll_pane}' \; \
-    list-panes -t "=$ui:" -F 'P|#{pane_id}|#{pane_tty}' \; \
+    '#{@mbx_layout}|#{@mbx_rows}|#{@mbx_cols}|#{@mbx_view_pane}|#{@mbx_scroll_pane}|#{@mbx_server_tuned}' \; \
+    list-panes -t "=$ui:" -F 'P|#{pane_id}|#{pane_tty}|#{@mbx_role}|#{@mbx_pid}' \; \
     list-clients -F 'C|#{client_tty}|#{client_session}' 2>/dev/null)" || return 0
-  IFS='|' read -r layout rows cols view_pane scroll_pane <<<"${state%%$'\n'*}"
+  IFS='|' read -r layout rows cols view_pane scroll_pane tuned <<<"${state%%$'\n'*}"
   if [[ "$layout" == top ]]; then
     map="$cols" at="$col"
   else
@@ -1371,22 +1386,22 @@ ui_click() {
   fi
   [[ "$at" =~ ^[0-9]+$ ]] || return 0
   key="${map:at:1}"
-  while IFS='|' read -r kind a b; do
-    if [[ "$kind" == P && "$a" == "$view_pane" ]]; then
-      view_tty="$b"
+  while IFS='|' read -r kind a b c d; do
+    if [[ "$kind" == P ]]; then
+      [[ "$a" == "$view_pane" ]] && view_tty="$b"
+      [[ "$c" == sidebar && "$d" =~ ^[0-9]+$ ]] && sidebar_pid="$d"
     elif [[ "$kind" == C && -n "$view_tty" && "$a" == "$view_tty" ]]; then
       client_tty="$a"
-      break
     fi
   done <<<"${state#*$'\n'}"
   case "$key" in
     [a-j])
-      ui_show "$ui" "$(session_name "$key")" "$view_pane" "$scroll_pane" "$client_tty"
+      ui_show "$ui" "$(session_name "$key")" "$view_pane" "$scroll_pane" "$client_tty" "$sidebar_pid" "$tuned"
       ;;
     +)
       slot="$(first_slot empty)" || return 0
       create_slot "$slot"
-      ui_show "$ui" "$(session_name "$slot")" "$view_pane" "$scroll_pane" "$client_tty"
+      ui_show "$ui" "$(session_name "$slot")" "$view_pane" "$scroll_pane" "$client_tty" "$sidebar_pid" "$tuned"
       ;;
     S)
       ui_scroll_toggle "$ui"
@@ -1765,7 +1780,11 @@ transcript_entries() {
   program+=' fromjson? | entries | select($only == "" or .kind == $only)'
   total="$(wc -l < "$file")"
   while :; do
-    items="$(tail -n "$window" "$file" | jq -R -c --arg only "$only" "$program")"
+    if [[ "$agent" == agy && "$only" == prompt ]]; then
+      items="$(tail -n "$window" "$file" | { grep -F '"USER_INPUT"' || true; } | jq -R -c --arg only "$only" "$program")"
+    else
+      items="$(tail -n "$window" "$file" | jq -R -c --arg only "$only" "$program")"
+    fi
     count="$(printf '%s' "$items" | awk 'END { print NR }')"
     (( count >= want || window >= total )) && break
     window=$((window * 4))
