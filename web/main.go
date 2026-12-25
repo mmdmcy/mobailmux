@@ -197,6 +197,9 @@ func (s *server) handler() http.Handler {
 		if p == "/sw.js" {
 			w.Header().Set("Cache-Control", "no-cache")
 		}
+		if p == "/manifest.webmanifest" {
+			w.Header().Set("Content-Type", "application/manifest+json")
+		}
 		fileServer.ServeHTTP(w, r)
 	})
 
