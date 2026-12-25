@@ -382,11 +382,20 @@ func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if meta.ID == "" {
+			title := untitledSessionTitle
+			for _, m := range msgs {
+				if m.Role == "user" {
+					if clean := firstLineTitle(m.Text, maxAutoTitleLen); clean != "" {
+						title = clean
+						break
+					}
+				}
+			}
 			meta = Session{
 				ID:         id,
 				Harness:    "agy",
 				ExternalID: extID,
-				Title:      "Conversation " + extID[:min(8, len(extID))],
+				Title:      title,
 				Source:     "agy-db",
 			}
 		}
@@ -529,15 +538,17 @@ func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
 		model = strings.TrimSpace(req.Model)
 	}
 	// Update title on first user turn if still generic.
-	if sess.Title == "New conversation" && prompt != "" {
-		title := truncateText(prompt, 72)
-		if updated, err := s.sessions.update(sess.ID, func(cur *Session) {
-			cur.Title = title
-			if model != "" {
-				cur.Model = model
+	if (sess.Title == "New conversation" || sess.Title == untitledSessionTitle || strings.TrimSpace(sess.Title) == "") && prompt != "" {
+		title := firstLineTitle(prompt, maxAutoTitleLen)
+		if title != "" {
+			if updated, err := s.sessions.update(sess.ID, func(cur *Session) {
+				cur.Title = title
+				if model != "" {
+					cur.Model = model
+				}
+			}); err == nil {
+				sess = updated
 			}
-		}); err == nil {
-			sess = updated
 		}
 	} else if model != sess.Model {
 		if updated, err := s.sessions.update(sess.ID, func(cur *Session) {

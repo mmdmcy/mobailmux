@@ -555,6 +555,18 @@ func (s *SessionStore) readHistory(sessionID string) ([]Message, error) {
 	return msgs, nil
 }
 
+func firstLineTitle(s string, max int) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	for _, line := range strings.Split(s, "\n") {
+		line = strings.Join(strings.Fields(line), " ")
+		if line != "" {
+			return truncateText(line, max)
+		}
+	}
+	return ""
+}
+
 func truncateText(s string, max int) string {
 	s = strings.Join(strings.Fields(s), " ")
 	runes := []rune(s)

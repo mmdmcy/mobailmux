@@ -1,6 +1,29 @@
 (() => {
   "use strict";
 
+  const COLLAPSED_GROUPS_KEY = "mbx-web-collapsed-groups";
+
+  function loadCollapsedGroups() {
+    try {
+      const raw = localStorage.getItem(COLLAPSED_GROUPS_KEY);
+      if (!raw) return new Set();
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed)
+        ? new Set(parsed.filter((x) => typeof x === "string"))
+        : new Set();
+    } catch {
+      return new Set();
+    }
+  }
+
+  function saveCollapsedGroups(set) {
+    try {
+      localStorage.setItem(COLLAPSED_GROUPS_KEY, JSON.stringify([...set]));
+    } catch {
+      // ignore storage errors
+    }
+  }
+
   const state = {
     meta: { harnesses: [], roots: [], dirs: [], workspace_groups: [] },
     sessions: [],
@@ -14,6 +37,7 @@
     pollTimer: null,
     selectedHarness: "agy",
     filter: "",
+    collapsedGroups: loadCollapsedGroups(),
     selectedCwd: "",
     cwdFilter: "",
     cwdActiveIdx: -1,
@@ -106,13 +130,47 @@
 
   function formatRelative(iso) {
     if (!iso) return "";
-    const t = new Date(iso).getTime();
+    const d = new Date(iso);
+    const t = d.getTime();
     if (!Number.isFinite(t) || t <= 0) return "";
     const diff = Math.max(0, Math.floor((Date.now() - t) / 1000));
     if (diff < 60) return "now";
     if (diff < 3600) return `${Math.floor(diff / 60)}m`;
     if (diff < 86400) return `${Math.floor(diff / 3600)}h`;
-    return `${Math.floor(diff / 86400)}d`;
+    const now = new Date();
+    const opts = d.getFullYear() === now.getFullYear()
+      ? { month: "short", day: "numeric" }
+      : { month: "short", day: "numeric", year: "numeric" };
+    return d.toLocaleDateString("en-US", opts);
+  }
+
+  function sessionTimestamp(s) {
+    if (!s || !s.updated_at) return 0;
+    const t = new Date(s.updated_at).getTime();
+    return Number.isFinite(t) ? t : 0;
+  }
+
+  function sessionGroupName(s) {
+    const base = s && s.cwd ? basename(s.cwd) : "";
+    return base || "General";
+  }
+
+  function buildFolderIcon() {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("class", "session-group-icon");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", "13");
+    svg.setAttribute("height", "13");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.8");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("d", "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z");
+    svg.appendChild(path);
+    return svg;
   }
 
   function formatUsage(u) {
@@ -450,6 +508,7 @@
       if (!q) return true;
       return (s.title || "").toLowerCase().includes(q) ||
         (s.cwd || "").toLowerCase().includes(q) ||
+        sessionGroupName(s).toLowerCase().includes(q) ||
         (s.harness || "").toLowerCase().includes(q);
     });
 
@@ -462,37 +521,110 @@
       return;
     }
 
+    const byGroup = new Map();
     for (const s of list) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "session-item" + (s.id === state.activeId ? " active" : "");
-      btn.addEventListener("click", () => {
-        openDrawer(false);
-        selectSession(s.id);
+      const name = sessionGroupName(s);
+      const ts = sessionTimestamp(s);
+      let grp = byGroup.get(name);
+      if (!grp) {
+        grp = { name, latestTs: ts, items: [] };
+        byGroup.set(name, grp);
+      } else if (ts > grp.latestTs) {
+        grp.latestTs = ts;
+      }
+      grp.items.push(s);
+    }
+
+    const groups = Array.from(byGroup.values()).sort((a, b) => {
+      if (b.latestTs !== a.latestTs) return b.latestTs - a.latestTs;
+      return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+    });
+
+    for (const group of groups) {
+      group.items.sort((a, b) => sessionTimestamp(b) - sessionTimestamp(a));
+
+      const det = document.createElement("details");
+      det.className = "session-group";
+      const shouldOpen = q !== "" || !state.collapsedGroups.has(group.name);
+      let lastOpen = shouldOpen;
+      det.open = shouldOpen;
+      det.addEventListener("toggle", () => {
+        if (state.filter.trim() !== "") return;
+        if (det.open === lastOpen) return;
+        lastOpen = det.open;
+        if (det.open) state.collapsedGroups.delete(group.name);
+        else state.collapsedGroups.add(group.name);
+        saveCollapsedGroups(state.collapsedGroups);
       });
 
-      const title = document.createElement("span");
-      title.className = "session-item-title";
-      title.textContent = s.title || "Conversation";
-      if (s.active) {
-        const dot = document.createElement("span");
-        dot.className = "active-dot";
-        title.appendChild(dot);
+      const sum = document.createElement("summary");
+      sum.className = "session-group-header";
+
+      const left = document.createElement("span");
+      left.className = "session-group-left";
+
+      const nameEl = document.createElement("span");
+      nameEl.className = "session-group-name";
+      nameEl.textContent = group.name;
+
+      left.append(buildFolderIcon(), nameEl);
+
+      const countEl = document.createElement("span");
+      countEl.className = "session-group-count";
+      countEl.textContent = String(group.items.length);
+
+      sum.append(left, countEl);
+      det.appendChild(sum);
+
+      const itemsWrap = document.createElement("div");
+      itemsWrap.className = "session-group-items";
+
+      for (const s of group.items) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "session-item" + (s.id === state.activeId ? " active" : "");
+        const displayTitle = s.title || "Untitled session";
+        const shortID = (s.external_id || s.id || "").slice(0, 8);
+        btn.title = displayTitle === "Untitled session" && shortID
+          ? `${displayTitle} (${shortID})`
+          : displayTitle;
+        btn.addEventListener("click", () => {
+          openDrawer(false);
+          selectSession(s.id);
+        });
+
+        const title = document.createElement("span");
+        title.className = "session-item-title";
+        title.textContent = displayTitle;
+
+        const meta = document.createElement("span");
+        meta.className = "session-item-meta";
+
+        const metaLeft = document.createElement("span");
+        metaLeft.className = "session-item-meta-left";
+
+        const badge = document.createElement("span");
+        badge.className = "harness-pill " + s.harness;
+        badge.textContent = s.harness;
+        metaLeft.appendChild(badge);
+        if (s.active) {
+          const dot = document.createElement("span");
+          dot.className = "active-dot";
+          dot.setAttribute("aria-label", "Running");
+          metaLeft.appendChild(dot);
+        }
+
+        const right = document.createElement("span");
+        right.className = "session-item-time";
+        right.textContent = formatRelative(s.updated_at);
+
+        meta.append(metaLeft, right);
+        btn.append(title, meta);
+        itemsWrap.appendChild(btn);
       }
 
-      const meta = document.createElement("span");
-      meta.className = "session-item-meta";
-
-      const badge = document.createElement("span");
-      badge.className = "harness-pill " + s.harness;
-      badge.textContent = s.harness;
-
-      const right = document.createElement("span");
-      right.textContent = formatRelative(s.updated_at);
-
-      meta.append(badge, right);
-      btn.append(title, meta);
-      el.sessionList.appendChild(btn);
+      det.appendChild(itemsWrap);
+      el.sessionList.appendChild(det);
     }
   }
 
@@ -505,7 +637,7 @@
       el.btnDeleteSession.hidden = true;
       return;
     }
-    el.chatTitle.textContent = s.title || "Conversation";
+    el.chatTitle.textContent = s.title || "Untitled session";
     const subParts = [];
     if (s.cwd) subParts.push(basename(s.cwd));
     if (s.model) subParts.push(s.model);

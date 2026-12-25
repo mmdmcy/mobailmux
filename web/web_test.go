@@ -3,16 +3,19 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 var tinyPNG = []byte{
@@ -702,6 +705,169 @@ func TestDiscoverWorkspacesAndMetaGroups(t *testing.T) {
 	last := reposGroup.Items[len(reposGroup.Items)-1]
 	if last.Path != canon(reposDir) || !last.IsRoot {
 		t.Fatalf("expected root item last with is_root=true, got %+v", last)
+	}
+}
+
+func TestListAgySummariesAndTitleFallbacks(t *testing.T) {
+	sqliteBin, err := exec.LookPath("sqlite3")
+	if err != nil {
+		t.Skip("sqlite3 not installed")
+	}
+
+	base := t.TempDir()
+	dbPath := filepath.Join(base, "conversation_summaries.db")
+	schemaSQL := `
+CREATE TABLE conversation_summaries (
+	conversation_id TEXT PRIMARY KEY,
+	title TEXT NOT NULL DEFAULT '',
+	preview TEXT NOT NULL DEFAULT '',
+	last_modified_time TEXT NOT NULL,
+	workspace_uris TEXT NOT NULL DEFAULT '',
+	parent_conversation_id TEXT NOT NULL DEFAULT '',
+	spawner_conversation_id TEXT NOT NULL DEFAULT '',
+	nesting_depth INTEGER NOT NULL DEFAULT 0,
+	non_top_level NUMERIC NOT NULL DEFAULT 0,
+	killed NUMERIC NOT NULL DEFAULT 0
+);
+INSERT INTO conversation_summaries VALUES
+	('conv-title', 'Clean real title', 'Ignored preview', '2026-12-25 12:00:00+00:00', '["file:///home/user/projects/alpha"]', '', '', 0, 0, 0),
+	('conv-multi', 'Line one' || char(10) || 'Line two', '', '2026-12-25 11:00:00+00:00', '["file:///home/user/My%20Repo/"]', '', '', 0, 0, 0),
+	('conv-preview', '', 'This is a very long first line preview text that definitely exceeds sixty-four characters total' || char(10) || 'Second line ignored', '2026-12-25 10:00:00+00:00', '"file:///home/user/solo"', '', '', 0, 0, 0),
+	('conv-transcript', '', '', '2026-12-25 09:00:00+00:00', '["file:///home/user/projects/beta"]', '', '', 0, 0, 0),
+	('conv-empty', '', '', '2026-12-25 08:00:00+00:00', '[]', '', '', 0, 0, 0),
+	('conv-sub-nested', '', '', '2026-12-25 13:00:00+00:00', '["file:///home/user/projects/alpha"]', 'conv-title', '', 1, 0, 0),
+	('conv-sub-spawner', '', '', '2026-12-25 13:01:00+00:00', '["file:///home/user/projects/alpha"]', '', 'conv-title', 0, 0, 0),
+	('conv-nontop', 'Hidden non-top', '', '2026-12-25 13:02:00+00:00', '["file:///home/user/projects/alpha"]', '', '', 0, 1, 0),
+	('conv-killed', 'Hidden killed', '', '2026-12-25 13:03:00+00:00', '["file:///home/user/projects/alpha"]', '', '', 0, 0, 1);
+`
+	if out, err := exec.Command(sqliteBin, dbPath, schemaSQL).CombinedOutput(); err != nil {
+		t.Fatalf("seed sqlite db: %v: %s", err, out)
+	}
+
+	transcriptDir := filepath.Join(base, "brain", "conv-transcript", ".system_generated", "logs")
+	if err := os.MkdirAll(transcriptDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	transcriptLines := strings.Join([]string{
+		`{"type":"SYSTEM_MESSAGE","content":"ignored system text"}`,
+		`{"type":"USER_INPUT","content":"<USER_REQUEST>\nFix sidebar grouping logic\nExtra details on line two\n</USER_REQUEST>"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(transcriptDir, "transcript.jsonl"), []byte(transcriptLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got := listAgySummariesFromBase(context.Background(), base, 25)
+	if len(got) != 5 {
+		t.Fatalf("got %d sessions want 5: %+v", len(got), got)
+	}
+
+	byExt := make(map[string]Session, len(got))
+	for _, s := range got {
+		byExt[s.ExternalID] = s
+	}
+
+	if s := byExt["conv-title"]; s.Title != "Clean real title" || s.Cwd != "/home/user/projects/alpha" {
+		t.Fatalf("conv-title mismatch: %+v", s)
+	}
+	if s := byExt["conv-multi"]; s.Title != "Line one Line two" || s.Cwd != "/home/user/My Repo" {
+		t.Fatalf("conv-multi mismatch: %+v", s)
+	}
+	if s := byExt["conv-preview"]; utf8.RuneCountInString(s.Title) != 64 || !strings.HasSuffix(s.Title, "…") || strings.Contains(s.Title, "Second line") || s.Cwd != "/home/user/solo" {
+		t.Fatalf("conv-preview mismatch (len=%d): %+v", utf8.RuneCountInString(s.Title), s)
+	}
+	if s := byExt["conv-transcript"]; s.Title != "Fix sidebar grouping logic" || s.Cwd != "/home/user/projects/beta" {
+		t.Fatalf("conv-transcript mismatch: %+v", s)
+	}
+	if s := byExt["conv-empty"]; s.Title != "Untitled session" || s.Cwd != "" {
+		t.Fatalf("conv-empty mismatch: %+v", s)
+	}
+	for _, hidden := range []string{"conv-sub-nested", "conv-sub-spawner", "conv-nontop", "conv-killed"} {
+		if _, ok := byExt[hidden]; ok {
+			t.Fatalf("expected %s to be excluded from summaries", hidden)
+		}
+	}
+}
+
+func TestParseFirstWorkspaceURIAndFirstLineTitle(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{`["file:///home/user/proj"]`, "/home/user/proj"},
+		{`["file:///home/user/My%20App/"]`, "/home/user/My App"},
+		{`"file:///home/user/single/"`, "/home/user/single"},
+		{`file:///home/user/plain`, "/home/user/plain"},
+		{`/home/user/abs/`, "/home/user/abs"},
+		{`[]`, ""},
+		{``, ""},
+		{`file:///`, "/"},
+	}
+	for _, tc := range cases {
+		if got := parseFirstWorkspaceURI(tc.raw); got != tc.want {
+			t.Errorf("parseFirstWorkspaceURI(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	if got := firstLineTitle("\n  \n  First   line\ttext\nSecond line", 64); got != "First line text" {
+		t.Errorf("firstLineTitle multiline = %q", got)
+	}
+	long := strings.Repeat("a", 80)
+	if got := firstLineTitle(long, 64); utf8.RuneCountInString(got) != 64 || !strings.HasSuffix(got, "…") {
+		t.Errorf("firstLineTitle truncate = %q (len=%d)", got, utf8.RuneCountInString(got))
+	}
+	if got := firstLineTitle("   \n\t  ", 64); got != "" {
+		t.Errorf("firstLineTitle blank = %q want empty", got)
+	}
+}
+
+func TestManagedSessionDerivesFirstLineTitle(t *testing.T) {
+	binDir := t.TempDir()
+	mockAgy := writeScript(t, binDir, "mock-agy", `
+echo '{"event":"init","conversation_id":"agy-title-1"}'
+echo '{"event":"result","result":{"conversation_id":"agy-title-1","status":"SUCCESS","response":"ok"}}'
+`)
+	_, ts, tok, rootDir, _ := newTestServer(t, mockAgy, "codex")
+
+	createBody, _ := json.Marshal(map[string]string{"harness": "agy", "cwd": rootDir})
+	cReq, _ := http.NewRequest("POST", ts.URL+"/api/sessions", bytes.NewReader(createBody))
+	cReq.Header.Set("Authorization", "Bearer "+tok)
+	cReq.Header.Set("Content-Type", "application/json")
+	cRes, err := http.DefaultClient.Do(cReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sess Session
+	_ = json.NewDecoder(cRes.Body).Decode(&sess)
+	cRes.Body.Close()
+
+	longFirstLine := "Investigate sidebar title truncation across desktop and mobile clients cleanly"
+	sendBody, _ := json.Marshal(map[string]string{"text": longFirstLine + "\nMore context here"})
+	sReq, _ := http.NewRequest("POST", ts.URL+"/api/sessions/"+sess.ID+"/send", bytes.NewReader(sendBody))
+	sReq.Header.Set("Authorization", "Bearer "+tok)
+	sRes, err := http.DefaultClient.Do(sReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = readSSEEvents(t, sRes.Body)
+	sRes.Body.Close()
+
+	gReq, _ := http.NewRequest("GET", ts.URL+"/api/sessions/"+sess.ID, nil)
+	gReq.Header.Set("Authorization", "Bearer "+tok)
+	gRes, err := http.DefaultClient.Do(gReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload struct {
+		Session Session `json:"session"`
+	}
+	_ = json.NewDecoder(gRes.Body).Decode(&payload)
+	gRes.Body.Close()
+
+	if utf8.RuneCountInString(payload.Session.Title) != 64 || !strings.HasSuffix(payload.Session.Title, "…") {
+		t.Fatalf("unexpected derived title (len=%d): %q", utf8.RuneCountInString(payload.Session.Title), payload.Session.Title)
+	}
+	if strings.Contains(payload.Session.Title, "More context") {
+		t.Fatalf("expected only first line in derived title, got %q", payload.Session.Title)
 	}
 }
 

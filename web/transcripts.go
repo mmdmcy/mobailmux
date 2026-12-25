@@ -13,7 +13,11 @@ import (
 	"time"
 )
 
-const agySessionPrefix = "agy-"
+const (
+	agySessionPrefix     = "agy-"
+	untitledSessionTitle = "Untitled session"
+	maxAutoTitleLen      = 64
+)
 
 func agyBaseDir() string {
 	home, err := os.UserHomeDir()
@@ -25,7 +29,10 @@ func agyBaseDir() string {
 
 // listAgySummaries performs an optional read-only query of agy's summaries DB.
 func listAgySummaries(ctx context.Context, limit int) []Session {
-	base := agyBaseDir()
+	return listAgySummariesFromBase(ctx, agyBaseDir(), limit)
+}
+
+func listAgySummariesFromBase(ctx context.Context, base string, limit int) []Session {
 	if base == "" {
 		return nil
 	}
@@ -42,21 +49,29 @@ func listAgySummaries(ctx context.Context, limit int) []Session {
 	if limit <= 0 || limit > 50 {
 		limit = 25
 	}
-	query := "SELECT conversation_id, COALESCE(title,''), COALESCE(preview,''), COALESCE(workspace_uris,''), COALESCE(last_modified_time,'') " +
+	query := "SELECT conversation_id AS id, " +
+		"COALESCE(title, '') AS title, " +
+		"COALESCE(preview, '') AS preview, " +
+		"COALESCE(workspace_uris, '') AS workspace_uris, " +
+		"COALESCE(last_modified_time, '') AS last_modified_time " +
 		"FROM conversation_summaries " +
-		"WHERE COALESCE(non_top_level, 0) = 0 AND COALESCE(killed, 0) = 0 " +
+		"WHERE COALESCE(non_top_level, 0) = 0 " +
+		"AND COALESCE(nesting_depth, 0) = 0 " +
+		"AND COALESCE(parent_conversation_id, '') = '' " +
+		"AND COALESCE(spawner_conversation_id, '') = '' " +
+		"AND COALESCE(killed, 0) = 0 " +
 		"ORDER BY last_modified_time DESC LIMIT " + itoa(limit) + ";"
 	cmd := exec.CommandContext(qctx, sqliteBin, "-readonly", "-cmd", ".timeout 1000", "-json", dbPath, query)
 	out, err := cmd.Output()
-	if err != nil || len(out) == 0 {
+	if err != nil || len(strings.TrimSpace(string(out))) == 0 {
 		return nil
 	}
 	var rows []struct {
-		ID            string `json:"conversation_id"`
-		Title         string `json:"COALESCE(title,'')"`
-		Preview       string `json:"COALESCE(preview,'')"`
-		WorkspaceURIs string `json:"COALESCE(workspace_uris,'')"`
-		Modified      string `json:"COALESCE(last_modified_time,'')"`
+		ID            string `json:"id"`
+		Title         string `json:"title"`
+		Preview       string `json:"preview"`
+		WorkspaceURIs string `json:"workspace_uris"`
+		Modified      string `json:"last_modified_time"`
 	}
 	if err := json.Unmarshal(out, &rows); err != nil {
 		return nil
@@ -66,13 +81,7 @@ func listAgySummaries(ctx context.Context, limit int) []Session {
 		if !safeIDRe.MatchString(r.ID) {
 			continue
 		}
-		title := strings.TrimSpace(r.Title)
-		if title == "" {
-			title = truncateText(strings.TrimSpace(r.Preview), 72)
-		}
-		if title == "" {
-			title = "Conversation " + r.ID[:min(8, len(r.ID))]
-		}
+		title := resolveAgyTitle(base, r.ID, r.Title, r.Preview)
 		cwd := parseFirstWorkspaceURI(r.WorkspaceURIs)
 		ts := parseAgyTime(r.Modified)
 		result = append(result, Session{
@@ -89,11 +98,67 @@ func listAgySummaries(ctx context.Context, limit int) []Session {
 	return result
 }
 
+func resolveAgyTitle(base, conversationID, title, preview string) string {
+	if clean := strings.Join(strings.Fields(strings.TrimSpace(title)), " "); clean != "" {
+		return clean
+	}
+	if clean := firstLineTitle(preview, maxAutoTitleLen); clean != "" {
+		return clean
+	}
+	if prompt := readFirstAgyPromptFromBase(base, conversationID); prompt != "" {
+		if clean := firstLineTitle(prompt, maxAutoTitleLen); clean != "" {
+			return clean
+		}
+	}
+	return untitledSessionTitle
+}
+
+func readFirstAgyPromptFromBase(base, conversationID string) string {
+	if base == "" || !safeIDRe.MatchString(conversationID) || strings.Contains(conversationID, "..") {
+		return ""
+	}
+	brainDir := filepath.Join(base, "brain")
+	path := filepath.Join(brainDir, conversationID, ".system_generated", "logs", "transcript.jsonl")
+	if !pathWithin(path, brainDir) {
+		return ""
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var rec struct {
+			Type    string `json:"type"`
+			Content string `json:"content"`
+		}
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			continue
+		}
+		if rec.Type == "USER_INPUT" {
+			if text := unwrapUserRequest(rec.Content); text != "" {
+				return text
+			}
+		}
+	}
+	return ""
+}
+
 func readAgyTranscript(conversationID string) ([]Message, error) {
+	return readAgyTranscriptFromBase(agyBaseDir(), conversationID)
+}
+
+func readAgyTranscriptFromBase(base, conversationID string) ([]Message, error) {
 	if !safeIDRe.MatchString(conversationID) || strings.Contains(conversationID, "..") {
 		return nil, errors.New("invalid conversation id")
 	}
-	base := agyBaseDir()
 	if base == "" {
 		return nil, errors.New("home directory unavailable")
 	}
@@ -222,17 +287,28 @@ func parseFirstWorkspaceURI(raw string) string {
 	}
 	var uris []string
 	if err := json.Unmarshal([]byte(raw), &uris); err != nil {
-		if strings.HasPrefix(raw, "file://") {
+		var single string
+		if err2 := json.Unmarshal([]byte(raw), &single); err2 == nil {
+			uris = []string{single}
+		} else if strings.HasPrefix(raw, "file://") || filepath.IsAbs(raw) {
 			uris = []string{raw}
-		} else if filepath.IsAbs(raw) {
-			return raw
 		}
 	}
 	for _, u := range uris {
+		u = strings.TrimSpace(u)
+		if u == "" {
+			continue
+		}
 		if parsed, err := url.Parse(u); err == nil && parsed.Scheme == "file" && parsed.Path != "" {
+			if parsed.Path != "/" {
+				return strings.TrimRight(parsed.Path, "/")
+			}
 			return parsed.Path
 		}
 		if filepath.IsAbs(u) {
+			if u != "/" {
+				return strings.TrimRight(u, "/")
+			}
 			return u
 		}
 	}
