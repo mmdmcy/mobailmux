@@ -175,6 +175,19 @@
     return s.length <= maxLen ? s : s.slice(0, maxLen - 1) + "…";
   }
 
+  function unquoteToolValue(raw) {
+    let s = String(raw || "").trim();
+    if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+      try {
+        const parsed = JSON.parse(s);
+        if (typeof parsed === "string") s = parsed.trim();
+      } catch {
+        s = s.slice(1, -1).trim();
+      }
+    }
+    return s;
+  }
+
   function extractToolTargetHint(input) {
     const s = String(input || "").trim();
     if (!s) return "";
@@ -183,19 +196,24 @@
         const obj = JSON.parse(s);
         if (obj && typeof obj === "object") {
           for (const k of ["toolSummary", "summary"]) {
-            if (typeof obj[k] === "string" && obj[k].trim()) {
-              return truncateHint(obj[k], 44);
+            if (typeof obj[k] === "string") {
+              const v = unquoteToolValue(obj[k]);
+              if (v) return truncateHint(v, 44);
             }
           }
           for (const k of ["Path", "path", "file_path", "TargetFile", "DirectoryPath", "SearchPath"]) {
-            if (typeof obj[k] === "string" && obj[k].trim()) {
-              return truncateHint(basename(obj[k].trim()), 40);
+            if (typeof obj[k] === "string") {
+              const v = unquoteToolValue(obj[k]);
+              if (v) return truncateHint(basename(v), 40);
             }
           }
           for (const k of ["CommandLine", "command", "cmd", "Query", "query", "Pattern", "pattern"]) {
-            if (typeof obj[k] === "string" && obj[k].trim()) {
-              const firstLine = obj[k].split(/\r?\n/).find((l) => l.trim()) || obj[k];
-              return truncateHint(firstLine, 44);
+            if (typeof obj[k] === "string") {
+              const v = unquoteToolValue(obj[k]);
+              if (v) {
+                const firstLine = v.split(/\r?\n/).find((l) => l.trim()) || v;
+                return truncateHint(firstLine, 44);
+              }
             }
           }
         }
@@ -1099,7 +1117,7 @@
       lbl.textContent = state.liveRun ? formatLiveRunLabel(state.liveRun) : "Working…";
       liveInd.append(dot, lbl);
       body.appendChild(liveInd);
-    } else if (!msg.text && msg.tools && msg.tools.length > 0 && !(nextMsg && nextMsg.role === "error")) {
+    } else if (!msg.text && msg.tools && msg.tools.length > 0 && !(nextMsg && (nextMsg.role === "error" || nextMsg.role === "assistant"))) {
       const stopped = msg.tools.some((t) => {
         const st = String((t && t.status) || "").toLowerCase();
         return st === "stopped" || st === "cancelled" || st === "canceled";

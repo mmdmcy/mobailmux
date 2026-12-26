@@ -910,6 +910,18 @@ func formatToolDisplay(name, input string) string {
 	return name + " · " + hint
 }
 
+func unquoteToolValue(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 2 && strings.HasPrefix(s, `"`) && strings.HasSuffix(s, `"`) {
+		var unq string
+		if err := json.Unmarshal([]byte(s), &unq); err == nil {
+			return strings.TrimSpace(unq)
+		}
+		return strings.TrimSpace(s[1 : len(s)-1])
+	}
+	return s
+}
+
 func extractToolTargetHint(input string) string {
 	s := strings.TrimSpace(input)
 	if s == "" {
@@ -919,22 +931,28 @@ func extractToolTargetHint(input string) string {
 		var obj map[string]any
 		if err := json.Unmarshal([]byte(s), &obj); err == nil {
 			for _, k := range []string{"toolSummary", "summary"} {
-				if v, ok := obj[k].(string); ok && strings.TrimSpace(v) != "" {
-					return truncateText(v, 44)
+				if v, ok := obj[k].(string); ok {
+					if u := unquoteToolValue(v); u != "" {
+						return truncateText(u, 44)
+					}
 				}
 			}
 			for _, k := range []string{"Path", "path", "file_path", "TargetFile", "DirectoryPath", "SearchPath"} {
-				if v, ok := obj[k].(string); ok && strings.TrimSpace(v) != "" {
-					clean := strings.TrimRight(strings.TrimSpace(v), "/")
-					if idx := strings.LastIndex(clean, "/"); idx >= 0 && idx+1 < len(clean) {
-						clean = clean[idx+1:]
+				if v, ok := obj[k].(string); ok {
+					if u := unquoteToolValue(v); u != "" {
+						clean := strings.TrimRight(u, "/")
+						if idx := strings.LastIndex(clean, "/"); idx >= 0 && idx+1 < len(clean) {
+							clean = clean[idx+1:]
+						}
+						return truncateText(clean, 40)
 					}
-					return truncateText(clean, 40)
 				}
 			}
 			for _, k := range []string{"CommandLine", "command", "cmd", "Query", "query", "Pattern", "pattern"} {
-				if v, ok := obj[k].(string); ok && strings.TrimSpace(v) != "" {
-					return firstLineTitle(v, 44)
+				if v, ok := obj[k].(string); ok {
+					if u := unquoteToolValue(v); u != "" {
+						return firstLineTitle(u, 44)
+					}
 				}
 			}
 		}

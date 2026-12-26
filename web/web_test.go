@@ -1756,6 +1756,14 @@ echo '{"event":"result","result":{"conversation_id":"agy-live-1","status":"SUCCE
 }
 
 func TestParseAgyToolInfoAndNonFatalToolError(t *testing.T) {
+	// Verify quoted protobuf-style tool arg values unquote cleanly.
+	if got := extractToolTargetHint(`{"Path":"\"/home/user/repo/web/static/sw.js\""}`); got != "sw.js" {
+		t.Fatalf("extractToolTargetHint quoted Path = %q want sw.js", got)
+	}
+	if got := extractToolTargetHint(`{"toolSummary":"\"Git status check\""}`); got != "Git status check" {
+		t.Fatalf("extractToolTargetHint quoted toolSummary = %q want Git status check", got)
+	}
+
 	// 1. Live agy tool_info format parses parameters + output.
 	okLine := `{"event":"step_update","step_update":{"conversation_id":"c1","step_index":3,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/etc/hostname"},"output":"1 lines, 10 bytes"}}}`
 	evs := parseAgyLine(okLine, false)
