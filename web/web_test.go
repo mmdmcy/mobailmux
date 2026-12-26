@@ -988,7 +988,7 @@ func TestIsAgySessionLockedAndPresenceAPI(t *testing.T) {
 func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 	checks := map[string][]string{
 		"static/sw.js": {
-			"mbx-web-shell-v10",
+			"mbx-web-shell-v11",
 			"/auth/",
 			"Response.error()",
 		},

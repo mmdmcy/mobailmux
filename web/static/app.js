@@ -3,8 +3,48 @@
 
   const COLLAPSED_GROUPS_KEY = "mbx-web-collapsed-groups";
   const VOICE_LANG_KEY = "mbx-web-voice-lang";
+  const DRAFTS_STORAGE_KEY = "mbx-web-drafts";
+  const MAX_STORED_DRAFTS = 40;
   const VALID_VOICE_LANGS = new Set(["", "en-US", "nl-NL"]);
   const MESSAGE_PAGE_SIZE = 40;
+
+  function loadStoredDrafts() {
+    const map = new Map();
+    try {
+      const raw = localStorage.getItem(DRAFTS_STORAGE_KEY);
+      if (!raw) return map;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (typeof k === "string" && typeof v === "string" && v !== "") {
+            map.set(k, { text: v, images: [] });
+          }
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return map;
+  }
+
+  function persistStoredDrafts(draftsMap) {
+    try {
+      const entries = [];
+      for (const [k, v] of draftsMap.entries()) {
+        if (k && v && typeof v.text === "string" && v.text !== "") {
+          entries.push([k, v.text]);
+        }
+      }
+      const trimmed = entries.slice(-MAX_STORED_DRAFTS);
+      if (trimmed.length === 0) {
+        localStorage.removeItem(DRAFTS_STORAGE_KEY);
+      } else {
+        localStorage.setItem(DRAFTS_STORAGE_KEY, JSON.stringify(Object.fromEntries(trimmed)));
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
 
   function loadVoiceLang() {
     try {
@@ -45,7 +85,7 @@
   }
 
   const state = {
-    authInfo: { host: "", oidc: false, oidc_auto: false, oidc_start: "/auth/oidc/start" },
+    authInfo: { host: "", authenticated: false, oidc: false, oidc_auto: false, oidc_start: "/auth/oidc/start" },
     host: "",
     devices: [],
     meta: { harnesses: [], roots: [], dirs: [], workspace_groups: [] },
@@ -59,9 +99,23 @@
     loadingEarlier: false,
     streaming: false,
     streamAbort: null,
+    streamSessionId: null,
+    streamDetached: false,
+    viewToken: 0,
+    selectAbort: null,
+    sessionsLoadSeq: 0,
     liveRun: null, // { startedAtMs, phase, currentTool, reconnecting }
     liveTimer: null,
+    statusErrorUntil: 0,
+    drainingQueue: false,
     pendingImages: [], // {id, url, name, mime}
+    drafts: loadStoredDrafts(), // Map<sessionId, { text, images }>
+    openDisclosures: new Set(),
+    subagents: [],
+    subagentsExpanded: false,
+    subagentsUserToggled: false,
+    subagentTimer: null,
+    queuedMessages: [],
     followBottom: true,
     pollTimer: null,
     recovering: false,
@@ -113,6 +167,13 @@
     messagesWrap: document.getElementById("messages-wrap"),
     messages: document.getElementById("messages"),
     btnLatest: document.getElementById("btn-latest"),
+    subagentsPanel: document.getElementById("subagents-panel"),
+    btnSubagentsToggle: document.getElementById("btn-subagents-toggle"),
+    subagentsDot: document.getElementById("subagents-dot"),
+    subagentsSummary: document.getElementById("subagents-summary"),
+    subagentsChevron: document.getElementById("subagents-chevron"),
+    subagentsList: document.getElementById("subagents-list"),
+    queueStrip: document.getElementById("queue-strip"),
     callBar: document.getElementById("call-bar"),
     callStatusText: document.getElementById("call-status-text"),
     callLangGroup: document.getElementById("call-lang-group"),
@@ -130,6 +191,7 @@
     fileInput: document.getElementById("file-input"),
     btnAttach: document.getElementById("btn-attach"),
     promptInput: document.getElementById("prompt-input"),
+    composerRow: document.querySelector(".composer-row"),
     btnMic: document.getElementById("btn-mic"),
     btnSend: document.getElementById("btn-send"),
     btnStop: document.getElementById("btn-stop"),
@@ -279,6 +341,11 @@
       return;
     }
     el.statusLine.classList.toggle("error", Boolean(isError));
+    if (isError) {
+      state.statusErrorUntil = Date.now() + 4500;
+    } else if (!livePhase) {
+      state.statusErrorUntil = 0;
+    }
     if (livePhase) {
       el.statusLine.classList.add("running");
       el.statusLine.dataset.phase = livePhase;
@@ -307,7 +374,9 @@
     if (!lr) return;
     const label = formatLiveRunLabel(lr);
     const phase = lr.phase || "starting";
-    setStatus(label, false, phase);
+    if (Date.now() >= state.statusErrorUntil) {
+      setStatus(label, false, phase);
+    }
     const indicators = el.messages.querySelectorAll(".live-run-indicator");
     indicators.forEach((ind) => {
       ind.dataset.phase = phase;
@@ -407,6 +476,7 @@
         const info = await res.json();
         state.authInfo = {
           host: String(info.host || ""),
+          authenticated: Boolean(info.authenticated),
           oidc: Boolean(info.oidc),
           oidc_auto: Boolean(info.oidc_auto),
           oidc_start: String(info.oidc_start || "/auth/oidc/start"),
@@ -1004,6 +1074,18 @@
           termBadge.textContent = "In terminal";
           metaLeft.appendChild(termBadge);
         }
+        if (s.running_subagents > 0) {
+          const subBadge = document.createElement("span");
+          subBadge.className = "session-subagent-pill";
+          subBadge.textContent = s.running_subagents === 1 ? "1 subagent" : `${s.running_subagents} subagents`;
+          metaLeft.appendChild(subBadge);
+        }
+        if (s.queued_count > 0) {
+          const qBadge = document.createElement("span");
+          qBadge.className = "session-queue-pill";
+          qBadge.textContent = `${s.queued_count} queued`;
+          metaLeft.appendChild(qBadge);
+        }
         if (s.active) {
           const dot = document.createElement("span");
           dot.className = "active-dot";
@@ -1052,8 +1134,8 @@
     }
     const curModel = models.some((m) => m.id === s.model) ? s.model : models[0].id;
     const curEffort = efforts.some((e) => e.id === s.effort) ? s.effort : efforts[0].id;
-    s.model = curModel;
-    s.effort = curEffort;
+    if (!s.model) s.model = curModel;
+    if (!s.effort) s.effort = curEffort;
 
     el.codexModelGroup.textContent = "";
     for (const m of models) {
@@ -1124,9 +1206,19 @@
     renderCodexControls();
   }
 
-  function buildDisclosure(summaryText, statusText, sections, hintText = "") {
+  function buildDisclosure(summaryText, statusText, sections, hintText = "", disclosureKey = "") {
     const det = document.createElement("details");
     det.className = "disclosure";
+    if (disclosureKey) {
+      det.dataset.disclosureKey = disclosureKey;
+      if (state.openDisclosures.has(disclosureKey)) {
+        det.open = true;
+      }
+      det.addEventListener("toggle", () => {
+        if (det.open) state.openDisclosures.add(disclosureKey);
+        else state.openDisclosures.delete(disclosureKey);
+      });
+    }
     const sum = document.createElement("summary");
     const left = document.createElement("span");
     left.className = "disclosure-summary-left";
@@ -1169,7 +1261,7 @@
     return det;
   }
 
-  function buildMessageEl(msg, isStreamingLast = false, nextMsg = null) {
+  function buildMessageEl(msg, isStreamingLast = false, nextMsg = null, msgKey = "") {
     const wrap = document.createElement("article");
     wrap.className = `msg msg-${msg.role}`;
 
@@ -1209,15 +1301,24 @@
     }
 
     // Assistant message
+    const baseKey = msgKey || msg.id || (msg.live ? "live" : "");
     const hasDetails = Boolean(msg.thinking) || (msg.tools && msg.tools.length > 0);
     if (hasDetails) {
       const group = document.createElement("div");
       group.className = "disclosure-group";
       if (msg.thinking) {
-        group.appendChild(buildDisclosure("Reasoning", "", [{ text: msg.thinking }]));
+        group.appendChild(buildDisclosure(
+          "Reasoning",
+          "",
+          [{ text: msg.thinking }],
+          "",
+          baseKey ? `${state.activeId || ""}:${baseKey}:thinking` : ""
+        ));
       }
       if (msg.tools && msg.tools.length > 0) {
-        for (const t of msg.tools) {
+        for (let ti = 0; ti < msg.tools.length; ti++) {
+          const t = msg.tools[ti];
+          const toolKey = baseKey ? `${state.activeId || ""}:${baseKey}:tool:${t.id || ti}` : "";
           group.appendChild(buildDisclosure(
             t.name || "Tool call",
             t.status || "",
@@ -1225,7 +1326,8 @@
               { label: "Input", text: t.input || "" },
               { label: "Output", text: t.output || "" },
             ],
-            extractToolTargetHint(t.input)
+            extractToolTargetHint(t.input),
+            toolKey
           ));
         }
       }
@@ -1324,7 +1426,9 @@
       const h2 = document.createElement("h2");
       h2.textContent = state.activeSession.title || "Ready";
       const p = document.createElement("p");
-      p.textContent = `Connected to ${state.activeSession.harness} in ${state.activeSession.cwd || "workspace"}. Send a message below to begin.`;
+      const folderLabel = state.activeSession.cwd ? basename(state.activeSession.cwd) : "workspace";
+      p.textContent = `Connected to ${state.activeSession.harness} in ${folderLabel}. Send a message below to begin.`;
+      if (state.activeSession.cwd) p.title = state.activeSession.cwd;
       empty.append(h2, p);
       el.messages.appendChild(empty);
       updateLatestPill();
@@ -1338,7 +1442,8 @@
       const isLast = i === state.messages.length - 1;
       const streamingCursor = isLast && state.streaming && state.messages[i].role === "assistant";
       const nextMsg = i + 1 < state.messages.length ? state.messages[i + 1] : null;
-      frag.appendChild(buildMessageEl(state.messages[i], streamingCursor, nextMsg));
+      const msgKey = state.messages[i].id || (state.messages[i].live ? "live" : `idx-${i}`);
+      frag.appendChild(buildMessageEl(state.messages[i], streamingCursor, nextMsg, msgKey));
     }
     el.messages.appendChild(frag);
     scrollToBottom(false);
@@ -1347,6 +1452,7 @@
   async function loadEarlierMessages() {
     if (!state.activeId || !state.hasMoreMessages || state.loadingEarlier || state.nextBefore <= 0) return;
     const sessionId = state.activeId;
+    const myToken = state.viewToken;
     const before = state.nextBefore;
     state.loadingEarlier = true;
     const existingBtn = document.getElementById("btn-load-earlier");
@@ -1358,11 +1464,13 @@
       const res = await apiFetch(
         `/api/sessions/${encodeURIComponent(sessionId)}?limit=${MESSAGE_PAGE_SIZE}&before=${before}`
       );
+      if (myToken !== state.viewToken) return;
       if (!res.ok) {
         setStatus("Could not load earlier messages.", true);
         return;
       }
       const data = await res.json();
+      if (myToken !== state.viewToken) return;
       if (state.activeId !== sessionId && state.activeId !== (data.session && data.session.id)) {
         return;
       }
@@ -1376,6 +1484,7 @@
       const prevScrollHeight = el.messagesWrap.scrollHeight;
       const prevScrollTop = el.messagesWrap.scrollTop;
 
+      const firstExisting = state.messages.length > 0 ? state.messages[0] : null;
       if (older.length > 0) {
         state.messages = older.concat(state.messages);
       }
@@ -1384,8 +1493,9 @@
       const insertRef = oldBar ? oldBar.nextSibling : el.messages.firstChild;
       if (older.length > 0) {
         const frag = document.createDocumentFragment();
-        for (const msg of older) {
-          frag.appendChild(buildMessageEl(msg, false));
+        for (let i = 0; i < older.length; i++) {
+          const nextMsg = i + 1 < older.length ? older[i + 1] : firstExisting;
+          frag.appendChild(buildMessageEl(older[i], false, nextMsg, older[i].id || `older-${before}-${i}`));
         }
         el.messages.insertBefore(frag, insertRef);
       }
@@ -1437,6 +1547,7 @@
       rm.textContent = "×";
       rm.addEventListener("click", () => {
         state.pendingImages = state.pendingImages.filter((x) => x.id !== img.id);
+        saveCurrentDraft();
         renderAttachments();
       });
       chip.append(im, rm);
@@ -1444,10 +1555,405 @@
     }
   }
 
+  // --- Per-session composer drafts ---
+  function saveCurrentDraft(sessionId = state.activeId) {
+    if (!sessionId) return;
+    const text = el.promptInput.value;
+    const images = state.pendingImages.slice();
+    if (!text && images.length === 0) {
+      state.drafts.delete(sessionId);
+    } else {
+      state.drafts.set(sessionId, { text, images });
+    }
+    persistStoredDrafts(state.drafts);
+  }
+
+  function restoreDraft(sessionId) {
+    const draft = sessionId ? state.drafts.get(sessionId) : null;
+    el.promptInput.value = draft && typeof draft.text === "string" ? draft.text : "";
+    state.pendingImages = draft && Array.isArray(draft.images) ? draft.images.slice() : [];
+    autoResizePrompt();
+    renderAttachments();
+  }
+
+  function clearDraft(sessionId) {
+    if (!sessionId) return;
+    state.drafts.delete(sessionId);
+    persistStoredDrafts(state.drafts);
+  }
+
+  function migrateDraft(oldId, newId) {
+    if (!oldId || !newId || oldId === newId) return;
+    if (state.drafts.has(oldId) && !state.drafts.has(newId)) {
+      state.drafts.set(newId, state.drafts.get(oldId));
+      state.drafts.delete(oldId);
+      persistStoredDrafts(state.drafts);
+    }
+  }
+
+  function clearAllDrafts() {
+    state.drafts.clear();
+    persistStoredDrafts(state.drafts);
+    el.promptInput.value = "";
+    state.pendingImages = [];
+    autoResizePrompt();
+    renderAttachments();
+  }
+
+  // --- Antigravity subagents panel ---
+  function isSubagentActiveStatus(status) {
+    return status === "running" || status === "waiting";
+  }
+
+  function hasActiveSubagents(subs) {
+    return Array.isArray(subs) && subs.some((s) => s && isSubagentActiveStatus(s.status));
+  }
+
+  function normalizeSubagents(raw) {
+    if (!Array.isArray(raw)) return [];
+    const now = Date.now();
+    return raw.map((s) => {
+      const elapsedSec = typeof s.elapsed_sec === "number" && Number.isFinite(s.elapsed_sec)
+        ? Math.max(0, Math.floor(s.elapsed_sec))
+        : 0;
+      const anchorMs = isSubagentActiveStatus(s.status)
+        ? (now - elapsedSec * 1000)
+        : 0;
+      return {
+        ...s,
+        elapsed_sec: elapsedSec,
+        _anchorMs: anchorMs,
+      };
+    });
+  }
+
+  function stopSubagentTimer() {
+    if (state.subagentTimer) {
+      clearInterval(state.subagentTimer);
+      state.subagentTimer = null;
+    }
+  }
+
+  function tickSubagentElapsed() {
+    if (!hasActiveSubagents(state.subagents)) {
+      stopSubagentTimer();
+      return;
+    }
+    const now = Date.now();
+    const nodes = el.subagentsList.querySelectorAll(".subagent-elapsed[data-anchor-ms]");
+    nodes.forEach((node) => {
+      const anchor = Number(node.dataset.anchorMs);
+      if (Number.isFinite(anchor) && anchor > 0) {
+        const sec = Math.max(0, Math.floor((now - anchor) / 1000));
+        node.textContent = formatElapsed(sec);
+      }
+    });
+  }
+
+  function setSubagents(raw) {
+    const prevRunning = (state.subagents || []).filter((s) => isSubagentActiveStatus(s.status)).length;
+    state.subagents = normalizeSubagents(raw);
+    const nextRunning = state.subagents.filter((s) => isSubagentActiveStatus(s.status)).length;
+    if (!state.subagentsUserToggled && nextRunning > 0) {
+      // Auto-expand when subagents are running; keep open when they finish so results stay visible.
+      state.subagentsExpanded = true;
+    }
+    renderSubagents();
+    if (prevRunning !== nextRunning) {
+      loadSessions();
+    }
+  }
+
+  function renderSubagents() {
+    const subs = state.subagents || [];
+    if (subs.length === 0) {
+      stopSubagentTimer();
+      el.subagentsPanel.hidden = true;
+      el.subagentsPanel.classList.remove("has-running");
+      el.subagentsSummary.textContent = "";
+      el.subagentsList.textContent = "";
+      el.subagentsList.hidden = true;
+      el.btnSubagentsToggle.setAttribute("aria-expanded", "false");
+      return;
+    }
+
+    const runningCount = subs.filter((s) => isSubagentActiveStatus(s.status)).length;
+    const errorCount = subs.filter((s) => s.status === "error").length;
+    const doneCount = subs.length - runningCount - errorCount;
+
+    const parts = [];
+    if (runningCount > 0) parts.push(`${runningCount} running`);
+    if (doneCount > 0) parts.push(`${doneCount} done`);
+    if (errorCount > 0) parts.push(`${errorCount} failed`);
+    el.subagentsSummary.textContent = parts.join(" · ");
+
+    el.subagentsPanel.hidden = false;
+    el.subagentsPanel.classList.toggle("has-running", runningCount > 0);
+    el.btnSubagentsToggle.setAttribute("aria-expanded", state.subagentsExpanded ? "true" : "false");
+    el.subagentsList.hidden = !state.subagentsExpanded;
+
+    if (runningCount > 0) {
+      if (!state.subagentTimer) {
+        state.subagentTimer = setInterval(tickSubagentElapsed, 1000);
+      }
+    } else {
+      stopSubagentTimer();
+    }
+
+    el.subagentsList.textContent = "";
+    if (!state.subagentsExpanded) return;
+
+    const now = Date.now();
+    const frag = document.createDocumentFragment();
+    for (const sub of subs) {
+      const card = document.createElement("div");
+      card.className = "subagent-card";
+      card.dataset.status = sub.status || "done";
+      card.dataset.subagentId = sub.id || "";
+
+      const top = document.createElement("div");
+      top.className = "subagent-card-top";
+
+      const ident = document.createElement("div");
+      ident.className = "subagent-card-ident";
+
+      const dot = document.createElement("span");
+      dot.className = "subagent-status-dot";
+      dot.setAttribute("aria-hidden", "true");
+      ident.appendChild(dot);
+
+      const roleEl = document.createElement("span");
+      roleEl.className = "subagent-role";
+      roleEl.textContent = sub.role || sub.type_name || "Subagent";
+      roleEl.title = sub.role || sub.id || "Subagent";
+      ident.appendChild(roleEl);
+
+      if (sub.type_name && sub.type_name !== sub.role) {
+        const typePill = document.createElement("span");
+        typePill.className = "subagent-pill";
+        typePill.textContent = sub.type_name;
+        ident.appendChild(typePill);
+      }
+      if (sub.model) {
+        const modelPill = document.createElement("span");
+        modelPill.className = "subagent-pill";
+        modelPill.textContent = sub.model;
+        ident.appendChild(modelPill);
+      }
+      if (sub.step_count > 0) {
+        const stepPill = document.createElement("span");
+        stepPill.className = "subagent-pill";
+        stepPill.textContent = `${sub.step_count} ${sub.step_count === 1 ? "step" : "steps"}`;
+        ident.appendChild(stepPill);
+      }
+
+      const right = document.createElement("div");
+      right.className = "subagent-card-right";
+
+      const stLabel = document.createElement("span");
+      stLabel.className = "subagent-status-label";
+      stLabel.textContent = sub.status || "done";
+      right.appendChild(stLabel);
+
+      const elapsedEl = document.createElement("span");
+      elapsedEl.className = "subagent-elapsed";
+      if (isSubagentActiveStatus(sub.status) && sub._anchorMs > 0) {
+        elapsedEl.dataset.anchorMs = String(sub._anchorMs);
+        elapsedEl.textContent = formatElapsed(Math.max(0, Math.floor((now - sub._anchorMs) / 1000)));
+      } else {
+        elapsedEl.textContent = formatElapsed(sub.elapsed_sec || 0);
+      }
+      right.appendChild(elapsedEl);
+
+      top.append(ident, right);
+      card.appendChild(top);
+
+      if (sub.current_activity) {
+        const act = document.createElement("div");
+        act.className = "subagent-activity";
+        act.textContent = sub.current_activity;
+        act.title = sub.current_activity;
+        card.appendChild(act);
+      }
+
+      const hasExtra = Boolean(sub.prompt || sub.latest_output || sub.error || (sub.tools && sub.tools.length > 0));
+      if (hasExtra) {
+        const det = document.createElement("details");
+        det.className = "subagent-details";
+        const dKey = `subagent:${state.activeId || ""}:${sub.id}`;
+        if (state.openDisclosures.has(dKey)) {
+          det.open = true;
+        }
+        det.addEventListener("toggle", () => {
+          if (det.open) state.openDisclosures.add(dKey);
+          else state.openDisclosures.delete(dKey);
+        });
+
+        const sum = document.createElement("summary");
+        sum.textContent = "Details";
+        det.appendChild(sum);
+
+        const body = document.createElement("div");
+        body.className = "subagent-details-body";
+
+        if (sub.prompt) {
+          const wrap = document.createElement("div");
+          const lbl = document.createElement("span");
+          lbl.className = "subagent-detail-label";
+          lbl.textContent = "Task";
+          const txt = document.createElement("pre");
+          txt.className = "subagent-detail-text";
+          txt.textContent = sub.prompt;
+          wrap.append(lbl, txt);
+          body.appendChild(wrap);
+        }
+
+        if (sub.tools && sub.tools.length > 0) {
+          const wrap = document.createElement("div");
+          const lbl = document.createElement("span");
+          lbl.className = "subagent-detail-label";
+          lbl.textContent = "Recent tool calls";
+          const ul = document.createElement("ul");
+          ul.className = "subagent-tools-list";
+          for (const t of sub.tools) {
+            const li = document.createElement("li");
+            li.className = "subagent-tool-row";
+            const nameEl = document.createElement("span");
+            nameEl.className = "subagent-tool-name";
+            nameEl.textContent = formatToolDisplay(t.name, t.input) || t.name || "tool";
+            const stEl = document.createElement("span");
+            const stNorm = String(t.status || "").toLowerCase();
+            stEl.className = "subagent-tool-status" + (isToolInProgress(stNorm) ? " running" : "");
+            stEl.textContent = t.status || "done";
+            li.append(nameEl, stEl);
+            ul.appendChild(li);
+          }
+          wrap.append(lbl, ul);
+          body.appendChild(wrap);
+        }
+
+        if (sub.latest_output) {
+          const wrap = document.createElement("div");
+          const lbl = document.createElement("span");
+          lbl.className = "subagent-detail-label";
+          lbl.textContent = "Latest output";
+          const txt = document.createElement("pre");
+          txt.className = "subagent-detail-text";
+          txt.textContent = sub.latest_output;
+          wrap.append(lbl, txt);
+          body.appendChild(wrap);
+        }
+
+        if (sub.error) {
+          const wrap = document.createElement("div");
+          const lbl = document.createElement("span");
+          lbl.className = "subagent-detail-label";
+          lbl.textContent = "Error";
+          const txt = document.createElement("pre");
+          txt.className = "subagent-detail-text subagent-detail-error";
+          txt.textContent = sub.error;
+          wrap.append(lbl, txt);
+          body.appendChild(wrap);
+        }
+
+        det.appendChild(body);
+        card.appendChild(det);
+      }
+
+      frag.appendChild(card);
+    }
+    el.subagentsList.appendChild(frag);
+  }
+
+  // --- Queued follow-up messages UI ---
+  function setQueuedMessages(items) {
+    state.queuedMessages = Array.isArray(items) ? items.slice() : [];
+    renderQueueStrip();
+  }
+
+  function renderQueueStrip() {
+    el.queueStrip.textContent = "";
+    const items = state.queuedMessages || [];
+    if (items.length === 0) {
+      el.queueStrip.hidden = true;
+      return;
+    }
+    el.queueStrip.hidden = false;
+
+    const header = document.createElement("div");
+    header.className = "queue-strip-header";
+    const title = document.createElement("span");
+    title.textContent = state.streaming
+      ? `Queued (${items.length}) — sends automatically when current turn finishes`
+      : `Queued (${items.length}) — paused`;
+    header.appendChild(title);
+
+    if (!state.streaming && state.activeSession) {
+      const drainBtn = document.createElement("button");
+      drainBtn.type = "button";
+      drainBtn.className = "btn btn-primary btn-queue-drain";
+      drainBtn.disabled = state.drainingQueue;
+      drainBtn.textContent = state.drainingQueue ? "Sending…" : "Send now";
+      drainBtn.addEventListener("click", drainQueuedMessages);
+      header.appendChild(drainBtn);
+    }
+    el.queueStrip.appendChild(header);
+
+    const list = document.createElement("div");
+    list.className = "queue-strip-items";
+    for (let i = 0; i < items.length; i++) {
+      const q = items[i];
+      const row = document.createElement("div");
+      row.className = "queue-item";
+      row.dataset.queueId = q.id;
+
+      const left = document.createElement("div");
+      left.className = "queue-item-left";
+
+      const idx = document.createElement("span");
+      idx.className = "queue-item-idx";
+      idx.textContent = `#${i + 1}`;
+      left.appendChild(idx);
+
+      const textEl = document.createElement("span");
+      textEl.className = "queue-item-text";
+      textEl.textContent = q.text || "(image attachment)";
+      textEl.title = q.text || "(image attachment)";
+      left.appendChild(textEl);
+
+      if (q.images && q.images.length > 0) {
+        const imgBadge = document.createElement("span");
+        imgBadge.className = "queue-item-badge";
+        imgBadge.textContent = q.images.length === 1 ? "1 image" : `${q.images.length} images`;
+        left.appendChild(imgBadge);
+      }
+
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.className = "queue-item-remove";
+      rm.setAttribute("aria-label", "Remove queued message");
+      rm.title = "Remove from queue";
+      rm.textContent = "×";
+      rm.addEventListener("click", () => removeQueuedMessage(q.id));
+
+      row.append(left, rm);
+      list.appendChild(row);
+    }
+    el.queueStrip.appendChild(list);
+  }
+
   function setStreaming(active) {
     state.streaming = active;
-    el.btnSend.hidden = active;
+    if (el.composerRow) {
+      el.composerRow.classList.toggle("streaming-mode", active);
+    }
+    el.btnSend.hidden = false;
+    el.btnSend.textContent = active ? "Queue" : "Send";
+    el.btnSend.classList.toggle("queue-mode", active);
+    el.btnSend.setAttribute("aria-label", active ? "Queue follow-up message" : "Send message");
+    el.promptInput.placeholder = active ? "Queue a follow-up message…" : "Message...";
     el.btnStop.hidden = !active;
+    renderQueueStrip();
   }
 
   function autoResizePrompt() {
@@ -1460,6 +1966,10 @@
   async function bootstrap() {
     try {
       await fetchAuthInfo();
+      if (!state.authInfo.authenticated) {
+        await showAuth();
+        return;
+      }
       const metaRes = await apiFetch("/api/meta");
       if (metaRes.ok) {
         state.meta = await metaRes.json();
@@ -1483,17 +1993,21 @@
   }
 
   async function loadSessions() {
+    const seq = ++state.sessionsLoadSeq;
     try {
       const res = await apiFetch("/api/sessions");
+      if (seq !== state.sessionsLoadSeq) return;
       if (!res.ok) {
         setStatus("Could not refresh conversations.", true);
         return;
       }
       const data = await res.json();
+      if (seq !== state.sessionsLoadSeq) return;
       state.sessions = data.sessions || [];
       renderSessions();
     } catch (err) {
-      if (err && err.message !== "Authentication required") {
+      if (seq !== state.sessionsLoadSeq) return;
+      if (err && err.name !== "AbortError" && err.message !== "Authentication required") {
         setStatus(formatFetchError(err, "Could not refresh conversations."), true);
       }
     }
@@ -1506,6 +2020,16 @@
     }
   }
 
+  function detachStream() {
+    if (state.streamAbort) {
+      state.streamDetached = true;
+      const ac = state.streamAbort;
+      state.streamAbort = null;
+      state.streamSessionId = null;
+      ac.abort();
+    }
+  }
+
   function cancelRecovery() {
     if (state.recoveryCancel) {
       const fn = state.recoveryCancel;
@@ -1514,6 +2038,35 @@
       state.recovering = false;
       fn();
     }
+  }
+
+  function beginViewTransition(nextId, opts = {}) {
+    if (!opts.skipSaveDraft && state.activeId) {
+      saveCurrentDraft(state.activeId);
+    }
+    if (voice.dictating) stopDictation();
+    const myToken = ++state.viewToken;
+    detachStream();
+    stopPoll();
+    cancelRecovery();
+    if (state.selectAbort) {
+      state.selectAbort.abort();
+      state.selectAbort = null;
+    }
+    stopLiveRun();
+    stopSubagentTimer();
+    state.loadingEarlier = false;
+    state.activeId = nextId || null;
+    state.subagentsUserToggled = false;
+    state.subagentsExpanded = false;
+    state.subagents = [];
+    state.queuedMessages = [];
+    if (!opts.skipRestoreDraft) {
+      restoreDraft(nextId || null);
+    }
+    renderSubagents();
+    renderQueueStrip();
+    return myToken;
   }
 
   function buildMessagesWithActiveRun(data, reconnecting = false) {
@@ -1545,22 +2098,55 @@
   }
 
   async function selectSession(id, keepScroll = false) {
-    stopPoll();
-    cancelRecovery();
-    state.loadingEarlier = false;
+    if (!id) return;
+    let myToken;
+    if (keepScroll) {
+      if (state.activeId && id !== state.activeId) return;
+      stopPoll();
+      if (state.selectAbort) {
+        state.selectAbort.abort();
+        state.selectAbort = null;
+      }
+      myToken = state.viewToken;
+    } else {
+      myToken = beginViewTransition(id);
+      renderSessions();
+    }
+
+    const ac = new AbortController();
+    state.selectAbort = ac;
+
     try {
-      const res = await apiFetch(`/api/sessions/${encodeURIComponent(id)}?limit=${MESSAGE_PAGE_SIZE}`);
+      const res = await apiFetch(
+        `/api/sessions/${encodeURIComponent(id)}?limit=${MESSAGE_PAGE_SIZE}`,
+        { signal: ac.signal }
+      );
+      if (myToken !== state.viewToken) return;
       if (!res.ok) {
         setStatus("Could not load conversation.", true);
         return;
       }
       const data = await res.json();
+      if (myToken !== state.viewToken) return;
+      if (keepScroll && state.activeId && state.activeId !== id && state.activeId !== data.session.id) {
+        return;
+      }
+
+      if (data.session && data.session.id && data.session.id !== id) {
+        migrateDraft(id, data.session.id);
+      }
       state.activeId = data.session.id;
       state.activeSession = data.session;
       state.activeSession.active = Boolean(data.active);
       state.totalMessages = typeof data.total_messages === "number" ? data.total_messages : (data.messages || []).length;
       state.hasMoreMessages = Boolean(data.has_more);
       state.nextBefore = typeof data.next_before === "number" ? data.next_before : 0;
+
+      setQueuedMessages(data.queued_messages || []);
+      const subs = Array.isArray(data.subagents)
+        ? data.subagents
+        : (data.active_run && Array.isArray(data.active_run.subagents) ? data.active_run.subagents : []);
+      setSubagents(subs);
 
       if (data.active) {
         state.messages = buildMessagesWithActiveRun(data, false);
@@ -1578,14 +2164,29 @@
       renderMessages();
       if (!keepScroll) scrollToBottom(true);
 
-      if (data.active && !state.streamAbort) {
-        state.pollTimer = setTimeout(() => selectSession(state.activeId, true), 1500);
+      const activeSubs = hasActiveSubagents(state.subagents);
+      stopPoll();
+      if ((data.active || activeSubs) && !state.streamAbort && myToken === state.viewToken) {
+        const pollId = state.activeId;
+        const pollToken = myToken;
+        const intervalMs = data.active ? 1500 : 2000;
+        state.pollTimer = setTimeout(() => {
+          if (state.viewToken === pollToken && state.activeId === pollId && !state.streamAbort) {
+            selectSession(pollId, true);
+          }
+        }, intervalMs);
       } else if (!data.active && keepScroll) {
         loadSessions();
       }
     } catch (err) {
+      if (err && err.name === "AbortError") return;
+      if (myToken !== state.viewToken) return;
       if (err && err.message !== "Authentication required") {
         setStatus(formatFetchError(err, "Could not load conversation."), true);
+      }
+    } finally {
+      if (state.selectAbort === ac) {
+        state.selectAbort = null;
       }
     }
   }
@@ -1598,17 +2199,22 @@
       openNewDialog();
       return;
     }
+    const harness = (cur && (cur.harness === "codex" || cur.harness === "agy")) ? cur.harness : state.selectedHarness;
     el.btnNewSameFolder.disabled = true;
     try {
+      const payload = {
+        harness,
+        cwd,
+        model: (cur && cur.model) || "",
+        title: "",
+      };
+      if (harness === "codex" && cur && cur.effort) {
+        payload.effort = cur.effort;
+      }
       const res = await apiFetch("/api/sessions", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          harness: "agy",
-          cwd,
-          model: (cur && cur.model) || "",
-          title: "",
-        }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -1616,20 +2222,21 @@
         openNewDialog();
         return;
       }
-      stopPoll();
-      cancelRecovery();
-      stopLiveRun();
+      beginViewTransition(data.id);
       setStreaming(false);
-      state.activeId = data.id;
       state.activeSession = data;
       state.messages = [];
       state.totalMessages = 0;
       state.hasMoreMessages = false;
       state.nextBefore = 0;
+      if (!state.sessions.some((s) => s.id === data.id)) {
+        state.sessions = [data, ...state.sessions];
+      }
       setStatus("");
       renderHeader();
+      renderSessions();
       renderMessages();
-      await loadSessions();
+      loadSessions();
       if (window.matchMedia && window.matchMedia("(pointer: fine)").matches) {
         el.promptInput.focus();
       }
@@ -2010,6 +2617,7 @@
         return;
       }
       state.pendingImages.push(data);
+      saveCurrentDraft();
       renderAttachments();
       setStatus("");
     } catch {
@@ -2018,7 +2626,7 @@
   }
 
   // --- SSE reconnect recovery ---
-  async function recoverActiveTurn(sessionId, preSendTotal) {
+  async function recoverActiveTurn(sessionId, preSendTotal, expectedToken = state.viewToken, onNotReceived = null) {
     cancelRecovery();
     state.recovering = true;
     let cancelled = false;
@@ -2061,8 +2669,10 @@
 
     try {
       while (!cancelled && Date.now() < deadline) {
+        if (expectedToken !== state.viewToken) return "switched";
         try {
           const res = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}?limit=${MESSAGE_PAGE_SIZE}`);
+          if (expectedToken !== state.viewToken) return "switched";
           if (!res.ok) {
             consecutiveFailures++;
             if (consecutiveFailures > 10) {
@@ -2074,13 +2684,22 @@
             consecutiveFailures = 0;
             const data = await res.json();
             if (cancelled) return "cancelled";
-            if (state.activeId && state.activeId !== sessionId && state.activeId !== data.session.id) {
+            if (expectedToken !== state.viewToken || !state.activeId || (state.activeId !== sessionId && state.activeId !== data.session.id)) {
               return "switched";
+            }
+            if (data.session && data.session.id && data.session.id !== sessionId) {
+              migrateDraft(sessionId, data.session.id);
             }
             state.activeId = data.session.id;
             state.activeSession = data.session;
             state.activeSession.active = Boolean(data.active);
             renderHeader();
+
+            setQueuedMessages(data.queued_messages || []);
+            const subs = Array.isArray(data.subagents)
+              ? data.subagents
+              : (data.active_run && Array.isArray(data.active_run.subagents) ? data.active_run.subagents : []);
+            setSubagents(subs);
 
             const serverMsgs = Array.isArray(data.messages) ? data.messages : [];
             const serverTotal = typeof data.total_messages === "number" ? data.total_messages : serverMsgs.length;
@@ -2098,6 +2717,9 @@
                 setStatus("Turn interrupted on server before reply completed — resend or tap Refresh.", true);
               } else {
                 setStatus("Connection interrupted before server received message.", true);
+                if (typeof onNotReceived === "function") {
+                  onNotReceived();
+                }
               }
               setStreaming(false);
               renderMessages();
@@ -2112,6 +2734,7 @@
             scrollToBottom(false);
           }
         } catch (err) {
+          if (expectedToken !== state.viewToken) return "switched";
           if (err && err.message === "Authentication required") {
             stopLiveRun();
             return "error";
@@ -2126,9 +2749,15 @@
         await waitMs(1500);
       }
 
-      if (!cancelled && state.activeId) {
+      if (!cancelled && expectedToken === state.viewToken && state.activeId) {
         updateLiveRun({ reconnecting: false });
-        state.pollTimer = setTimeout(() => selectSession(state.activeId, true), 1500);
+        stopPoll();
+        const pollId = state.activeId;
+        state.pollTimer = setTimeout(() => {
+          if (state.viewToken === expectedToken && state.activeId === pollId && !state.streamAbort) {
+            selectSession(pollId, true);
+          }
+        }, 1500);
         return "still_active";
       }
       return "cancelled";
@@ -2139,12 +2768,159 @@
     }
   }
 
-  // --- Sending & SSE streaming ---
-  async function sendMessage() {
-    if (state.streaming) return;
+  // --- Follow-up queueing ---
+  async function enqueueMessage(overrideText = null) {
     if (voice.dictating) stopDictation();
-    const text = el.promptInput.value.trim();
-    const images = [...state.pendingImages];
+    const useOverride = typeof overrideText === "string";
+    const rawText = useOverride ? overrideText : el.promptInput.value;
+    const text = rawText.trim();
+    const images = useOverride ? [] : [...state.pendingImages];
+    if (!text && images.length === 0) return;
+
+    if (!state.activeSession) {
+      openNewDialog();
+      return;
+    }
+
+    const targetId = state.activeSession.id;
+    const myToken = state.viewToken;
+    const prevText = useOverride ? null : el.promptInput.value;
+    const prevImages = useOverride ? null : [...state.pendingImages];
+
+    if (!useOverride) {
+      el.promptInput.value = "";
+      autoResizePrompt();
+      state.pendingImages = [];
+      clearDraft(targetId);
+      renderAttachments();
+    }
+
+    const payload = {
+      text,
+      image_ids: images.map((i) => i.id),
+    };
+    if (state.activeSession.harness === "codex") {
+      if (state.activeSession.model) payload.model = state.activeSession.model;
+      if (state.activeSession.effort) payload.effort = state.activeSession.effort;
+    }
+
+    try {
+      const res = await apiFetch(`/api/sessions/${encodeURIComponent(targetId)}/queue`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (!useOverride && myToken === state.viewToken && state.activeId === targetId && !el.promptInput.value) {
+          el.promptInput.value = prevText || "";
+          state.pendingImages = prevImages || [];
+          saveCurrentDraft(targetId);
+          autoResizePrompt();
+          renderAttachments();
+        }
+        if (myToken === state.viewToken) {
+          setStatus(data.error || `Could not queue message (${res.status})`, true);
+        }
+        return;
+      }
+      if (myToken !== state.viewToken) {
+        loadSessions();
+        return;
+      }
+      if (data.session_id && data.session_id !== targetId) {
+        migrateDraft(targetId, data.session_id);
+        state.activeId = data.session_id;
+        if (state.activeSession) {
+          state.activeSession.id = data.session_id;
+          state.activeSession.source = "managed";
+        }
+      }
+      setQueuedMessages(data.queued_messages || []);
+      loadSessions();
+      if (data.started && !state.streamAbort) {
+        selectSession(data.session_id || targetId, true);
+      }
+    } catch (err) {
+      if (!useOverride && myToken === state.viewToken && state.activeId === targetId && !el.promptInput.value) {
+        el.promptInput.value = prevText || "";
+        state.pendingImages = prevImages || [];
+        saveCurrentDraft(targetId);
+        autoResizePrompt();
+        renderAttachments();
+      }
+      if (myToken === state.viewToken && err && err.message !== "Authentication required") {
+        setStatus(formatFetchError(err, "Could not queue message."), true);
+      }
+    }
+  }
+
+  async function removeQueuedMessage(qid) {
+    if (!state.activeSession || !qid) return;
+    const id = state.activeSession.id;
+    const myToken = state.viewToken;
+    try {
+      const res = await apiFetch(`/api/sessions/${encodeURIComponent(id)}/queue/${encodeURIComponent(qid)}`, {
+        method: "DELETE",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (myToken !== state.viewToken) return;
+      if (Array.isArray(data.queued_messages)) {
+        setQueuedMessages(data.queued_messages);
+      } else if (res.ok) {
+        setQueuedMessages(state.queuedMessages.filter((x) => x.id !== qid));
+      }
+      loadSessions();
+    } catch {
+      // ignore
+    }
+  }
+
+  async function drainQueuedMessages() {
+    if (!state.activeSession || state.streaming || state.drainingQueue) return;
+    const id = state.activeSession.id;
+    const myToken = state.viewToken;
+    state.drainingQueue = true;
+    renderQueueStrip();
+    try {
+      const res = await apiFetch(`/api/sessions/${encodeURIComponent(id)}/queue/drain`, {
+        method: "POST",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (myToken !== state.viewToken) return;
+      if (!res.ok) {
+        setStatus(data.error || "Could not send queued message.", true);
+        return;
+      }
+      if (Array.isArray(data.queued_messages)) {
+        setQueuedMessages(data.queued_messages);
+      }
+      if (data.started) {
+        selectSession(data.session_id || id, true);
+      }
+    } catch (err) {
+      if (myToken === state.viewToken && err && err.message !== "Authentication required") {
+        setStatus(formatFetchError(err, "Could not send queued message."), true);
+      }
+    } finally {
+      state.drainingQueue = false;
+      if (myToken === state.viewToken) {
+        renderQueueStrip();
+      }
+    }
+  }
+
+  // --- Sending & SSE streaming ---
+  async function sendMessage(overrideText = null) {
+    if (state.streaming) {
+      await enqueueMessage(overrideText);
+      return;
+    }
+    if (voice.dictating) stopDictation();
+    const useOverride = typeof overrideText === "string";
+    const rawText = useOverride ? overrideText : el.promptInput.value;
+    const text = rawText.trim();
+    const images = useOverride ? [] : [...state.pendingImages];
     if (!text && images.length === 0) return;
 
     if (!state.activeSession) {
@@ -2154,13 +2930,24 @@
 
     stopPoll();
     cancelRecovery();
+    if (state.selectAbort) {
+      state.selectAbort.abort();
+      state.selectAbort = null;
+    }
 
+    const myToken = state.viewToken;
     const targetId = state.activeSession.id;
     const preSendTotal = Math.max(state.totalMessages, state.messages.length);
-    el.promptInput.value = "";
-    autoResizePrompt();
-    state.pendingImages = [];
-    renderAttachments();
+    const prevDraftText = useOverride ? null : el.promptInput.value;
+    const prevDraftImages = useOverride ? null : [...state.pendingImages];
+
+    if (!useOverride) {
+      el.promptInput.value = "";
+      autoResizePrompt();
+      state.pendingImages = [];
+      clearDraft(targetId);
+      renderAttachments();
+    }
     setStatus("");
 
     state.messages.push({
@@ -2176,27 +2963,37 @@
       thinking: "",
       tools: [],
       usage: null,
+      live: true,
       created_at: new Date().toISOString(),
     };
     state.messages.push(assistantMsg);
     state.followBottom = true;
     const ac = new AbortController();
     state.streamAbort = ac;
+    state.streamSessionId = targetId;
+    state.streamDetached = false;
     setStreaming(true);
     startLiveRun({ startedAtMs: Date.now(), phase: "starting", currentTool: "", reconnecting: false });
     renderMessages();
     scrollToBottom(true);
 
+    let recoveryTargetId = targetId;
+    const isStillCurrent = () =>
+      !state.streamDetached &&
+      myToken === state.viewToken &&
+      (state.activeId === targetId || state.activeId === recoveryTargetId);
+
     let rafQueued = false;
     const scheduleRender = () => {
-      if (rafQueued) return;
+      if (rafQueued || !isStillCurrent()) return;
       rafQueued = true;
       requestAnimationFrame(() => {
         rafQueued = false;
+        if (!isStillCurrent()) return;
         const nodes = el.messages.children;
         const last = nodes[nodes.length - 1];
-        if (last) {
-          const updated = buildMessageEl(assistantMsg, state.streaming);
+        if (last && last.classList && last.classList.contains("msg-assistant")) {
+          const updated = buildMessageEl(assistantMsg, state.streaming, null, "live");
           el.messages.replaceChild(updated, last);
           scrollToBottom(false);
         } else {
@@ -2205,11 +3002,23 @@
       });
     };
 
-    let recoveryTargetId = targetId;
     let sawDone = false;
+    let sawError = false;
     let sawCancelled = false;
+    let sawHasQueued = false;
     let needsRecovery = false;
     let httpFailed = false;
+    let wasDetached = false;
+
+    const restoreUnsentDraft = () => {
+      if (!useOverride && isStillCurrent() && !el.promptInput.value) {
+        el.promptInput.value = prevDraftText || "";
+        state.pendingImages = prevDraftImages || [];
+        saveCurrentDraft(targetId);
+        autoResizePrompt();
+        renderAttachments();
+      }
+    };
 
     try {
       const sendPayload = {
@@ -2227,11 +3036,32 @@
         signal: ac.signal,
       });
 
+      if (!isStillCurrent()) {
+        wasDetached = true;
+        return;
+      }
+
       if (!res.ok || !res.body) {
         httpFailed = true;
         const errData = await res.json().catch(() => ({}));
-        state.messages.pop();
-        state.messages.push({ role: "error", text: errData.error || `Request failed (${res.status})` });
+        if (isStillCurrent()) {
+          state.messages.pop(); // drop optimistic assistant placeholder
+          if (res.status === 409) {
+            // Turn became active on server right before send; restore draft and sync live state.
+            state.messages.pop(); // drop optimistic user message
+            restoreUnsentDraft();
+            stopLiveRun();
+            setStreaming(false);
+            selectSession(targetId, true);
+            return;
+          }
+          state.messages.push({ role: "error", text: errData.error || `Request failed (${res.status})` });
+          restoreUnsentDraft();
+          stopLiveRun();
+          setStreaming(false);
+          renderMessages();
+          scrollToBottom(false);
+        }
         return;
       }
 
@@ -2240,6 +3070,10 @@
       let buf = "";
 
       const handleEvent = (evType, rawData) => {
+        if (!isStillCurrent()) {
+          wasDetached = true;
+          return;
+        }
         let ev;
         try {
           ev = JSON.parse(rawData);
@@ -2249,6 +3083,9 @@
         switch (evType || ev.type) {
           case "meta":
             if (ev.session_id) {
+              if (ev.session_id !== targetId) {
+                migrateDraft(targetId, ev.session_id);
+              }
               recoveryTargetId = ev.session_id;
               if (ev.session_id !== state.activeId) {
                 state.activeId = ev.session_id;
@@ -2305,18 +3142,37 @@
               scheduleRender();
             }
             break;
+          case "subagents":
+            if (Array.isArray(ev.subagents)) {
+              setSubagents(ev.subagents);
+            }
+            break;
+          case "queue":
+            if (Array.isArray(ev.queued_messages)) {
+              setQueuedMessages(ev.queued_messages);
+            }
+            break;
           case "usage":
-            if (ev.usage) assistantMsg.usage = ev.usage;
+            if (ev.usage) {
+              assistantMsg.usage = ev.usage;
+              scheduleRender();
+            }
             break;
           case "error":
+            sawError = true;
             if (ev.error) {
               state.messages.push({ role: "error", text: ev.error });
+              renderMessages();
+              scrollToBottom(false);
             }
             break;
           case "done":
             sawDone = true;
             if (ev.cancelled) {
               sawCancelled = true;
+            }
+            if (ev.has_queued) {
+              sawHasQueued = true;
             }
             break;
         }
@@ -2325,6 +3181,10 @@
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
+        if (!isStillCurrent()) {
+          wasDetached = true;
+          break;
+        }
         buf += decoder.decode(value, { stream: true });
         let sep;
         while ((sep = buf.indexOf("\n\n")) !== -1) {
@@ -2343,20 +3203,30 @@
         }
       }
 
-      if (!sawDone && !ac.signal.aborted) {
+      if (!sawDone && !sawError && !ac.signal.aborted && isStillCurrent()) {
         needsRecovery = true;
       }
     } catch (err) {
-      if (err && err.name !== "AbortError" && err.message !== "Authentication required") {
+      if (state.streamDetached || myToken !== state.viewToken) {
+        wasDetached = true;
+      } else if (err && err.name !== "AbortError" && err.message !== "Authentication required") {
         needsRecovery = true;
       }
     } finally {
-      state.streamAbort = null;
+      if (state.streamAbort === ac) {
+        state.streamAbort = null;
+        state.streamSessionId = null;
+      }
+    }
+
+    if (wasDetached || !isStillCurrent()) {
+      loadSessions();
+      return;
     }
 
     if (needsRecovery && !httpFailed) {
-      const outcome = await recoverActiveTurn(recoveryTargetId, preSendTotal);
-      if (outcome !== "still_active") {
+      const outcome = await recoverActiveTurn(recoveryTargetId, preSendTotal, myToken, restoreUnsentDraft);
+      if (outcome !== "still_active" && outcome !== "switched" && myToken === state.viewToken) {
         stopLiveRun();
         setStreaming(false);
         renderMessages();
@@ -2366,6 +3236,7 @@
     }
 
     finalizeToolStatuses(assistantMsg.tools, sawCancelled || ac.signal.aborted);
+    assistantMsg.live = false;
     stopLiveRun();
     setStreaming(false);
     if (sawCancelled || ac.signal.aborted) {
@@ -2380,11 +3251,21 @@
     }
     renderMessages();
     loadSessions();
+
+    if (sawHasQueued || (!sawCancelled && state.queuedMessages.length > 0)) {
+      selectSession(recoveryTargetId, true);
+    } else if (state.activeSession && state.activeSession.harness === "agy") {
+      // Refresh once to pull final subagent state if any ran during the turn.
+      if (state.subagents.length > 0 || hasActiveSubagents(state.subagents)) {
+        selectSession(recoveryTargetId, true);
+      }
+    }
   }
 
   async function stopTurn() {
     if (!state.activeSession) return;
     const id = state.activeSession.id;
+    const myToken = state.viewToken;
     stopLiveRun();
     setStatus("Stopping…");
     stopPoll();
@@ -2394,11 +3275,13 @@
     } catch {
       // ignore
     }
-    if (state.streamAbort) {
+    if (myToken !== state.viewToken) return;
+    if (state.streamAbort && state.streamSessionId === id) {
+      state.streamDetached = false;
       state.streamAbort.abort();
     } else {
       setTimeout(() => {
-        if (state.activeId === id) selectSession(id, true);
+        if (state.viewToken === myToken && state.activeId === id) selectSession(id, true);
       }, 350);
     }
   }
@@ -2934,9 +3817,7 @@
         scheduleCallStep(150, gen, async () => {
           if (!voice.callActive || gen !== voice.callGeneration) return;
           const prevCount = state.messages.length;
-          el.promptInput.value = spoken;
-          autoResizePrompt();
-          await sendMessage();
+          await sendMessage(spoken);
           if (!voice.callActive || gen !== voice.callGeneration) return;
 
           // Find newest assistant reply from this turn.
@@ -3072,11 +3953,9 @@
     el.headerDeviceSelect.addEventListener("change", () => handleDeviceSwitch(el.headerDeviceSelect));
   }
   document.getElementById("btn-sign-out").addEventListener("click", async () => {
-    stopPoll();
-    cancelRecovery();
-    stopLiveRun();
+    beginViewTransition(null, { skipSaveDraft: true, skipRestoreDraft: true });
     setStreaming(false);
-    stopDictation();
+    clearAllDrafts();
     endCallMode();
     await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
     if (state.authInfo.oidc) {
@@ -3089,11 +3968,20 @@
     state.totalMessages = 0;
     state.hasMoreMessages = false;
     state.nextBefore = 0;
+    state.dismissedTerminalNotices.clear();
     renderSessions();
     renderHeader();
     renderMessages();
     await showAuth();
   });
+
+  if (el.btnSubagentsToggle) {
+    el.btnSubagentsToggle.addEventListener("click", () => {
+      state.subagentsUserToggled = true;
+      state.subagentsExpanded = !state.subagentsExpanded;
+      renderSubagents();
+    });
+  }
 
   el.btnNewSameFolder.addEventListener("click", createNewChatInSameFolder);
   el.btnDismissTerminalNotice.addEventListener("click", () => {
@@ -3133,16 +4021,15 @@
       selectSession(state.activeId, true);
     } else if (state.activeId && state.streamAbort) {
       const id = state.activeId;
+      const myToken = state.viewToken;
       apiFetch(`/api/sessions/${encodeURIComponent(id)}?limit=1`)
         .then((r) => (r.ok ? r.json() : null))
         .then((data) => {
-          if (!data || state.activeId !== id) return;
-          if (!data.active && state.streamAbort) {
+          if (!data || myToken !== state.viewToken || state.activeId !== id) return;
+          if (!data.active && state.streamAbort && state.streamSessionId === id) {
             // Stream stalled while backgrounded and turn already completed on server.
-            state.streamAbort.abort();
-            setTimeout(() => {
-              if (state.activeId === id) selectSession(id, true);
-            }, 60);
+            detachStream();
+            selectSession(id, true);
           } else if (data.active && data.active_run) {
             const ar = data.active_run;
             updateLiveRun({
@@ -3150,6 +4037,8 @@
               phase: ar.phase || "starting",
               currentTool: ar.current_tool || "",
             });
+            if (Array.isArray(data.subagents)) setSubagents(data.subagents);
+            if (Array.isArray(data.queued_messages)) setQueuedMessages(data.queued_messages);
           }
         })
         .catch(() => {});
@@ -3172,9 +4061,9 @@
     const id = state.activeSession.id;
     const res = await apiFetch(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" });
     if (res.ok) {
-      stopPoll();
-      cancelRecovery();
-      stopLiveRun();
+      clearDraft(id);
+      state.dismissedTerminalNotices.delete(id);
+      beginViewTransition(null, { skipSaveDraft: true });
       setStreaming(false);
       state.activeId = null;
       state.activeSession = null;
@@ -3250,8 +4139,10 @@
     }
   });
 
+  let creatingSession = false;
   el.newForm.addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (creatingSession) return;
     el.newError.hidden = true;
     const cwd = el.newCwdInput.value.trim();
     if (!cwd) {
@@ -3260,46 +4151,59 @@
       el.newCwdSearch.focus();
       return;
     }
-    const h = getHarnessMeta(state.selectedHarness);
-    const hasEfforts = Boolean(h && Array.isArray(h.efforts) && h.efforts.length > 0);
-    const res = await apiFetch("/api/sessions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        harness: state.selectedHarness,
-        cwd,
-        model: el.newModelSelect.value || "",
-        effort: hasEfforts ? state.selectedEffort : "",
-        title: el.newTitleInput.value.trim(),
-      }),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      el.newError.textContent = data.error || "Failed to create session.";
-      el.newError.hidden = false;
-      return;
+    const submitBtn = el.newForm.querySelector('button[type="submit"]');
+    creatingSession = true;
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      const h = getHarnessMeta(state.selectedHarness);
+      const hasEfforts = Boolean(h && Array.isArray(h.efforts) && h.efforts.length > 0);
+      const res = await apiFetch("/api/sessions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          harness: state.selectedHarness,
+          cwd,
+          model: el.newModelSelect.value || "",
+          effort: hasEfforts ? state.selectedEffort : "",
+          title: el.newTitleInput.value.trim(),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        el.newError.textContent = data.error || "Failed to create session.";
+        el.newError.hidden = false;
+        return;
+      }
+      el.newDialog.close();
+      beginViewTransition(data.id);
+      setStreaming(false);
+      state.activeSession = data;
+      state.messages = [];
+      state.totalMessages = 0;
+      state.hasMoreMessages = false;
+      state.nextBefore = 0;
+      if (!state.sessions.some((s) => s.id === data.id)) {
+        state.sessions = [data, ...state.sessions];
+      }
+      setStatus("");
+      renderHeader();
+      renderSessions();
+      renderMessages();
+      loadSessions();
+      el.promptInput.focus();
+    } finally {
+      creatingSession = false;
+      if (submitBtn) submitBtn.disabled = false;
     }
-    el.newDialog.close();
-    stopPoll();
-    cancelRecovery();
-    stopLiveRun();
-    setStreaming(false);
-    state.activeId = data.id;
-    state.activeSession = data;
-    state.messages = [];
-    state.totalMessages = 0;
-    state.hasMoreMessages = false;
-    state.nextBefore = 0;
-    renderHeader();
-    renderMessages();
-    await loadSessions();
-    el.promptInput.focus();
   });
 
-  el.btnSend.addEventListener("click", sendMessage);
+  el.btnSend.addEventListener("click", () => sendMessage());
   el.btnStop.addEventListener("click", stopTurn);
 
-  el.promptInput.addEventListener("input", autoResizePrompt);
+  el.promptInput.addEventListener("input", () => {
+    autoResizePrompt();
+    saveCurrentDraft();
+  });
   el.promptInput.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
       e.preventDefault();

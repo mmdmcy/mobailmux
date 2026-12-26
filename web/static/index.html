@@ -78,6 +78,20 @@
         </button>
       </section>
 
+      <section id="subagents-panel" class="subagents-panel" aria-label="Subagents" hidden>
+        <div class="subagents-inner">
+          <button id="btn-subagents-toggle" class="subagents-header" type="button" aria-expanded="false">
+            <span class="subagents-header-left">
+              <span id="subagents-dot" class="subagents-dot" aria-hidden="true"></span>
+              <span class="subagents-title">Subagents</span>
+              <span id="subagents-summary" class="subagents-summary"></span>
+            </span>
+            <span id="subagents-chevron" class="subagents-chevron" aria-hidden="true">▾</span>
+          </button>
+          <div id="subagents-list" class="subagents-list" hidden></div>
+        </div>
+      </section>
+
       <footer class="composer-bar">
         <div id="drop-hint" class="drop-hint" hidden>Drop images to attach</div>
         <div id="composer-inner" class="composer-inner">
@@ -106,6 +120,7 @@
               <button id="btn-dismiss-terminal-notice" class="icon-btn notice-dismiss" type="button" title="Dismiss" aria-label="Dismiss terminal notice">×</button>
             </div>
           </div>
+          <div id="queue-strip" class="queue-strip" role="region" aria-label="Queued follow-up messages" hidden></div>
           <div id="attachment-strip" class="attachment-strip" hidden></div>
           <div id="codex-controls" class="codex-controls" role="region" aria-label="Codex model and reasoning effort" hidden>
             <div id="codex-model-group" class="compact-seg" role="radiogroup" aria-label="Codex model"></div>
