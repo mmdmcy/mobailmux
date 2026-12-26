@@ -853,7 +853,7 @@ class MbxUiTmuxTest(unittest.TestCase):
         self.tmux(self.outer, "send-keys", "-t", "harness", "-l", "\x1b[<0;25;3M\x1b[<32;35;3M\x1b[<0;35;3m")
         self.wait_for(lambda: self.tmux(
             self.inner, "display-message", "-p", "-t", view_pane, "#{pane_active}"
-        ).stdout.strip() == "1", timeout=2.0)
+        ).stdout.strip() == "1")
         self.tmux(self.outer, "send-keys", "-t", "harness", "-l", "after-scroll-drag")
         self.wait_for(lambda: b"after-scroll-drag" in out.read_bytes())
 
@@ -863,7 +863,7 @@ class MbxUiTmuxTest(unittest.TestCase):
         self.tmux(self.outer, "send-keys", "-t", "harness", "-l", "\x1b[<0;50;22M\x1b[<0;50;22m")
         self.wait_for(lambda: self.tmux(
             self.inner, "display-message", "-p", "-t", view_pane, "#{pane_active}"
-        ).stdout.strip() == "1", timeout=2.0)
+        ).stdout.strip() == "1")
 
         # Resizing wider keeps the scroll split intact (no 3-column scramble).
         self.tmux(self.outer, "resize-window", "-t", "harness", "-x", "180", "-y", "40")
