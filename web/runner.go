@@ -411,13 +411,45 @@ func (r *ActiveRun) finalize(cancelled bool) (text, thinking string, tools []Too
 }
 
 func (m *RunManager) finish(sessionID string, run *ActiveRun) {
-	m.finishAndPopNext(sessionID, run, false)
+	m.finishAndPopNext(sessionID, run, false, nil)
 }
 
-// finishAndPopNext closes the completed run and, when allowDrain is true and
-// messages are queued for sessionID, atomically pops the next queued message
-// and installs its ActiveRun so active state never flickers between turns.
-func (m *RunManager) finishAndPopNext(sessionID string, run *ActiveRun, allowDrain bool) (next *QueuedMessage, nextRun *ActiveRun, nextCtx context.Context, nextCancel context.CancelFunc) {
+// finishAndPopNext atomically releases (or transitions to the next queued turn)
+// the active slot in RunManager BEFORE emitting the final done event and closing
+// subscribers, so a client sending the next turn immediately upon receiving
+// `event: done` never races into a spurious 409 Conflict.
+func (m *RunManager) finishAndPopNext(sessionID string, run *ActiveRun, allowDrain bool, doneEv *StreamEvent) (next *QueuedMessage, nextRun *ActiveRun, nextCtx context.Context, nextCancel context.CancelFunc) {
+	m.mu.Lock()
+	if m.runs[sessionID] == run {
+		if allowDrain {
+			q := m.queues[sessionID]
+			if len(q) > 0 {
+				first := q[0]
+				rest := q[1:]
+				if len(rest) == 0 {
+					delete(m.queues, sessionID)
+				} else {
+					m.queues[sessionID] = rest
+				}
+				ctx, cancel := context.WithCancel(context.Background())
+				nr := newActiveRun(cancel)
+				m.runs[sessionID] = nr
+				next, nextRun, nextCtx, nextCancel = &first, nr, ctx, cancel
+			} else {
+				delete(m.runs, sessionID)
+			}
+		} else {
+			delete(m.runs, sessionID)
+		}
+	}
+	m.mu.Unlock()
+
+	if doneEv != nil {
+		ev := *doneEv
+		ev.HasQueued = next != nil
+		run.emit(ev)
+	}
+
 	run.mu.Lock()
 	run.closed = true
 	for ch := range run.subs {
@@ -427,29 +459,7 @@ func (m *RunManager) finishAndPopNext(sessionID string, run *ActiveRun, allowDra
 	run.mu.Unlock()
 	close(run.done)
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.runs[sessionID] != run {
-		return nil, nil, nil, nil
-	}
-	if allowDrain {
-		q := m.queues[sessionID]
-		if len(q) > 0 {
-			first := q[0]
-			rest := q[1:]
-			if len(rest) == 0 {
-				delete(m.queues, sessionID)
-			} else {
-				m.queues[sessionID] = rest
-			}
-			ctx, cancel := context.WithCancel(context.Background())
-			nr := newActiveRun(cancel)
-			m.runs[sessionID] = nr
-			return &first, nr, ctx, cancel
-		}
-	}
-	delete(m.runs, sessionID)
-	return nil, nil, nil, nil
+	return next, nextRun, nextCtx, nextCancel
 }
 
 func (r *ActiveRun) subscribe() (chan StreamEvent, func()) {

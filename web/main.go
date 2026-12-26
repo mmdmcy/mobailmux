@@ -1026,13 +1026,7 @@ func (s *server) runSessionTurnAsync(runCtx context.Context, cancelRun context.C
 			}
 		})
 
-		willDrain := !cancelled && s.runs.hasQueued(sess.ID)
-		if doneEv != nil {
-			doneEv.HasQueued = willDrain
-			run.emit(*doneEv)
-		}
-
-		nextItem, nextRun, nextCtx, nextCancel := s.runs.finishAndPopNext(sess.ID, run, !cancelled)
+		nextItem, nextRun, nextCtx, nextCancel := s.runs.finishAndPopNext(sess.ID, run, !cancelled, doneEv)
 		if nextItem != nil && nextRun != nil {
 			s.startQueuedTurn(nextCtx, nextCancel, nextRun, sess.ID, *nextItem)
 		}
