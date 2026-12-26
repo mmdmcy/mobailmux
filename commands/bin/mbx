@@ -31,6 +31,7 @@ Usage:
   mbx r <a-j>
   mbx status [a-j]
   mbx check [a-j]
+  mbx detach
   mbx stop <a-j|all>
   mbx save
   mbx restore
@@ -47,6 +48,7 @@ Commands:
   r, resume   Create or return to a terminal.
   status      Show whether each terminal is IDLE, ACTIVE, EXITED, or EMPTY.
   check       Guess whether work is ongoing from tmux's last activity time.
+  detach      Leave this terminal or mbx ui while keeping slots running.
   stop        Stop one terminal, or all Mobailmux terminals.
   save        Save now. Mobailmux also saves every 30s in the background.
   restore     After a reboot, bring saved terminals back (mbx ui does this too).
@@ -86,7 +88,8 @@ Examples:
   mbx config agent-user lmagent
   mbx agent claude
 
-New terminals start in your home directory. Detach with Ctrl-b d.
+New terminals start in your home directory. Detach with mbx detach, Ctrl-b d,
+or × detach in mbx ui. Closing the last terminal in mbx ui exits the UI.
 Close a terminal by quitting its program and typing exit, or with mbx stop.
 Mouse-wheel scrolling is enabled in every Mobailmux terminal.
 Mobailmux never runs, clears, or restarts commands inside a terminal, except
@@ -1406,6 +1409,9 @@ ui_click() {
     S)
       ui_scroll_toggle "$ui"
       ;;
+    Q)
+      tmux kill-session -t "=$ui" 2>/dev/null || true
+      ;;
   esac
 }
 
@@ -1428,12 +1434,25 @@ ui_view() {
         tmux kill-session -t "=$ui" 2>/dev/null || true
         return 0
       fi
-      # The slot was stopped; show another one.
+      # The slot was stopped; show another one, or exit when none remain.
+      if [[ -n "$(ui_get "$ui" @mbx_scroll_pane)" ]]; then
+        ui_scroll_close "$ui"
+      fi
       next="$(first_slot existing || true)"
-      tmux set-option -t "=$ui:" @mbx_view "${next:+$(session_name "$next")}"
+      if [[ -z "$next" ]]; then
+        tmux kill-session -t "=$ui" 2>/dev/null || true
+        return 0
+      fi
+      tmux set-option -t "=$ui:" @mbx_view "$(session_name "$next")"
+      ui_redraw "$ui"
     else
-      printf '\033[H\033[2J\n  No terminals.\n  Tap + new.\n'
-      sleep 1
+      next="$(first_slot existing || true)"
+      if [[ -z "$next" ]]; then
+        tmux kill-session -t "=$ui" 2>/dev/null || true
+        return 0
+      fi
+      tmux set-option -t "=$ui:" @mbx_view "$(session_name "$next")"
+      ui_redraw "$ui"
     fi
   done
 }
@@ -1531,6 +1550,9 @@ ui_render() {
     out+=$'\033[K\n\033[2m'"$label"$'\033[0m\033[K\n'
   fi
   rows+=".S"
+  printf -v label ' %-*.*s' "$((width - 1))" "$((width - 1))" "× detach"
+  out+=$'\033[2m'"$label"$'\033[0m\033[K\n'
+  rows+="Q"
   map_name=@mbx_rows map="$rows"
   frame=$'\033[H'"$out"$'\033[J'
 }
@@ -1540,7 +1562,7 @@ ui_render() {
 ui_tabs() {
   local width="$1" plus="$2" n="${#tab_slots[@]}" budget cap=0 used len
   local i label tab_width fill bar=$'\033[?7l' cols=""
-  budget=$(( width - 1 - 4 * n - 3 * plus ))
+  budget=$(( width - 1 - 4 * n - 3 * plus - 3 ))
   for label in "${tab_labels[@]}"; do
     (( ${#label} > cap )) && cap=${#label}
   done
@@ -1566,6 +1588,8 @@ ui_tabs() {
     bar+=" "$'\033[36m'"+"$'\033[0m'" "
     cols+="+++"
   fi
+  bar+=" "$'\033[2m'"×"$'\033[0m'" "
+  cols+="QQQ"
   map_name=@mbx_cols map="$cols"
   frame=$'\033[H\033[J'"$bar"
 }
@@ -2018,6 +2042,12 @@ main() {
         slot="$(require_slot "$2")"
         stop_slots "$slot"
       fi
+      ;;
+    detach)
+      [[ $# -eq 1 ]] || die "detach does not accept arguments"
+      need_tmux
+      [[ -n "${TMUX:-}" && -n "$(self_slot)" ]] || die "not inside a Mobailmux terminal"
+      tmux detach-client
       ;;
     who)
       shift

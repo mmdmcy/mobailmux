@@ -559,6 +559,96 @@ class MbxUiTmuxTest(unittest.TestCase):
             == ["mbx-a", "mbx-b", "mbx-c"]
         )
 
+    def test_exiting_last_slot_closes_ui_cleanly(self) -> None:
+        self.tmux(self.inner, "new-session", "-d", "-s", "mbx-a", "bash --norc --noprofile")
+        self.tmux(self.inner, "new-session", "-d", "-s", "mbx-b", "bash --norc --noprofile")
+        command = (
+            f"env -u TMUX TMUX_TMPDIR={self.inner} {MBX} ui; "
+            "echo MBX_UI_EXITED; sleep 600"
+        )
+        self.tmux(
+            self.outer, "new-session", "-d", "-s", "harness",
+            "-x", "100", "-y", "20", command,
+        )
+        self.wait_for(lambda: self.viewed_sessions() == ["mbx-a"])
+
+        # Closing slot a while slot b remains switches the UI to slot b.
+        self.tmux(self.outer, "send-keys", "-t", "harness", "exit", "Enter")
+        self.wait_for(lambda: self.viewed_sessions() == ["mbx-b"])
+        self.assertNotIn("MBX_UI_EXITED", self.screen())
+
+        # Closing the last remaining slot exits mbx ui cleanly back to the shell.
+        self.tmux(self.outer, "send-keys", "-t", "harness", "exit", "Enter")
+        self.wait_for(lambda: "MBX_UI_EXITED" in self.screen())
+        self.assertNotIn("No terminals", self.screen())
+        self.assertEqual(
+            self.tmux(self.inner, "ls", "-F", "#S", check=False).stdout.split(),
+            [],
+        )
+
+    def test_detach_controls_and_command_leave_ui_keeping_slots(self) -> None:
+        self.tmux(self.inner, "new-session", "-d", "-s", "mbx-a", "bash --norc --noprofile")
+
+        # 1. Sidebar "× detach" closes the UI while keeping mbx-a alive.
+        command = (
+            f"env -u TMUX TMUX_TMPDIR={self.inner} {MBX} ui; "
+            "echo DETACHED_SIDE; sleep 600"
+        )
+        self.tmux(
+            self.outer, "new-session", "-d", "-s", "harness",
+            "-x", "100", "-y", "20", command,
+        )
+        self.wait_for(lambda: "× detach" in self.screen())
+        rows = self.ui_option("@mbx_rows")
+        self.tap(rows.index("Q") + 1)
+        self.wait_for(lambda: "DETACHED_SIDE" in self.screen())
+        self.assertEqual(
+            self.tmux(self.inner, "ls", "-F", "#S").stdout.split(),
+            ["mbx-a"],
+        )
+        self.tmux(self.outer, "kill-session", "-t", "harness")
+
+        # 2. Top tab bar "×" closes the UI while keeping mbx-a alive.
+        command = (
+            f"env -u TMUX TMUX_TMPDIR={self.inner} {MBX} ui; "
+            "echo DETACHED_TOP; sleep 600"
+        )
+        self.tmux(
+            self.outer, "new-session", "-d", "-s", "harness",
+            "-x", "50", "-y", "20", command,
+        )
+        self.wait_for(lambda: "Q" in self.ui_option("@mbx_cols"))
+        cols = self.ui_option("@mbx_cols")
+        self.tap(1, cols.index("Q") + 1)
+        self.wait_for(lambda: "DETACHED_TOP" in self.screen())
+        self.assertEqual(
+            self.tmux(self.inner, "ls", "-F", "#S").stdout.split(),
+            ["mbx-a"],
+        )
+        self.tmux(self.outer, "kill-session", "-t", "harness")
+
+        # 3. `mbx detach` inside a viewed slot closes the UI keeping mbx-a alive.
+        command = (
+            f"env -u TMUX TMUX_TMPDIR={self.inner} {MBX} ui; "
+            "echo DETACHED_CMD; sleep 600"
+        )
+        self.tmux(
+            self.outer, "new-session", "-d", "-s", "harness",
+            "-x", "100", "-y", "20", command,
+        )
+        self.wait_for(lambda: self.viewed_sessions() == ["mbx-a"])
+        self.tmux(self.outer, "send-keys", "-t", "harness", f"{MBX} detach", "Enter")
+        self.wait_for(lambda: "DETACHED_CMD" in self.screen())
+        self.assertEqual(
+            self.tmux(self.inner, "ls", "-F", "#S").stdout.split(),
+            ["mbx-a"],
+        )
+
+        # 4. `mbx detach` outside tmux fails cleanly.
+        outside = self.mbx_inner("detach")
+        self.assertNotEqual(outside.returncode, 0)
+        self.assertIn("not inside a Mobailmux terminal", outside.stderr)
+
     def test_sidebar_comes_back_after_it_exits(self) -> None:
         self.tmux(self.inner, "new-session", "-d", "-s", "mbx-a", "sleep 600")
         command = f"env -u TMUX TMUX_TMPDIR={self.inner} {MBX} ui; sleep 600"
@@ -603,7 +693,8 @@ class MbxUiTmuxTest(unittest.TestCase):
         self.wait_for(lambda: " c" in self.screen().splitlines()[0])
         first, border = self.screen().splitlines()[:2]
         self.assertTrue(first.startswith(" a○ "), first)
-        self.assertTrue(first.rstrip().endswith("+"), first)
+        self.assertIn(" + ", first)
+        self.assertTrue(first.rstrip().endswith("×"), first)
         self.assertNotIn("MOBAILMUX", self.screen())
         self.assertEqual(set(border), {"─"})
         self.wait_for(lambda: self.viewed_sessions() == ["mbx-a"])

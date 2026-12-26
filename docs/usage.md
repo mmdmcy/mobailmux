@@ -13,6 +13,7 @@ mbx check      # estimate which commands are working or quiet
 mbx check b    # check terminal b
 mbx status     # inspect all ten terminals from outside tmux
 mbx status b   # inspect terminal b
+mbx detach     # leave this terminal or mbx ui (slots keep running)
 mbx stop a     # stop terminal a
 mbx stop all   # stop every Mobailmux terminal
 mbx save       # save now (it also saves every 30s in the background)
@@ -29,7 +30,8 @@ command, launch a harness, clear the screen, change an existing slot's working
 directory, or restart a process.
 
 To close a terminal, quit what runs in it and type `exit` at its shell, or use
-`mbx stop a`. Detach without stopping your work with `Ctrl-b d`. Running `mbx r a` later
+`mbx stop a`. Detach without stopping your work with `mbx detach`, `Ctrl-b d`,
+or `× detach` (`×` on the tab row) in `mbx ui`. Running `mbx r a` later
 returns to exactly the terminal you left.
 
 Mouse support is enabled for each Mobailmux slot, including existing slots when
@@ -71,6 +73,9 @@ works the same over SSH from a phone as on the desktop.
    site         │
                 │
  + new          │
+                │
+ ↑ scroll       │
+ × detach       │
 ```
 
 On a window narrower than 80 columns, such as a phone in portrait over SSH,
@@ -79,8 +84,8 @@ width. Each tab shows the slot, its signal, and its folder; folder names
 shrink evenly until every tab fits.
 
 ```text
- a○ ~  b● site  c● api  +
-──────────────────────────
+ a○ ~  b● site  c● api  +  ×
+────────────────────────────
 alice@laptop ~/projects/site %
 ```
 
@@ -95,10 +100,11 @@ program instead of the folder, `mbx config tab-label program` (see
   signals as `mbx check`.
 - Keys, `Ctrl-b`, scrolling, and `mbx r <slot>` all work normally inside the
   shown slot.
-- `Ctrl-b d` closes the UI. Your slots keep running.
+- `× detach` (or `×` on the tab row), `mbx detach`, or `Ctrl-b d` closes the UI.
+  Your slots keep running.
 - To close a slot for good, quit what runs in it (for example `/exit` in
   Claude Code, Codex or Antigravity), then type `exit` at the shell. The UI moves on to
-  another slot, and the slot will not come back after a reboot.
+  another slot, or exits cleanly back to your shell when it was the last one, and the slot will not come back after a reboot.
 
 Copying works with the mouse: highlight text and it lands in the system
 clipboard (`pbcopy` on macOS, `wl-copy` or `xclip` on Linux), and so do copies
