@@ -414,7 +414,7 @@ func filteredEnv() []string {
 	raw := os.Environ()
 	out := make([]string, 0, len(raw))
 	for _, kv := range raw {
-		if strings.HasPrefix(kv, "MBX_WEB_TOKEN=") {
+		if strings.HasPrefix(kv, "MBX_WEB_TOKEN=") || strings.HasPrefix(kv, "MBX_WEB_OIDC_CLIENT_SECRET=") {
 			continue
 		}
 		out = append(out, kv)

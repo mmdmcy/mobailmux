@@ -1,7 +1,5 @@
-const SHELL_CACHE = "mbx-web-shell-v9";
+const SHELL_CACHE = "mbx-web-shell-v10";
 const SHELL_ASSETS = [
-  "/",
-  "/index.html",
   "/style.css",
   "/app.js",
   "/manifest.webmanifest",
@@ -31,8 +29,9 @@ self.addEventListener("fetch", (event) => {
   if (req.method !== "GET") return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
-  // Never cache API, SSE, or uploaded media responses.
-  if (url.pathname.startsWith("/api/")) return;
+  // Never intercept API, auth/OIDC, or uploaded media requests.
+  if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/auth/")) return;
+  if (req.mode === "navigate") return;
 
   event.respondWith(
     fetch(req)

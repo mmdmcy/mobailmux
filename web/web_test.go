@@ -988,7 +988,8 @@ func TestIsAgySessionLockedAndPresenceAPI(t *testing.T) {
 func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 	checks := map[string][]string{
 		"static/sw.js": {
-			"mbx-web-shell-v9",
+			"mbx-web-shell-v10",
+			"/auth/",
 			"Response.error()",
 		},
 		"static/style.css": {
@@ -1020,6 +1021,9 @@ func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 			"id=\"codex-controls\"",
 			"id=\"new-effort-field\"",
 			"id=\"effort-options\"",
+			"id=\"sidebar-device-select\"",
+			"id=\"header-device-select\"",
+			"id=\"btn-auth-sso\"",
 			"placeholder=\"Message...\"",
 		},
 		"static/app.js": {
@@ -1046,6 +1050,9 @@ func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 			"loadEarlierMessages",
 			"btn-load-earlier",
 			"formatFetchError",
+			"renderDeviceControls",
+			"handleDeviceSwitch",
+			"/api/auth/info",
 		},
 	}
 

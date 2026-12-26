@@ -30,9 +30,31 @@ On first start, `mbx-web` binds to loopback (`127.0.0.1:7348`) and creates a ran
 | `--roots` | `MBX_WEB_ROOTS` | `~/Documents,~/Code,~` |
 | `--agy-bin` | `MBX_WEB_AGY_BIN` | `agy` |
 | `--codex-bin` | `MBX_WEB_CODEX_BIN` | `codex` |
+| `--host-name` | `MBX_WEB_HOST_NAME` | Short system hostname |
+| `--devices` | `MBX_WEB_DEVICES` | Optional comma-separated `name=url` device switcher links |
+| `--devices-file` | `MBX_WEB_DEVICES_FILE` | Optional JSON file of `[{"name","url"}]` device switcher links |
+| `--oidc-issuer` | `MBX_WEB_OIDC_ISSUER` | Optional OpenID Connect issuer URL |
+| `--oidc-client-id` | `MBX_WEB_OIDC_CLIENT_ID` | Optional OpenID Connect client ID |
+| `--oidc-client-secret` / `--oidc-client-secret-file` | `MBX_WEB_OIDC_CLIENT_SECRET` / `MBX_WEB_OIDC_CLIENT_SECRET_FILE` | Optional OpenID Connect client secret (stripped from child CLIs) |
+| `--oidc-redirect-url` | `MBX_WEB_OIDC_REDIRECT_URL` | Optional OpenID Connect callback URL (`/auth/oidc/callback`) |
+| `--oidc-allowed-subjects` / `--oidc-allowed-emails` | `MBX_WEB_OIDC_ALLOWED_SUBJECTS` / `MBX_WEB_OIDC_ALLOWED_EMAILS` | Optional comma-separated OIDC identity allowlist |
+| `--oidc-auto-login` | `MBX_WEB_OIDC_AUTO_LOGIN` | `true` when OIDC is enabled (`/?local=1` opens local token fallback) |
 | `--init-token` | — | Create token file if missing and exit |
 
-You can also pass a token directly with `MBX_WEB_TOKEN` (it is stripped from child CLI processes).
+You can also pass a token directly with `MBX_WEB_TOKEN` (it is stripped from child CLI processes along with `MBX_WEB_OIDC_CLIENT_SECRET`).
+
+### Optional device switcher and OIDC single sign-on
+
+Each `mbx-web` instance manages only the local sessions on its own machine — sessions are never synced across devices. To switch between multiple machines without interrupting running turns on either side, pass `--devices` or `--devices-file` with each instance's URL:
+
+```json
+[
+  {"name": "workstation", "url": "https://workstation.example:8462/"},
+  {"name": "laptop", "url": "https://laptop.example:8462/"}
+]
+```
+
+When all instances share an optional OpenID Connect (OIDC) provider, signing in once covers every device automatically; local token sign-in remains available at `/?local=1` if the identity provider is offline.
 
 ### Running under systemd (user service)
 
@@ -75,7 +97,7 @@ Use the `https://<host>.<tailnet>.ts.net:8462` URL printed by Tailscale. Trusted
 
 ## Security notes
 
-- All API routes except `GET /api/health` and `POST /api/auth/login` fail closed without a valid bearer token or derived `HttpOnly; SameSite=Strict` session cookie (`Secure` is set automatically over HTTPS).
+- All API routes except `GET /api/health`, `GET /api/auth/info`, and `POST /api/auth/login` fail closed without a valid bearer token or derived `HttpOnly` session cookie (`Secure` is set automatically over HTTPS; local token login uses `SameSite=Strict`, OIDC login uses `SameSite=Lax` with `Sec-Fetch-Site: cross-site` rejection on state-changing requests).
 - Workspace directories (`cwd`) are canonicalized with symlink resolution and restricted to `--roots`.
 - Image uploads are capped at 20 MiB, verified with MIME sniffing (`png`, `jpeg`, `webp`, `gif` only), saved with `0600` permissions, and served behind auth with `X-Content-Type-Options: nosniff`.
 - The service worker caches the UI shell only and never caches `/api/*` responses.

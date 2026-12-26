@@ -12,12 +12,17 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 )
 
 const (
-	sessionCookieName = "mbx_web_session"
-	cookieMessageTag  = "mbx-web-session-v1"
+	sessionCookieName    = "mbx_web_session"
+	cookieMessageTag     = "mbx-web-session-v1"
+	oidcSessionPrefix    = "oidc."
+	oidcSessionKeyTag    = "mbx-web-oidc-session-v1"
+	oidcFlowKeyTag       = "mbx-web-oidc-flow-v1"
 )
 
 // TokenAuth validates bearer tokens and derived HttpOnly session cookies.
@@ -83,7 +88,50 @@ func (a *TokenAuth) matchToken(candidate string) bool {
 	return subtle.ConstantTimeCompare(c, a.token) == 1
 }
 
+func (a *TokenAuth) deriveKey(tag string) []byte {
+	mac := hmac.New(sha256.New, a.token)
+	mac.Write([]byte(tag))
+	return mac.Sum(nil)
+}
+
+func (a *TokenAuth) mintOIDCSessionCookie(expiresAt time.Time) (string, error) {
+	nonceBuf := make([]byte, 16)
+	if _, err := rand.Read(nonceBuf); err != nil {
+		return "", err
+	}
+	payload := fmt.Sprintf("%s%d.%s", oidcSessionPrefix, expiresAt.Unix(), hex.EncodeToString(nonceBuf))
+	mac := hmac.New(sha256.New, a.deriveKey(oidcSessionKeyTag))
+	mac.Write([]byte(payload))
+	return payload + "." + hex.EncodeToString(mac.Sum(nil)), nil
+}
+
+func (a *TokenAuth) matchOIDCCookie(candidate string, now time.Time) bool {
+	if !strings.HasPrefix(candidate, oidcSessionPrefix) {
+		return false
+	}
+	rest := strings.TrimPrefix(candidate, oidcSessionPrefix)
+	parts := strings.Split(rest, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	exp, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || now.Unix() >= exp {
+		return false
+	}
+	payload := oidcSessionPrefix + parts[0] + "." + parts[1]
+	mac := hmac.New(sha256.New, a.deriveKey(oidcSessionKeyTag))
+	mac.Write([]byte(payload))
+	want := hex.EncodeToString(mac.Sum(nil))
+	if len(parts[2]) != len(want) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(parts[2]), []byte(want)) == 1
+}
+
 func (a *TokenAuth) matchCookie(candidate string) bool {
+	if a.matchOIDCCookie(candidate, time.Now()) {
+		return true
+	}
 	c := []byte(candidate)
 	want := []byte(a.cookieValue)
 	if len(c) != len(want) {
@@ -100,7 +148,16 @@ func (a *TokenAuth) isAuthorized(r *http.Request) bool {
 		return false
 	}
 	if cookie, err := r.Cookie(sessionCookieName); err == nil {
-		return a.matchCookie(cookie.Value)
+		if !a.matchCookie(cookie.Value) {
+			return false
+		}
+		// Defense-in-depth CSRF guard for cookie-authenticated state changes.
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+			if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+				return false
+			}
+		}
+		return true
 	}
 	return false
 }

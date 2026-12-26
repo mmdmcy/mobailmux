@@ -45,6 +45,9 @@
   }
 
   const state = {
+    authInfo: { host: "", oidc: false, oidc_auto: false, oidc_start: "/auth/oidc/start" },
+    host: "",
+    devices: [],
     meta: { harnesses: [], roots: [], dirs: [], workspace_groups: [] },
     sessions: [],
     activeId: null,
@@ -96,6 +99,11 @@
     drawerScrim: document.getElementById("drawer-scrim"),
     sessionList: document.getElementById("session-list"),
     sessionSearch: document.getElementById("session-search"),
+    sidebarHostBadge: document.getElementById("sidebar-host-badge"),
+    sidebarDeviceBar: document.getElementById("sidebar-device-bar"),
+    sidebarDeviceSelect: document.getElementById("sidebar-device-select"),
+    headerHostBadge: document.getElementById("header-host-badge"),
+    headerDeviceSelect: document.getElementById("header-device-select"),
     chatTitle: document.getElementById("chat-title"),
     chatSubtitle: document.getElementById("chat-subtitle"),
     chatTerminalBadge: document.getElementById("chat-terminal-badge"),
@@ -128,6 +136,9 @@
     statusLine: document.getElementById("status-line"),
     authDialog: document.getElementById("auth-dialog"),
     authForm: document.getElementById("auth-form"),
+    authHostPill: document.getElementById("auth-host-pill"),
+    authSsoWrap: document.getElementById("auth-sso-wrap"),
+    btnAuthSso: document.getElementById("btn-auth-sso"),
     authToken: document.getElementById("auth-token"),
     authError: document.getElementById("auth-error"),
     newDialog: document.getElementById("new-dialog"),
@@ -359,24 +370,152 @@
     return fallback || raw;
   }
 
+  function authErrorMessage(code) {
+    switch (String(code || "").trim()) {
+      case "provider_unavailable":
+        return "SSO sign-in is unreachable right now. You can use your local access token.";
+      case "login_cancelled":
+        return "SSO sign-in was cancelled.";
+      case "flow_expired":
+        return "SSO sign-in timed out. Please try again.";
+      case "not_allowed":
+        return "This account is not permitted to access this device.";
+      case "invalid_response":
+      case "exchange_failed":
+      case "verify_failed":
+      case "session_failed":
+      case "start_failed":
+        return "SSO sign-in could not be completed. Try again or use your access token.";
+      default:
+        return "";
+    }
+  }
+
+  function currentAuthQuery() {
+    const params = new URLSearchParams(window.location.search || "");
+    return {
+      local: Boolean(params.get("local")),
+      loggedOut: Boolean(params.get("logged_out")),
+      authError: params.get("auth_error") || "",
+    };
+  }
+
+  async function fetchAuthInfo() {
+    try {
+      const res = await fetch("/api/auth/info", { credentials: "same-origin" });
+      if (res.ok) {
+        const info = await res.json();
+        state.authInfo = {
+          host: String(info.host || ""),
+          oidc: Boolean(info.oidc),
+          oidc_auto: Boolean(info.oidc_auto),
+          oidc_start: String(info.oidc_start || "/auth/oidc/start"),
+        };
+        if (state.authInfo.host && !state.host) {
+          state.host = state.authInfo.host;
+          renderDeviceControls();
+        }
+      }
+    } catch {
+      // keep defaults
+    }
+    return state.authInfo;
+  }
+
+  function renderDeviceControls() {
+    const host = String(state.host || state.authInfo.host || "").trim();
+    const devices = Array.isArray(state.devices) ? state.devices : [];
+    document.title = host ? `mbx-web · ${host}` : "mbx-web";
+
+    if (el.authHostPill) {
+      el.authHostPill.textContent = host;
+      el.authHostPill.hidden = !host;
+    }
+
+    const multi = devices.length > 1;
+    if (el.sidebarHostBadge) {
+      el.sidebarHostBadge.textContent = host;
+      el.sidebarHostBadge.hidden = multi || !host;
+    }
+    if (el.headerHostBadge) {
+      el.headerHostBadge.textContent = host;
+      el.headerHostBadge.hidden = multi || !host;
+    }
+    if (el.sidebarDeviceBar) {
+      el.sidebarDeviceBar.hidden = !multi;
+    }
+    if (el.headerDeviceSelect) {
+      el.headerDeviceSelect.hidden = !multi;
+    }
+
+    if (!multi) return;
+
+    const options = [];
+    let hasCurrent = false;
+    for (const d of devices) {
+      if (!d || !d.name || !d.url) continue;
+      const isCur = Boolean(d.current) || (host && d.name.toLowerCase() === host.toLowerCase());
+      if (isCur) hasCurrent = true;
+      options.push({ name: d.name, url: d.url, current: isCur });
+    }
+    if (!hasCurrent && host) {
+      options.unshift({ name: host, url: "", current: true });
+    }
+
+    for (const sel of [el.sidebarDeviceSelect, el.headerDeviceSelect]) {
+      if (!sel) continue;
+      sel.textContent = "";
+      for (const opt of options) {
+        const o = document.createElement("option");
+        o.value = opt.current ? "" : opt.url;
+        o.textContent = opt.current ? `${opt.name} (this device)` : opt.name;
+        o.selected = opt.current;
+        sel.appendChild(o);
+      }
+    }
+  }
+
+  function handleDeviceSwitch(selectEl) {
+    if (!selectEl) return;
+    const targetUrl = String(selectEl.value || "").trim();
+    if (!targetUrl) return;
+    // Navigate directly without cancelling or interrupting any active turn on this device.
+    window.location.assign(targetUrl);
+  }
+
   async function apiFetch(path, opts = {}) {
     const res = await fetch(path, {
       credentials: "same-origin",
       ...opts,
     });
     if (res.status === 401 && path !== "/api/auth/login") {
-      showAuth();
+      await showAuth();
       throw new Error("Authentication required");
     }
     return res;
   }
 
-  function showAuth(msg = "") {
-    el.authError.textContent = msg;
-    el.authError.hidden = !msg;
+  async function showAuth(msg = "") {
+    await fetchAuthInfo();
+    const q = currentAuthQuery();
+    if (state.authInfo.oidc && state.authInfo.oidc_auto && !q.local && !q.loggedOut && !q.authError && !msg) {
+      window.location.replace(state.authInfo.oidc_start || "/auth/oidc/start");
+      return;
+    }
+    if (el.authSsoWrap) {
+      el.authSsoWrap.hidden = !state.authInfo.oidc;
+    }
+    if (el.btnAuthSso) {
+      el.btnAuthSso.href = state.authInfo.oidc_start || "/auth/oidc/start";
+    }
+    const displayMsg = msg || authErrorMessage(q.authError);
+    el.authError.textContent = displayMsg;
+    el.authError.hidden = !displayMsg;
     if (!el.authDialog.open) {
       el.authDialog.showModal();
-      setTimeout(() => el.authToken.focus(), 40);
+      if (!state.authInfo.oidc) {
+        setTimeout(() => el.authToken.focus(), 40);
+      }
     }
   }
 
@@ -1320,11 +1459,20 @@
   // --- Data loading ---
   async function bootstrap() {
     try {
+      await fetchAuthInfo();
       const metaRes = await apiFetch("/api/meta");
       if (metaRes.ok) {
         state.meta = await metaRes.json();
+        if (state.meta.host) state.host = String(state.meta.host);
+        state.devices = Array.isArray(state.meta.devices) ? state.meta.devices : [];
+        renderDeviceControls();
         const avail = state.meta.harnesses.find((h) => h.available);
         if (avail) state.selectedHarness = avail.id;
+      }
+      // Clean transient auth query parameters once signed in.
+      const q = currentAuthQuery();
+      if (q.local || q.loggedOut || q.authError) {
+        window.history.replaceState({}, "", window.location.pathname);
       }
       await loadSessions();
     } catch (err) {
@@ -2917,6 +3065,12 @@
   el.drawerScrim.addEventListener("click", () => openDrawer(false));
   document.getElementById("btn-new-session").addEventListener("click", () => { openDrawer(false); openNewDialog(); });
   document.getElementById("btn-refresh").addEventListener("click", loadSessions);
+  if (el.sidebarDeviceSelect) {
+    el.sidebarDeviceSelect.addEventListener("change", () => handleDeviceSwitch(el.sidebarDeviceSelect));
+  }
+  if (el.headerDeviceSelect) {
+    el.headerDeviceSelect.addEventListener("change", () => handleDeviceSwitch(el.headerDeviceSelect));
+  }
   document.getElementById("btn-sign-out").addEventListener("click", async () => {
     stopPoll();
     cancelRecovery();
@@ -2925,6 +3079,9 @@
     stopDictation();
     endCallMode();
     await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
+    if (state.authInfo.oidc) {
+      window.history.replaceState({}, "", "/?logged_out=1");
+    }
     state.sessions = [];
     state.activeSession = null;
     state.activeId = null;
@@ -2935,7 +3092,7 @@
     renderSessions();
     renderHeader();
     renderMessages();
-    showAuth();
+    await showAuth();
   });
 
   el.btnNewSameFolder.addEventListener("click", createNewChatInSameFolder);

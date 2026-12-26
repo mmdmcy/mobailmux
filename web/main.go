@@ -34,6 +34,10 @@ type harnessInfo struct {
 
 type server struct {
 	auth               *TokenAuth
+	oidc               *OIDCManager
+	hostName           string
+	staticDevices      []DeviceLink
+	devicesFile        string
 	sessions           *SessionStore
 	uploads            *UploadStore
 	runs               *RunManager
@@ -179,6 +183,17 @@ func main() {
 	agyBin := flag.String("agy-bin", envOr("MBX_WEB_AGY_BIN", "agy"), "Path or name of the agy CLI binary")
 	codexBin := flag.String("codex-bin", envOr("MBX_WEB_CODEX_BIN", "codex"), "Path or name of the codex CLI binary")
 	agySkipPermissions := flag.Bool("agy-skip-permissions", envBool("MBX_WEB_AGY_SKIP_PERMISSIONS", false), "Pass --dangerously-skip-permissions to agy CLI")
+	hostName := flag.String("host-name", envOr("MBX_WEB_HOST_NAME", defaultHostName()), "Display name of this device shown in the UI")
+	devicesFlag := flag.String("devices", envOr("MBX_WEB_DEVICES", ""), "Optional comma-separated name=url list for the UI device switcher")
+	devicesFile := flag.String("devices-file", envOr("MBX_WEB_DEVICES_FILE", ""), "Optional JSON file listing [{name,url}] entries for the UI device switcher")
+	oidcIssuer := flag.String("oidc-issuer", envOr("MBX_WEB_OIDC_ISSUER", ""), "Optional OpenID Connect issuer URL")
+	oidcClientID := flag.String("oidc-client-id", envOr("MBX_WEB_OIDC_CLIENT_ID", ""), "Optional OpenID Connect client ID")
+	oidcClientSecret := flag.String("oidc-client-secret", envOr("MBX_WEB_OIDC_CLIENT_SECRET", ""), "Optional OpenID Connect client secret")
+	oidcClientSecretFile := flag.String("oidc-client-secret-file", envOr("MBX_WEB_OIDC_CLIENT_SECRET_FILE", ""), "Optional file containing the OpenID Connect client secret")
+	oidcRedirectURL := flag.String("oidc-redirect-url", envOr("MBX_WEB_OIDC_REDIRECT_URL", ""), "Optional OpenID Connect callback URL (/auth/oidc/callback)")
+	oidcAllowedSubjects := flag.String("oidc-allowed-subjects", envOr("MBX_WEB_OIDC_ALLOWED_SUBJECTS", ""), "Optional comma-separated allowed OIDC subject IDs")
+	oidcAllowedEmails := flag.String("oidc-allowed-emails", envOr("MBX_WEB_OIDC_ALLOWED_EMAILS", ""), "Optional comma-separated allowed OIDC email addresses")
+	oidcAutoLogin := flag.Bool("oidc-auto-login", envBool("MBX_WEB_OIDC_AUTO_LOGIN", true), "Automatically redirect unauthenticated browser visits to OIDC when configured")
 	flag.Parse()
 
 	if *initToken {
@@ -210,6 +225,28 @@ func main() {
 	if err != nil {
 		log.Fatalf("invalid token: %v", err)
 	}
+	oidcCfg, err := loadOIDCConfig(
+		*oidcIssuer,
+		*oidcClientID,
+		*oidcClientSecret,
+		*oidcClientSecretFile,
+		*oidcRedirectURL,
+		*oidcAllowedSubjects,
+		*oidcAllowedEmails,
+		*oidcAutoLogin,
+	)
+	if err != nil {
+		log.Fatalf("invalid oidc config: %v", err)
+	}
+	staticDevices, err := parseDevicesFlag(*devicesFlag)
+	if err != nil {
+		log.Fatalf("invalid devices config: %v", err)
+	}
+	if strings.TrimSpace(*devicesFile) != "" {
+		if _, err := loadDevicesFile(*devicesFile); err != nil {
+			log.Fatalf("invalid devices file: %v", err)
+		}
+	}
 
 	var roots []string
 	for _, part := range strings.Split(*rootsFlag, ",") {
@@ -228,6 +265,10 @@ func main() {
 
 	srv := &server{
 		auth:               auth,
+		oidc:               newOIDCManager(oidcCfg, auth.deriveKey(oidcFlowKeyTag)),
+		hostName:           strings.TrimSpace(*hostName),
+		staticDevices:      staticDevices,
+		devicesFile:        strings.TrimSpace(*devicesFile),
 		sessions:           sessions,
 		uploads:            uploads,
 		runs:               newRunManager(),
@@ -267,8 +308,11 @@ func (s *server) handler() http.Handler {
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
+	mux.HandleFunc("GET /api/auth/info", s.handleAuthInfo)
 	mux.HandleFunc("POST /api/auth/login", s.auth.handleLogin)
 	mux.HandleFunc("POST /api/auth/logout", s.auth.handleLogout)
+	mux.HandleFunc("GET /auth/oidc/start", s.handleOIDCStart)
+	mux.HandleFunc("GET /auth/oidc/callback", s.handleOIDCCallback)
 
 	mux.HandleFunc("GET /api/meta", s.auth.require(s.handleMeta))
 	mux.HandleFunc("GET /api/sessions", s.auth.require(s.handleListSessions))
@@ -288,8 +332,13 @@ func (s *server) handler() http.Handler {
 	fileServer := http.FileServer(http.FS(sub))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
-		if strings.HasPrefix(p, "/api/") {
+		if strings.HasPrefix(p, "/api/") || strings.HasPrefix(p, "/auth/") {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+			return
+		}
+		if (p == "/" || p == "/index.html") && s.shouldAutoRedirectOIDC(r) {
+			w.Header().Set("Cache-Control", "no-store")
+			http.Redirect(w, r, "/auth/oidc/start", http.StatusSeeOther)
 			return
 		}
 		if p == "/sw.js" {
@@ -373,10 +422,46 @@ func (s *server) handleMeta(w http.ResponseWriter, r *http.Request) {
 	}
 	dirs, workspaceGroups := s.sessions.discoverWorkspaces()
 	writeJSON(w, http.StatusOK, map[string]any{
+		"host":             s.hostName,
+		"devices":          s.resolveDevices(),
 		"harnesses":        harnesses,
 		"roots":            s.sessions.roots(),
 		"dirs":             dirs,
 		"workspace_groups": workspaceGroups,
+	})
+}
+
+func (s *server) shouldAutoRedirectOIDC(r *http.Request) bool {
+	if s.oidc == nil || !s.oidc.config.AutoLogin {
+		return false
+	}
+	if r.Method != http.MethodGet {
+		return false
+	}
+	if s.auth.isAuthorized(r) {
+		return false
+	}
+	q := r.URL.Query()
+	if q.Get("local") != "" || q.Get("logged_out") != "" || q.Get("auth_error") != "" {
+		return false
+	}
+	// Do not hijack background service-worker cache fetches.
+	if mode := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Mode"))); mode != "" && mode != "navigate" {
+		return false
+	}
+	return true
+}
+
+func (s *server) handleAuthInfo(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	oidcEnabled := s.oidc != nil
+	oidcAuto := oidcEnabled && s.oidc.config.AutoLogin
+	writeJSON(w, http.StatusOK, map[string]any{
+		"host":          s.hostName,
+		"authenticated": s.auth.isAuthorized(r),
+		"oidc":          oidcEnabled,
+		"oidc_auto":     oidcAuto,
+		"oidc_start":    "/auth/oidc/start",
 	})
 }
 

@@ -23,8 +23,14 @@
         <div class="brand">
           <img src="/icon.svg" alt="" class="brand-mark" width="22" height="22">
           <span class="brand-name">mbx-web</span>
+          <span id="sidebar-host-badge" class="host-pill" hidden></span>
         </div>
         <button id="btn-new-session" class="btn btn-primary btn-sm" type="button">New</button>
+      </div>
+
+      <div id="sidebar-device-bar" class="sidebar-device-bar" hidden>
+        <label class="sr-only" for="sidebar-device-select">Switch device</label>
+        <select id="sidebar-device-select" class="device-select" aria-label="Switch device"></select>
       </div>
 
       <div class="sidebar-search">
@@ -51,6 +57,8 @@
           </div>
         </div>
         <div class="header-actions">
+          <span id="header-host-badge" class="host-pill" hidden></span>
+          <select id="header-device-select" class="device-select header-device-select" aria-label="Switch device" hidden></select>
           <span id="chat-terminal-badge" class="terminal-pill" hidden>In terminal</span>
           <span id="chat-badge" class="harness-pill" hidden></span>
           <button id="btn-call" class="icon-btn call-toggle-btn" type="button" title="Voice Call Mode" aria-label="Toggle voice call mode" aria-pressed="false" hidden>
@@ -126,6 +134,11 @@
       <div class="modal-brand">
         <img src="/icon.svg" alt="" width="28" height="28">
         <h2 id="auth-title">Sign in to mbx-web</h2>
+        <span id="auth-host-pill" class="host-pill" hidden></span>
+      </div>
+      <div id="auth-sso-wrap" class="auth-sso-wrap" hidden>
+        <a id="btn-auth-sso" class="btn btn-primary btn-sso" href="/auth/oidc/start">Sign in with SSO</a>
+        <div class="auth-divider"><span>or use access token</span></div>
       </div>
       <p class="modal-copy">Enter your access token to unlock local agent sessions. Your browser stores an HttpOnly session cookie.</p>
       <label class="field" for="auth-token">
