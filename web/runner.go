@@ -18,13 +18,16 @@ import (
 
 // StreamEvent is emitted to SSE subscribers and persisted as turns complete.
 type StreamEvent struct {
-	Type       string     `json:"type"` // meta, delta, thinking, tool, usage, done, error
-	ExternalID string     `json:"external_id,omitempty"`
-	Text       string     `json:"text,omitempty"`
-	Tool       *ToolEntry `json:"tool,omitempty"`
-	Usage      *Usage     `json:"usage,omitempty"`
-	Error      string     `json:"error,omitempty"`
-	Cancelled  bool       `json:"cancelled,omitempty"`
+	Type           string          `json:"type"` // meta, delta, thinking, tool, usage, subagents, queue, done, error
+	ExternalID     string          `json:"external_id,omitempty"`
+	Text           string          `json:"text,omitempty"`
+	Tool           *ToolEntry      `json:"tool,omitempty"`
+	Usage          *Usage          `json:"usage,omitempty"`
+	Subagents      []SubagentInfo  `json:"subagents,omitempty"`
+	QueuedMessages []QueuedMessage `json:"queued_messages,omitempty"`
+	Error          string          `json:"error,omitempty"`
+	Cancelled      bool            `json:"cancelled,omitempty"`
+	HasQueued      bool            `json:"has_queued,omitempty"`
 }
 
 // RunRequest configures a single CLI agent turn.
@@ -43,14 +46,15 @@ type RunRequest struct {
 
 // ActiveRunSnapshot captures live in-progress turn state for polling or reconnecting clients.
 type ActiveRunSnapshot struct {
-	StartedAt   time.Time   `json:"started_at"`
-	ElapsedSec  int         `json:"elapsed_sec"`
-	Phase       string      `json:"phase"` // "starting", "thinking", "tool", "streaming"
-	CurrentTool string      `json:"current_tool,omitempty"`
-	Text        string      `json:"text,omitempty"`
-	Thinking    string      `json:"thinking,omitempty"`
-	Tools       []ToolEntry `json:"tools,omitempty"`
-	Usage       *Usage      `json:"usage,omitempty"`
+	StartedAt   time.Time      `json:"started_at"`
+	ElapsedSec  int            `json:"elapsed_sec"`
+	Phase       string         `json:"phase"` // "starting", "thinking", "tool", "streaming"
+	CurrentTool string         `json:"current_tool,omitempty"`
+	Text        string         `json:"text,omitempty"`
+	Thinking    string         `json:"thinking,omitempty"`
+	Tools       []ToolEntry    `json:"tools,omitempty"`
+	Usage       *Usage         `json:"usage,omitempty"`
+	Subagents   []SubagentInfo `json:"subagents,omitempty"`
 }
 
 // ActiveRun tracks a running subprocess group and broadcasts events.
@@ -72,16 +76,34 @@ type ActiveRun struct {
 	tools       []ToolEntry
 	toolIdx     map[string]int
 	usage       *Usage
+	subagents   []SubagentInfo
 }
 
-// RunManager coordinates active turns per session ID.
+const maxQueuedMessagesPerSession = 20
+
+// RunManager coordinates active turns and follow-up queues per session ID.
 type RunManager struct {
-	mu   sync.Mutex
-	runs map[string]*ActiveRun
+	mu     sync.Mutex
+	runs   map[string]*ActiveRun
+	queues map[string][]QueuedMessage
 }
 
 func newRunManager() *RunManager {
-	return &RunManager{runs: make(map[string]*ActiveRun)}
+	return &RunManager{
+		runs:   make(map[string]*ActiveRun),
+		queues: make(map[string][]QueuedMessage),
+	}
+}
+
+func newActiveRun(cancel context.CancelFunc) *ActiveRun {
+	return &ActiveRun{
+		cancel:  cancel,
+		done:    make(chan struct{}),
+		subs:    make(map[chan StreamEvent]struct{}),
+		started: time.Now().UTC(),
+		phase:   "starting",
+		toolIdx: make(map[string]int),
+	}
 }
 
 func (m *RunManager) isActive(sessionID string) bool {
@@ -97,16 +119,123 @@ func (m *RunManager) start(sessionID string, cancel context.CancelFunc) (*Active
 	if _, exists := m.runs[sessionID]; exists {
 		return nil, errors.New("session already has an active turn")
 	}
-	run := &ActiveRun{
-		cancel:  cancel,
-		done:    make(chan struct{}),
-		subs:    make(map[chan StreamEvent]struct{}),
-		started: time.Now().UTC(),
-		phase:   "starting",
-		toolIdx: make(map[string]int),
-	}
+	run := newActiveRun(cancel)
 	m.runs[sessionID] = run
 	return run, nil
+}
+
+// enqueueOrStart atomically appends item to the session queue if a turn is active,
+// or starts a new ActiveRun immediately if the session is idle.
+func (m *RunManager) enqueueOrStart(sessionID string, item QueuedMessage) (queued bool, queueCopy []QueuedMessage, run *ActiveRun, runCtx context.Context, cancel context.CancelFunc, err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if activeRun, exists := m.runs[sessionID]; exists {
+		if len(m.queues[sessionID]) >= maxQueuedMessagesPerSession {
+			return false, nil, nil, nil, nil, errors.New("message queue is full")
+		}
+		m.queues[sessionID] = append(m.queues[sessionID], item)
+		q := append([]QueuedMessage(nil), m.queues[sessionID]...)
+		activeRun.emit(StreamEvent{Type: "queue", QueuedMessages: q})
+		return true, q, nil, nil, nil, nil
+	}
+	ctx, c := context.WithCancel(context.Background())
+	newRun := newActiveRun(c)
+	m.runs[sessionID] = newRun
+	q := append([]QueuedMessage(nil), m.queues[sessionID]...)
+	return false, q, newRun, ctx, c, nil
+}
+
+func (m *RunManager) listQueue(sessionID string) []QueuedMessage {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	q := m.queues[sessionID]
+	if len(q) == 0 {
+		return []QueuedMessage{}
+	}
+	return append([]QueuedMessage(nil), q...)
+}
+
+func (m *RunManager) queueCount(sessionID string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.queues[sessionID])
+}
+
+func (m *RunManager) hasQueued(sessionID string) bool {
+	return m.queueCount(sessionID) > 0
+}
+
+func (m *RunManager) removeQueued(sessionID, msgID string) (bool, []QueuedMessage) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	q := m.queues[sessionID]
+	idx := -1
+	for i := range q {
+		if q[i].ID == msgID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return false, append([]QueuedMessage(nil), q...)
+	}
+	q = append(q[:idx], q[idx+1:]...)
+	if len(q) == 0 {
+		delete(m.queues, sessionID)
+		q = []QueuedMessage{}
+	} else {
+		m.queues[sessionID] = q
+	}
+	out := append([]QueuedMessage(nil), q...)
+	if activeRun, ok := m.runs[sessionID]; ok {
+		activeRun.emit(StreamEvent{Type: "queue", QueuedMessages: out})
+	}
+	return true, out
+}
+
+func (m *RunManager) clearQueue(sessionID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.queues, sessionID)
+}
+
+// drainNextIfIdle atomically pops the next queued message and starts an ActiveRun
+// when no turn is currently running.
+func (m *RunManager) drainNextIfIdle(sessionID string) (item *QueuedMessage, remaining []QueuedMessage, run *ActiveRun, runCtx context.Context, cancel context.CancelFunc, err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, exists := m.runs[sessionID]; exists {
+		return nil, nil, nil, nil, nil, errors.New("session already has an active turn")
+	}
+	q := m.queues[sessionID]
+	if len(q) == 0 {
+		return nil, []QueuedMessage{}, nil, nil, nil, nil
+	}
+	first := q[0]
+	rest := q[1:]
+	if len(rest) == 0 {
+		delete(m.queues, sessionID)
+		remaining = []QueuedMessage{}
+	} else {
+		m.queues[sessionID] = rest
+		remaining = append([]QueuedMessage(nil), rest...)
+	}
+	ctx, c := context.WithCancel(context.Background())
+	newRun := newActiveRun(c)
+	m.runs[sessionID] = newRun
+	return &first, remaining, newRun, ctx, c, nil
+}
+
+func (m *RunManager) runningSubagentCount(sessionID string) int {
+	m.mu.Lock()
+	run, ok := m.runs[sessionID]
+	m.mu.Unlock()
+	if !ok {
+		return 0
+	}
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	return countRunningSubagents(run.subagents)
 }
 
 func (m *RunManager) snapshot(sessionID string) *ActiveRunSnapshot {
@@ -197,6 +326,28 @@ func (r *ActiveRun) recordEvent(ev StreamEvent) {
 	}
 }
 
+func (r *ActiveRun) setSubagents(subs []SubagentInfo) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if subagentsMeaningfullyEqual(r.subagents, subs) {
+		r.subagents = append([]SubagentInfo(nil), subs...)
+		return false
+	}
+	r.subagents = append([]SubagentInfo(nil), subs...)
+	return true
+}
+
+func (r *ActiveRun) toolsSnapshot() ([]ToolEntry, time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.tools) == 0 {
+		return nil, r.started
+	}
+	out := make([]ToolEntry, len(r.tools))
+	copy(out, r.tools)
+	return out, r.started
+}
+
 func (r *ActiveRun) snapshot() *ActiveRunSnapshot {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -214,6 +365,11 @@ func (r *ActiveRun) snapshot() *ActiveRunSnapshot {
 		u := *r.usage
 		usageCopy = &u
 	}
+	var subsCopy []SubagentInfo
+	if len(r.subagents) > 0 {
+		subsCopy = make([]SubagentInfo, len(r.subagents))
+		copy(subsCopy, r.subagents)
+	}
 	phase := r.phase
 	if phase == "" {
 		phase = "starting"
@@ -227,6 +383,7 @@ func (r *ActiveRun) snapshot() *ActiveRunSnapshot {
 		Thinking:    r.thinkBuf.String(),
 		Tools:       toolsCopy,
 		Usage:       usageCopy,
+		Subagents:   subsCopy,
 	}
 }
 
@@ -254,6 +411,13 @@ func (r *ActiveRun) finalize(cancelled bool) (text, thinking string, tools []Too
 }
 
 func (m *RunManager) finish(sessionID string, run *ActiveRun) {
+	m.finishAndPopNext(sessionID, run, false)
+}
+
+// finishAndPopNext closes the completed run and, when allowDrain is true and
+// messages are queued for sessionID, atomically pops the next queued message
+// and installs its ActiveRun so active state never flickers between turns.
+func (m *RunManager) finishAndPopNext(sessionID string, run *ActiveRun, allowDrain bool) (next *QueuedMessage, nextRun *ActiveRun, nextCtx context.Context, nextCancel context.CancelFunc) {
 	run.mu.Lock()
 	run.closed = true
 	for ch := range run.subs {
@@ -264,10 +428,28 @@ func (m *RunManager) finish(sessionID string, run *ActiveRun) {
 	close(run.done)
 
 	m.mu.Lock()
-	if m.runs[sessionID] == run {
-		delete(m.runs, sessionID)
+	defer m.mu.Unlock()
+	if m.runs[sessionID] != run {
+		return nil, nil, nil, nil
 	}
-	m.mu.Unlock()
+	if allowDrain {
+		q := m.queues[sessionID]
+		if len(q) > 0 {
+			first := q[0]
+			rest := q[1:]
+			if len(rest) == 0 {
+				delete(m.queues, sessionID)
+			} else {
+				m.queues[sessionID] = rest
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			nr := newActiveRun(cancel)
+			m.runs[sessionID] = nr
+			return &first, nr, ctx, cancel
+		}
+	}
+	delete(m.runs, sessionID)
+	return nil, nil, nil, nil
 }
 
 func (r *ActiveRun) subscribe() (chan StreamEvent, func()) {

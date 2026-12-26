@@ -320,6 +320,9 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("GET /api/sessions/{id}", s.auth.require(s.handleGetSession))
 	mux.HandleFunc("DELETE /api/sessions/{id}", s.auth.require(s.handleDeleteSession))
 	mux.HandleFunc("POST /api/sessions/{id}/send", s.auth.require(s.handleSend))
+	mux.HandleFunc("POST /api/sessions/{id}/queue", s.auth.require(s.handleEnqueueMessage))
+	mux.HandleFunc("DELETE /api/sessions/{id}/queue/{qid}", s.auth.require(s.handleDeleteQueuedMessage))
+	mux.HandleFunc("POST /api/sessions/{id}/queue/drain", s.auth.require(s.handleDrainQueue))
 	mux.HandleFunc("POST /api/sessions/{id}/cancel", s.auth.require(s.handleCancel))
 
 	mux.HandleFunc("POST /api/upload", s.auth.require(s.uploads.handleUpload))
@@ -468,14 +471,28 @@ func (s *server) handleAuthInfo(w http.ResponseWriter, r *http.Request) {
 func (s *server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	svcTitles := s.agyServiceTitles(r.Context())
 	pres := s.currentPresence(r.Context())
+	subagentCounts := countRunningAgySubagentsByParent(r.Context(), s.agyBaseDir(), pres.procLocks)
 	managed := s.sessions.list()
 	seenAgy := make(map[string]bool)
 	for _, sess := range managed {
 		sess.Active = s.runs.isActive(sess.ID)
+		sess.QueuedCount = s.runs.queueCount(sess.ID)
 		s.markSessionPresence(sess, pres)
 		s.enrichManagedAgyTitle(sess, svcTitles)
-		if sess.Harness == "agy" && sess.ExternalID != "" {
-			seenAgy[sess.ExternalID] = true
+		if sess.Harness == "agy" {
+			if sess.ExternalID != "" {
+				seenAgy[sess.ExternalID] = true
+			}
+			n := 0
+			if sess.ExternalID != "" {
+				n = subagentCounts[sess.ExternalID]
+			}
+			if liveN := s.runs.runningSubagentCount(sess.ID); liveN > n {
+				n = liveN
+			}
+			if n > 0 {
+				sess.RunningSubagents = n
+			}
 		}
 	}
 	out := make([]*Session, 0, len(managed)+20)
@@ -486,6 +503,9 @@ func (s *server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		}
 		cp := dbSess
 		s.markSessionPresence(&cp, pres)
+		if n := subagentCounts[cp.ExternalID]; n > 0 {
+			cp.RunningSubagents = n
+		}
 		out = append(out, &cp)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": out})
@@ -555,21 +575,75 @@ func (s *server) loadSessionWindow(sess *Session, limit int, hasBefore bool, bef
 	return localWin, nil
 }
 
-func writeSessionWindow(w http.ResponseWriter, sess any, active bool, activeRun *ActiveRunSnapshot, win messageWindow) {
+func (s *server) listSessionSubagents(ctx context.Context, sess *Session, activeRun *ActiveRunSnapshot, pres presenceSnapshot) []SubagentInfo {
+	if sess == nil || sess.Harness != "agy" {
+		return nil
+	}
+	var (
+		tools       []ToolEntry
+		activeStart time.Time
+	)
+	if sess.Source == "managed" || sess.Source == "" {
+		if hist, err := s.sessions.readHistory(sess.ID); err == nil {
+			for _, m := range hist {
+				if m.Role == "assistant" && len(m.Tools) > 0 {
+					for _, t := range m.Tools {
+						if strings.Contains(strings.ToLower(t.Name), "invoke_subagent") {
+							tools = append(tools, t)
+						}
+					}
+				}
+			}
+		}
+	}
+	if activeRun != nil {
+		tools = append(tools, activeRun.Tools...)
+		activeStart = activeRun.StartedAt
+	}
+	if sess.ExternalID == "" && len(tools) == 0 {
+		return nil
+	}
+	return listAgySubagents(ctx, s.agyBaseDir(), sess.ExternalID, tools, activeStart, pres.procLocks)
+}
+
+func countRunningSubagents(subs []SubagentInfo) int {
+	n := 0
+	for _, sub := range subs {
+		if sub.Status == "running" || sub.Status == "waiting" {
+			n++
+		}
+	}
+	return n
+}
+
+func writeSessionWindow(w http.ResponseWriter, sess any, active bool, activeRun *ActiveRunSnapshot, win messageWindow, queued []QueuedMessage, subagents []SubagentInfo) {
 	if win.Messages == nil {
 		win.Messages = []Message{}
 	}
+	if queued == nil {
+		queued = []QueuedMessage{}
+	}
+	if subagents == nil {
+		subagents = []SubagentInfo{}
+	}
 	payload := map[string]any{
-		"session":        sess,
-		"messages":       win.Messages,
-		"active":         active,
-		"total_messages": win.Total,
-		"has_more":       win.HasMore,
-		"next_before":    win.NextBefore,
-		"window_start":   win.Start,
-		"window_end":     win.End,
+		"session":         sess,
+		"messages":        win.Messages,
+		"active":          active,
+		"total_messages":  win.Total,
+		"has_more":        win.HasMore,
+		"next_before":     win.NextBefore,
+		"window_start":    win.Start,
+		"window_end":      win.End,
+		"queued_messages": queued,
+		"subagents":       subagents,
 	}
 	if active && activeRun != nil {
+		if len(subagents) > 0 && len(activeRun.Subagents) == 0 {
+			cp := *activeRun
+			cp.Subagents = subagents
+			activeRun = &cp
+		}
 		payload["active_run"] = activeRun
 	}
 	writeJSON(w, http.StatusOK, payload)
@@ -586,14 +660,19 @@ func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 	if sess, ok := s.sessions.get(id); ok {
 		activeRun := s.runs.snapshot(sess.ID)
 		sess.Active = activeRun != nil
-		s.markSessionPresence(sess, s.currentPresence(r.Context()))
+		queued := s.runs.listQueue(sess.ID)
+		sess.QueuedCount = len(queued)
+		pres := s.currentPresence(r.Context())
+		s.markSessionPresence(sess, pres)
 		s.enrichManagedAgyTitle(sess, s.agyServiceTitles(r.Context()))
+		subagents := s.listSessionSubagents(r.Context(), sess, activeRun, pres)
+		sess.RunningSubagents = countRunningSubagents(subagents)
 		win, err := s.loadSessionWindow(sess, limit, hasBefore, before)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to read history"})
 			return
 		}
-		writeSessionWindow(w, sess, sess.Active, activeRun, win)
+		writeSessionWindow(w, sess, sess.Active, activeRun, win, queued, subagents)
 		return
 	}
 
@@ -603,14 +682,19 @@ func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		if existing, ok := s.sessions.findByExternalID("agy", extID); ok {
 			activeRun := s.runs.snapshot(existing.ID)
 			existing.Active = activeRun != nil
-			s.markSessionPresence(existing, s.currentPresence(r.Context()))
+			queued := s.runs.listQueue(existing.ID)
+			existing.QueuedCount = len(queued)
+			pres := s.currentPresence(r.Context())
+			s.markSessionPresence(existing, pres)
 			s.enrichManagedAgyTitle(existing, svcTitles)
+			subagents := s.listSessionSubagents(r.Context(), existing, activeRun, pres)
+			existing.RunningSubagents = countRunningSubagents(subagents)
 			win, err := s.loadSessionWindow(existing, limit, hasBefore, before)
 			if err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to read history"})
 				return
 			}
-			writeSessionWindow(w, existing, existing.Active, activeRun, win)
+			writeSessionWindow(w, existing, existing.Active, activeRun, win, queued, subagents)
 			return
 		}
 		win, err := readAgyTranscriptWindowFromBase(s.agyBaseDir(), extID, limit, hasBefore, before)
@@ -645,8 +729,11 @@ func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 				UpdatedAt:  ts,
 			}
 		}
-		s.markSessionPresence(&meta, s.currentPresence(r.Context()))
-		writeSessionWindow(w, meta, false, nil, win)
+		pres := s.currentPresence(r.Context())
+		s.markSessionPresence(&meta, pres)
+		subagents := s.listSessionSubagents(r.Context(), &meta, nil, pres)
+		meta.RunningSubagents = countRunningSubagents(subagents)
+		writeSessionWindow(w, meta, false, nil, win, nil, subagents)
 		return
 	}
 	writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
@@ -654,6 +741,7 @@ func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	s.runs.clearQueue(id)
 	if s.runs.isActive(id) {
 		s.runs.cancel(id)
 	}
@@ -707,50 +795,44 @@ func (s *server) ensureManagedSession(r *http.Request, id string) (*Session, err
 	return s.sessions.create("agy", cwd, "", "", title, extID)
 }
 
-func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	var req struct {
-		Text     string   `json:"text"`
-		ImageIDs []string `json:"image_ids"`
-		Model    string   `json:"model"`
-		Effort   string   `json:"effort"`
+type preparedTurn struct {
+	sess       *Session
+	prompt     string
+	model      string
+	effort     string
+	binPath    string
+	imagePaths []string
+	imageRefs  []ImageRef
+}
+
+func (s *server) prepareTurn(r *http.Request, sessionID, rawText string, imageIDs []string, reqModel, reqEffort string) (*preparedTurn, int, string) {
+	prompt := strings.TrimSpace(rawText)
+	if prompt == "" && len(imageIDs) == 0 {
+		return nil, http.StatusBadRequest, "message cannot be empty"
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
-		return
-	}
-	prompt := strings.TrimSpace(req.Text)
-	if prompt == "" && len(req.ImageIDs) == 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "message cannot be empty"})
-		return
-	}
-	if len(req.ImageIDs) > 12 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "too many attached images"})
-		return
+	if len(imageIDs) > 12 {
+		return nil, http.StatusBadRequest, "too many attached images"
 	}
 
-	sess, err := s.ensureManagedSession(r, id)
+	sess, err := s.ensureManagedSession(r, sessionID)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
-			return
+			return nil, http.StatusNotFound, "session not found"
 		}
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
+		return nil, http.StatusBadRequest, err.Error()
 	}
 
 	model := sess.Model
-	if strings.TrimSpace(req.Model) != "" {
-		model = strings.TrimSpace(req.Model)
+	if strings.TrimSpace(reqModel) != "" {
+		model = strings.TrimSpace(reqModel)
 	}
 	effort := sess.Effort
-	if strings.TrimSpace(req.Effort) != "" {
-		effort = strings.TrimSpace(req.Effort)
+	if strings.TrimSpace(reqEffort) != "" {
+		effort = strings.TrimSpace(reqEffort)
 	}
 	model, effort, err = validateModelAndEffort(sess.Harness, model, effort, sess.Harness == "codex")
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
+		return nil, http.StatusBadRequest, err.Error()
 	}
 
 	var binName string
@@ -761,17 +843,15 @@ func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
 	}
 	binPath, ok := s.resolveBinary(binName)
 	if !ok {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": sess.Harness + " binary not found"})
-		return
+		return nil, http.StatusBadRequest, sess.Harness + " binary not found"
 	}
 
-	imagePaths := make([]string, 0, len(req.ImageIDs))
-	imageRefs := make([]ImageRef, 0, len(req.ImageIDs))
-	for _, imgID := range req.ImageIDs {
+	imagePaths := make([]string, 0, len(imageIDs))
+	imageRefs := make([]ImageRef, 0, len(imageIDs))
+	for _, imgID := range imageIDs {
 		p, err := s.uploads.resolve(imgID)
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid or missing image upload: " + imgID})
-			return
+			return nil, http.StatusBadRequest, "invalid or missing image upload: " + imgID
 		}
 		imagePaths = append(imagePaths, p)
 		imageRefs = append(imageRefs, ImageRef{
@@ -781,21 +861,18 @@ func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "streaming unsupported"})
-		return
-	}
+	return &preparedTurn{
+		sess:       sess,
+		prompt:     prompt,
+		model:      model,
+		effort:     effort,
+		binPath:    binPath,
+		imagePaths: imagePaths,
+		imageRefs:  imageRefs,
+	}, http.StatusOK, ""
+}
 
-	runCtx, cancelRun := context.WithCancel(context.Background())
-	run, err := s.runs.start(sess.ID, cancelRun)
-	if err != nil {
-		cancelRun()
-		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
-		return
-	}
-
-	// Update title on first user turn if still generic, and persist model/effort changes.
+func (s *server) persistTurnStart(sess *Session, prompt, model, effort string, imageRefs []ImageRef) (*Session, error) {
 	if (sess.Title == "New conversation" || sess.Title == untitledSessionTitle || strings.TrimSpace(sess.Title) == "") && prompt != "" {
 		title := firstLineTitle(prompt, maxAutoTitleLen)
 		if title != "" {
@@ -826,7 +903,249 @@ func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
 		Images: imageRefs,
 	}
 	if err := s.sessions.appendMessage(sess.ID, userMsg); err != nil {
-		s.runs.finish(sess.ID, run)
+		return sess, err
+	}
+	return sess, nil
+}
+
+func (s *server) runSessionTurnAsync(runCtx context.Context, cancelRun context.CancelFunc, run *ActiveRun, sess *Session, runReq RunRequest) {
+	go func() {
+		defer cancelRun()
+
+		var (
+			lastErr      string
+			extMu        sync.Mutex
+			savedExtID   = sess.ExternalID
+			doneEv       *StreamEvent
+			subPollStop  = make(chan struct{})
+			subPollDone  = make(chan struct{})
+		)
+
+		if sess.Harness == "agy" {
+			go func() {
+				defer close(subPollDone)
+				ticker := time.NewTicker(1500 * time.Millisecond)
+				defer ticker.Stop()
+				pollOnce := func() {
+					extMu.Lock()
+					extID := savedExtID
+					extMu.Unlock()
+					tools, startedAt := run.toolsSnapshot()
+					if extID == "" && len(tools) == 0 {
+						return
+					}
+					pres := s.currentPresence(runCtx)
+					subs := listAgySubagents(runCtx, s.agyBaseDir(), extID, tools, startedAt, pres.procLocks)
+					if len(subs) > 0 {
+						if run.setSubagents(subs) {
+							run.emit(StreamEvent{Type: "subagents", Subagents: subs})
+						}
+					}
+				}
+				for {
+					select {
+					case <-subPollStop:
+						return
+					case <-runCtx.Done():
+						return
+					case <-ticker.C:
+						pollOnce()
+					}
+				}
+			}()
+		} else {
+			close(subPollDone)
+		}
+
+		executeTurn(runCtx, run, runReq, func(ev StreamEvent) {
+			switch ev.Type {
+			case "meta":
+				if ev.ExternalID != "" {
+					extMu.Lock()
+					changed := ev.ExternalID != savedExtID
+					if changed {
+						savedExtID = ev.ExternalID
+					}
+					extMu.Unlock()
+					if changed {
+						_, _ = s.sessions.update(sess.ID, func(cur *Session) {
+							cur.ExternalID = ev.ExternalID
+						})
+					}
+				}
+			case "delta", "thinking", "tool", "usage":
+				run.recordEvent(ev)
+			case "error":
+				lastErr = ev.Error
+			case "done":
+				cp := ev
+				doneEv = &cp
+				return
+			}
+			run.emit(ev)
+		})
+
+		close(subPollStop)
+		<-subPollDone
+
+		extMu.Lock()
+		finalExtID := savedExtID
+		extMu.Unlock()
+
+		// Final subagent snapshot refresh for agy turns before emitting done.
+		if sess.Harness == "agy" && finalExtID != "" {
+			tools, startedAt := run.toolsSnapshot()
+			pres := s.currentPresence(context.Background())
+			if subs := listAgySubagents(context.Background(), s.agyBaseDir(), finalExtID, tools, startedAt, pres.procLocks); len(subs) > 0 {
+				if run.setSubagents(subs) {
+					run.emit(StreamEvent{Type: "subagents", Subagents: subs})
+				}
+			}
+		}
+
+		cancelled := doneEv != nil && doneEv.Cancelled
+		finalText, finalThinking, finalTools, finalUsage := run.finalize(cancelled)
+		if finalText != "" || finalThinking != "" || len(finalTools) > 0 {
+			_ = s.sessions.appendMessage(sess.ID, Message{
+				Role:     "assistant",
+				Text:     finalText,
+				Thinking: finalThinking,
+				Tools:    finalTools,
+				Usage:    finalUsage,
+			})
+		}
+		if lastErr != "" {
+			_ = s.sessions.appendMessage(sess.ID, Message{
+				Role: "error",
+				Text: lastErr,
+			})
+		}
+		_, _ = s.sessions.update(sess.ID, func(cur *Session) {
+			if finalExtID != "" {
+				cur.ExternalID = finalExtID
+			}
+		})
+
+		willDrain := !cancelled && s.runs.hasQueued(sess.ID)
+		if doneEv != nil {
+			doneEv.HasQueued = willDrain
+			run.emit(*doneEv)
+		}
+
+		nextItem, nextRun, nextCtx, nextCancel := s.runs.finishAndPopNext(sess.ID, run, !cancelled)
+		if nextItem != nil && nextRun != nil {
+			s.startQueuedTurn(nextCtx, nextCancel, nextRun, sess.ID, *nextItem)
+		}
+	}()
+}
+
+func (s *server) startQueuedTurn(runCtx context.Context, cancelRun context.CancelFunc, run *ActiveRun, sessionID string, item QueuedMessage) {
+	sess, ok := s.sessions.get(sessionID)
+	if !ok {
+		cancelRun()
+		s.runs.finish(sessionID, run)
+		return
+	}
+	model := sess.Model
+	if strings.TrimSpace(item.Model) != "" {
+		model = strings.TrimSpace(item.Model)
+	}
+	effort := sess.Effort
+	if strings.TrimSpace(item.Effort) != "" {
+		effort = strings.TrimSpace(item.Effort)
+	}
+	validModel, validEffort, err := validateModelAndEffort(sess.Harness, model, effort, sess.Harness == "codex")
+	if err != nil {
+		cancelRun()
+		s.runs.finish(sessionID, run)
+		return
+	}
+	var binName string
+	if sess.Harness == "agy" {
+		binName = s.agyBin
+	} else {
+		binName = s.codexBin
+	}
+	binPath, ok := s.resolveBinary(binName)
+	if !ok {
+		_ = s.sessions.appendMessage(sess.ID, Message{Role: "error", Text: sess.Harness + " binary not found"})
+		cancelRun()
+		s.runs.finish(sessionID, run)
+		return
+	}
+
+	imagePaths := make([]string, 0, len(item.ImageIDs))
+	imageRefs := make([]ImageRef, 0, len(item.ImageIDs))
+	for _, imgID := range item.ImageIDs {
+		p, err := s.uploads.resolve(imgID)
+		if err != nil {
+			continue
+		}
+		imagePaths = append(imagePaths, p)
+		imageRefs = append(imageRefs, ImageRef{
+			ID:   imgID,
+			URL:  "/api/uploads/" + imgID,
+			Mime: mimeForUploadID(imgID),
+		})
+	}
+
+	updatedSess, err := s.persistTurnStart(sess, item.Text, validModel, validEffort, imageRefs)
+	if err != nil {
+		cancelRun()
+		s.runs.finish(sessionID, run)
+		return
+	}
+	runReq := RunRequest{
+		SessionID:          updatedSess.ID,
+		Harness:            updatedSess.Harness,
+		Binary:             binPath,
+		Cwd:                updatedSess.Cwd,
+		Model:              validModel,
+		Effort:             validEffort,
+		ExternalID:         updatedSess.ExternalID,
+		Prompt:             item.Text,
+		ImagePaths:         imagePaths,
+		AgySkipPermissions: s.agySkipPermissions,
+	}
+	s.runSessionTurnAsync(runCtx, cancelRun, run, updatedSess, runReq)
+}
+
+func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		Text     string   `json:"text"`
+		ImageIDs []string `json:"image_ids"`
+		Model    string   `json:"model"`
+		Effort   string   `json:"effort"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+
+	prep, status, errMsg := s.prepareTurn(r, id, req.Text, req.ImageIDs, req.Model, req.Effort)
+	if errMsg != "" {
+		writeJSON(w, status, map[string]string{"error": errMsg})
+		return
+	}
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "streaming unsupported"})
+		return
+	}
+
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	run, err := s.runs.start(prep.sess.ID, cancelRun)
+	if err != nil {
+		cancelRun()
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+
+	sess, err := s.persistTurnStart(prep.sess, prep.prompt, prep.model, prep.effort, prep.imageRefs)
+	if err != nil {
+		s.runs.finish(prep.sess.ID, run)
 		cancelRun()
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to persist user message"})
 		return
@@ -838,13 +1157,13 @@ func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
 	runReq := RunRequest{
 		SessionID:          sess.ID,
 		Harness:            sess.Harness,
-		Binary:             binPath,
+		Binary:             prep.binPath,
 		Cwd:                sess.Cwd,
-		Model:              model,
-		Effort:             effort,
+		Model:              prep.model,
+		Effort:             prep.effort,
 		ExternalID:         sess.ExternalID,
-		Prompt:             prompt,
-		ImagePaths:         imagePaths,
+		Prompt:             prep.prompt,
+		ImagePaths:         prep.imagePaths,
 		AgySkipPermissions: s.agySkipPermissions,
 	}
 
@@ -865,63 +1184,123 @@ func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
 	_, _ = fmt.Fprintf(w, "event: meta\ndata: %s\n\n", initMeta)
 	flusher.Flush()
 
-	go func() {
-		defer cancelRun()
-		defer s.runs.finish(sess.ID, run)
-
-		var (
-			lastErr    string
-			savedExtID = sess.ExternalID
-			doneEv     *StreamEvent
-		)
-
-		executeTurn(runCtx, run, runReq, func(ev StreamEvent) {
-			switch ev.Type {
-			case "meta":
-				if ev.ExternalID != "" && ev.ExternalID != savedExtID {
-					savedExtID = ev.ExternalID
-					_, _ = s.sessions.update(sess.ID, func(cur *Session) {
-						cur.ExternalID = ev.ExternalID
-					})
-				}
-			case "delta", "thinking", "tool", "usage":
-				run.recordEvent(ev)
-			case "error":
-				lastErr = ev.Error
-			case "done":
-				cp := ev
-				doneEv = &cp
-				return
-			}
-			run.emit(ev)
-		})
-
-		cancelled := doneEv != nil && doneEv.Cancelled
-		finalText, finalThinking, finalTools, finalUsage := run.finalize(cancelled)
-		if finalText != "" || finalThinking != "" || len(finalTools) > 0 {
-			_ = s.sessions.appendMessage(sess.ID, Message{
-				Role:     "assistant",
-				Text:     finalText,
-				Thinking: finalThinking,
-				Tools:    finalTools,
-				Usage:    finalUsage,
-			})
-		}
-		if lastErr != "" {
-			_ = s.sessions.appendMessage(sess.ID, Message{
-				Role: "error",
-				Text: lastErr,
-			})
-		}
-		_, _ = s.sessions.update(sess.ID, func(cur *Session) {
-			if savedExtID != "" {
-				cur.ExternalID = savedExtID
-			}
-		})
-		if doneEv != nil {
-			run.emit(*doneEv)
-		}
-	}()
+	s.runSessionTurnAsync(runCtx, cancelRun, run, sess, runReq)
 
 	copyStream(w, flusher.Flush, subCh, r.Context().Done())
+}
+
+func (s *server) handleEnqueueMessage(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		Text     string   `json:"text"`
+		ImageIDs []string `json:"image_ids"`
+		Model    string   `json:"model"`
+		Effort   string   `json:"effort"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	prep, status, errMsg := s.prepareTurn(r, id, req.Text, req.ImageIDs, req.Model, req.Effort)
+	if errMsg != "" {
+		writeJSON(w, status, map[string]string{"error": errMsg})
+		return
+	}
+
+	item := QueuedMessage{
+		ID:        newID(),
+		Text:      prep.prompt,
+		ImageIDs:  append([]string(nil), req.ImageIDs...),
+		Images:    prep.imageRefs,
+		Model:     prep.model,
+		Effort:    prep.effort,
+		CreatedAt: time.Now().UTC(),
+	}
+
+	queued, queueCopy, run, runCtx, cancelRun, err := s.runs.enqueueOrStart(prep.sess.ID, item)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+	if queued {
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"queued":          true,
+			"started":         false,
+			"session_id":      prep.sess.ID,
+			"item":            item,
+			"queued_messages": queueCopy,
+		})
+		return
+	}
+
+	// Session was idle: start the turn immediately so the message never sits stranded.
+	sess, err := s.persistTurnStart(prep.sess, prep.prompt, prep.model, prep.effort, prep.imageRefs)
+	if err != nil {
+		s.runs.finish(prep.sess.ID, run)
+		cancelRun()
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to persist user message"})
+		return
+	}
+	runReq := RunRequest{
+		SessionID:          sess.ID,
+		Harness:            sess.Harness,
+		Binary:             prep.binPath,
+		Cwd:                sess.Cwd,
+		Model:              prep.model,
+		Effort:             prep.effort,
+		ExternalID:         sess.ExternalID,
+		Prompt:             prep.prompt,
+		ImagePaths:         prep.imagePaths,
+		AgySkipPermissions: s.agySkipPermissions,
+	}
+	s.runSessionTurnAsync(runCtx, cancelRun, run, sess, runReq)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"queued":          false,
+		"started":         true,
+		"session_id":      sess.ID,
+		"queued_messages": queueCopy,
+	})
+}
+
+func (s *server) handleDeleteQueuedMessage(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	qid := r.PathValue("qid")
+	if strings.HasPrefix(id, agySessionPrefix) {
+		extID := strings.TrimPrefix(id, agySessionPrefix)
+		if existing, ok := s.sessions.findByExternalID("agy", extID); ok {
+			id = existing.ID
+		}
+	}
+	removed, remaining := s.runs.removeQueued(id, qid)
+	if !removed {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "queued message not found", "queued_messages": remaining})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"removed": true, "queued_messages": remaining})
+}
+
+func (s *server) handleDrainQueue(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if strings.HasPrefix(id, agySessionPrefix) {
+		extID := strings.TrimPrefix(id, agySessionPrefix)
+		if existing, ok := s.sessions.findByExternalID("agy", extID); ok {
+			id = existing.ID
+		}
+	}
+	if _, ok := s.sessions.get(id); !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
+		return
+	}
+	item, remaining, run, runCtx, cancelRun, err := s.runs.drainNextIfIdle(id)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+	if item == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"started": false, "queued_messages": remaining})
+		return
+	}
+	s.startQueuedTurn(runCtx, cancelRun, run, id, *item)
+	writeJSON(w, http.StatusOK, map[string]any{"started": true, "session_id": id, "queued_messages": remaining})
 }

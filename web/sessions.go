@@ -95,18 +95,31 @@ func validateModelAndEffort(harness, model, effort string, applyDefaults bool) (
 
 // Session tracks a local mbx-web chat thread and its CLI resume ID.
 type Session struct {
-	ID             string    `json:"id"`
-	Harness        string    `json:"harness"` // "agy" or "codex"
-	ExternalID     string    `json:"external_id,omitempty"`
-	Cwd            string    `json:"cwd"`
-	Model          string    `json:"model,omitempty"`
-	Effort         string    `json:"effort,omitempty"`
-	Title          string    `json:"title"`
-	Source         string    `json:"source,omitempty"` // "managed" or "agy-db"
-	CreatedAt      time.Time `json:"created_at"`
-	UpdatedAt      time.Time `json:"updated_at"`
-	Active         bool      `json:"active,omitempty"`
-	OpenInTerminal bool      `json:"open_in_terminal,omitempty"`
+	ID               string    `json:"id"`
+	Harness          string    `json:"harness"` // "agy" or "codex"
+	ExternalID       string    `json:"external_id,omitempty"`
+	Cwd              string    `json:"cwd"`
+	Model            string    `json:"model,omitempty"`
+	Effort           string    `json:"effort,omitempty"`
+	Title            string    `json:"title"`
+	Source           string    `json:"source,omitempty"` // "managed" or "agy-db"
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
+	Active           bool      `json:"active,omitempty"`
+	OpenInTerminal   bool      `json:"open_in_terminal,omitempty"`
+	QueuedCount      int       `json:"queued_count,omitempty"`
+	RunningSubagents int       `json:"running_subagents,omitempty"`
+}
+
+// QueuedMessage holds a follow-up user turn queued behind an active run.
+type QueuedMessage struct {
+	ID        string     `json:"id"`
+	Text      string     `json:"text"`
+	ImageIDs  []string   `json:"image_ids,omitempty"`
+	Images    []ImageRef `json:"images,omitempty"`
+	Model     string     `json:"model,omitempty"`
+	Effort    string     `json:"effort,omitempty"`
+	CreatedAt time.Time  `json:"created_at"`
 }
 
 // Usage captures token counts reported by a CLI harness.
