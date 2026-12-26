@@ -2101,13 +2101,9 @@ EOF
     cat > "$app/Contents/MacOS/$exec_name" <<EOF
 #!/bin/sh
 URL='${url}'
-PWA="\$HOME/Applications/Brave Browser Apps.localized/mbx-web.app"
-if [ -d "\$PWA" ]; then
-  exec open -a "\$PWA"
-fi
-BRAVE="/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"
-if [ -x "\$BRAVE" ]; then
-  exec "\$BRAVE" --app="\$URL"
+BRAVE_APP="/Applications/Brave Browser.app"
+if [ -d "\$BRAVE_APP" ]; then
+  exec open -na "\$BRAVE_APP" --args --app="\$URL"
 fi
 exec open "\$URL"
 EOF
@@ -2122,6 +2118,10 @@ EOF
     fi
     if command -v codesign >/dev/null 2>&1; then
       codesign -s - --force "$app" >/dev/null 2>&1 || true
+    fi
+    local lsreg="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+    if [[ -x "$lsreg" ]]; then
+      "$lsreg" -f "$app" >/dev/null 2>&1 || true
     fi
     touch "$app"
     printf 'Installed %s -> %s\n' "$app" "$url"

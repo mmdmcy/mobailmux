@@ -1822,7 +1822,10 @@ class MbxInstallAppTest(unittest.TestCase):
             self.assertTrue(launcher.is_file())
             self.assertTrue(os.access(launcher, os.X_OK))
             self.assertIn("<string>Mobailmux</string>", plist.read_text())
-            self.assertIn(f"URL='{url}'", launcher.read_text())
+            launcher_text = launcher.read_text()
+            self.assertIn(f"URL='{url}'", launcher_text)
+            self.assertIn('exec open -na "$BRAVE_APP" --args --app="$URL"', launcher_text)
+            self.assertNotIn('exec "$BRAVE"', launcher_text)
             syntax = subprocess.run(["sh", "-n", str(launcher)], text=True, capture_output=True, check=False)
             self.assertEqual(syntax.returncode, 0, syntax.stderr)
 
