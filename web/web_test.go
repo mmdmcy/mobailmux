@@ -987,13 +987,22 @@ func TestIsAgySessionLockedAndPresenceAPI(t *testing.T) {
 func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 	checks := map[string][]string{
 		"static/sw.js": {
-			"mbx-web-shell-v7",
+			"mbx-web-shell-v8",
 			"Response.error()",
 		},
 		"static/style.css": {
+			"--app-top",
 			"--app-height",
+			"overscroll-behavior: none;",
 			"keyboard-open",
+			".app-shell.keyboard-open .chat-header",
+			".app-shell.keyboard-open .terminal-notice",
 			"max(8px, calc(env(safe-area-inset-bottom) - 18px))",
+			".live-run-indicator",
+			".live-dot",
+			".status-dot",
+			".msg-empty-done",
+			".disclosure-hint",
 			".call-bar",
 			".terminal-notice",
 			".terminal-pill",
@@ -1014,9 +1023,17 @@ func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 		},
 		"static/app.js": {
 			"visualViewport",
+			"offsetTop",
+			"--app-top",
 			"keyboard-open",
 			"recoverActiveTurn",
 			"visibilitychange",
+			"pageshow",
+			"active_run",
+			"formatLiveRunLabel",
+			"extractToolTargetHint",
+			"live-run-indicator",
+			"no final text reply",
 			"open_in_terminal",
 			"speakableText",
 			"splitSpeechChunks",
@@ -1646,6 +1663,246 @@ func TestDeleteSessionRemovesHistoryFile(t *testing.T) {
 	}
 	if _, err := os.Stat(histPath); !os.IsNotExist(err) {
 		t.Fatalf("expected history file %s to be deleted, stat err=%v", histPath, err)
+	}
+}
+
+func TestActiveRunSnapshotDuringTurn(t *testing.T) {
+	binDir := t.TempDir()
+	mockAgy := writeScript(t, binDir, "mock-agy-active", `
+echo '{"event":"init","conversation_id":"agy-live-1"}'
+echo '{"event":"step_update","step_update":{"conversation_id":"agy-live-1","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/etc/hostname"}}}}'
+sleep 0.7
+echo '{"event":"step_update","step_update":{"conversation_id":"agy-live-1","step_index":2,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/etc/hostname"},"output":"1 lines, 10 bytes"}}}'
+echo '{"event":"step_update","step_update":{"conversation_id":"agy-live-1","step_index":3,"state":"DONE","step_type":"agent_response","text_delta":"Host checked."}}'
+echo '{"event":"result","result":{"conversation_id":"agy-live-1","status":"SUCCESS","response":"Host checked."}}'
+`)
+
+	_, ts, tok, rootDir, _ := newTestServer(t, mockAgy, "nonexistent-codex")
+
+	createBody, _ := json.Marshal(map[string]string{"harness": "agy", "cwd": rootDir})
+	cReq, _ := http.NewRequest("POST", ts.URL+"/api/sessions", bytes.NewReader(createBody))
+	cReq.Header.Set("Authorization", "Bearer "+tok)
+	cReq.Header.Set("Content-Type", "application/json")
+	cRes, err := http.DefaultClient.Do(cReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sess Session
+	_ = json.NewDecoder(cRes.Body).Decode(&sess)
+	cRes.Body.Close()
+
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		sReq, _ := http.NewRequest("POST", ts.URL+"/api/sessions/"+sess.ID+"/send", strings.NewReader(`{"text":"check hostname"}`))
+		sReq.Header.Set("Authorization", "Bearer "+tok)
+		sRes, err := http.DefaultClient.Do(sReq)
+		if err != nil {
+			return
+		}
+		_, _ = io.ReadAll(sRes.Body)
+		sRes.Body.Close()
+	}()
+
+	var gotSnap *ActiveRunSnapshot
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		gReq, _ := http.NewRequest("GET", ts.URL+"/api/sessions/"+sess.ID, nil)
+		gReq.Header.Set("Authorization", "Bearer "+tok)
+		gRes, err := http.DefaultClient.Do(gReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var payload struct {
+			Active    bool               `json:"active"`
+			ActiveRun *ActiveRunSnapshot `json:"active_run"`
+		}
+		_ = json.NewDecoder(gRes.Body).Decode(&payload)
+		gRes.Body.Close()
+		if payload.Active && payload.ActiveRun != nil && payload.ActiveRun.Phase == "tool" {
+			gotSnap = payload.ActiveRun
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if gotSnap == nil {
+		t.Fatal("expected GET /api/sessions/{id} to include active_run snapshot with phase=tool mid-turn")
+	}
+	if gotSnap.CurrentTool != "read_file · hostname" {
+		t.Fatalf("active_run.current_tool = %q want %q", gotSnap.CurrentTool, "read_file · hostname")
+	}
+	if len(gotSnap.Tools) != 1 || gotSnap.Tools[0].Name != "read_file" || !strings.Contains(gotSnap.Tools[0].Input, "/etc/hostname") {
+		t.Fatalf("unexpected active_run.tools: %+v", gotSnap.Tools)
+	}
+
+	<-doneCh
+
+	// Once finished, active is false and active_run is omitted.
+	gReq, _ := http.NewRequest("GET", ts.URL+"/api/sessions/"+sess.ID, nil)
+	gReq.Header.Set("Authorization", "Bearer "+tok)
+	gRes, err := http.DefaultClient.Do(gReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]any
+	_ = json.NewDecoder(gRes.Body).Decode(&raw)
+	gRes.Body.Close()
+	if raw["active"] != false {
+		t.Fatalf("expected active=false after turn, got %v", raw["active"])
+	}
+	if _, exists := raw["active_run"]; exists {
+		t.Fatalf("expected active_run omitted after turn, got %v", raw["active_run"])
+	}
+}
+
+func TestParseAgyToolInfoAndNonFatalToolError(t *testing.T) {
+	// 1. Live agy tool_info format parses parameters + output.
+	okLine := `{"event":"step_update","step_update":{"conversation_id":"c1","step_index":3,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/etc/hostname"},"output":"1 lines, 10 bytes"}}}`
+	evs := parseAgyLine(okLine, false)
+	var sawTool *ToolEntry
+	for _, ev := range evs {
+		if ev.Type == "error" {
+			t.Fatalf("unexpected error event: %+v", ev)
+		}
+		if ev.Type == "tool" {
+			sawTool = ev.Tool
+		}
+	}
+	if sawTool == nil || sawTool.Name != "read_file" || sawTool.Status != "done" || !strings.Contains(sawTool.Input, "/etc/hostname") || sawTool.Output != "1 lines, 10 bytes" {
+		t.Fatalf("unexpected parsed tool_info: %+v", sawTool)
+	}
+
+	// 2. Tool step error attaches to ToolEntry and does NOT emit fatal turn-level error.
+	toolErrLine := `{"event":"step_update","step_update":{"conversation_id":"c1","step_index":4,"state":"ERROR","step_type":"tool","tool_name":"run_command","error":"permission denied for git add","tool_info":{"name":"run_command","parameters":{"CommandLine":"git add ."}}}}`
+	errEvs := parseAgyLine(toolErrLine, false)
+	if len(errEvs) == 0 {
+		t.Fatal("expected events from tool error step")
+	}
+	var errTool *ToolEntry
+	for _, ev := range errEvs {
+		if ev.Type == "error" {
+			t.Fatalf("tool step error must not emit fatal turn-level error event: %+v", ev)
+		}
+		if ev.Type == "tool" {
+			errTool = ev.Tool
+		}
+	}
+	if errTool == nil || errTool.Status != "error" || !strings.Contains(errTool.Output, "permission denied for git add") {
+		t.Fatalf("expected error attached to ToolEntry, got %+v", errTool)
+	}
+
+	// 3. ToolInfo.Error also stays on ToolEntry without emitting fatal error.
+	nestedErrLine := `{"event":"step_update","step_update":{"conversation_id":"c1","step_index":5,"state":"DONE","step_type":"tool","tool_name":"edit_file","tool_info":{"name":"edit_file","error":"target not found"}}}`
+	nestedEvs := parseAgyLine(nestedErrLine, false)
+	for _, ev := range nestedEvs {
+		if ev.Type == "error" {
+			t.Fatalf("nested tool_info error must not emit fatal error: %+v", ev)
+		}
+		if ev.Type == "tool" && (ev.Tool.Status != "error" || !strings.Contains(ev.Tool.Output, "target not found")) {
+			t.Fatalf("expected nested tool_info error on ToolEntry, got %+v", ev.Tool)
+		}
+	}
+
+	// 4. Non-tool step error still emits turn-level error.
+	fatalStepLine := `{"event":"step_update","step_update":{"conversation_id":"c1","step_index":6,"state":"ERROR","step_type":"agent_response","error":"rate limit exceeded"}}`
+	fatalEvs := parseAgyLine(fatalStepLine, false)
+	sawFatal := false
+	for _, ev := range fatalEvs {
+		if ev.Type == "error" && ev.Error == "rate limit exceeded" {
+			sawFatal = true
+		}
+	}
+	if !sawFatal {
+		t.Fatalf("expected non-tool step error to emit turn-level error, got %+v", fatalEvs)
+	}
+
+	// 5. End-to-end stream continues past a tool step error and delivers final reply.
+	binDir := t.TempDir()
+	mockAgy := writeScript(t, binDir, "mock-agy-tool-err", `
+echo '{"event":"init","conversation_id":"agy-toolerr-1"}'
+echo '{"event":"step_update","step_update":{"conversation_id":"agy-toolerr-1","step_index":1,"state":"ERROR","step_type":"tool","tool_name":"run_command","error":"permission denied"}}'
+echo '{"event":"step_update","step_update":{"conversation_id":"agy-toolerr-1","step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"Recovered cleanly"}}'
+echo '{"event":"result","result":{"conversation_id":"agy-toolerr-1","status":"SUCCESS","response":"Recovered cleanly"}}'
+`)
+	_, ts, tok, rootDir, _ := newTestServer(t, mockAgy, "nonexistent-codex")
+	cBody, _ := json.Marshal(map[string]string{"harness": "agy", "cwd": rootDir})
+	cReq, _ := http.NewRequest("POST", ts.URL+"/api/sessions", bytes.NewReader(cBody))
+	cReq.Header.Set("Authorization", "Bearer "+tok)
+	cReq.Header.Set("Content-Type", "application/json")
+	cRes, _ := http.DefaultClient.Do(cReq)
+	var sess Session
+	_ = json.NewDecoder(cRes.Body).Decode(&sess)
+	cRes.Body.Close()
+
+	sReq, _ := http.NewRequest("POST", ts.URL+"/api/sessions/"+sess.ID+"/send", strings.NewReader(`{"text":"try"}`))
+	sReq.Header.Set("Authorization", "Bearer "+tok)
+	sRes, err := http.DefaultClient.Do(sReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	streamEvs := readSSEEvents(t, sRes.Body)
+	sRes.Body.Close()
+	var gotText string
+	var sawDone bool
+	for _, ev := range streamEvs {
+		if ev.Event == "error" {
+			t.Fatalf("unexpected fatal SSE error event after non-fatal tool error: %+v", ev)
+		}
+		if ev.Event == "delta" {
+			gotText += ev.Data["text"].(string)
+		}
+		if ev.Event == "done" {
+			sawDone = true
+		}
+	}
+	if !sawDone || gotText != "Recovered cleanly" {
+		t.Fatalf("expected turn to complete cleanly after tool error, sawDone=%v text=%q", sawDone, gotText)
+	}
+}
+
+func TestAgySkipPermissionsFlag(t *testing.T) {
+	defaultArgs := strings.Join(buildAgyArgs(RunRequest{Prompt: "hello"}), " ")
+	if strings.Contains(defaultArgs, "--dangerously-skip-permissions") {
+		t.Fatalf("default buildAgyArgs must omit --dangerously-skip-permissions: %s", defaultArgs)
+	}
+
+	optInArgs := strings.Join(buildAgyArgs(RunRequest{Prompt: "hello", AgySkipPermissions: true}), " ")
+	if !strings.Contains(optInArgs, "--dangerously-skip-permissions") {
+		t.Fatalf("opt-in buildAgyArgs must include --dangerously-skip-permissions: %s", optInArgs)
+	}
+
+	// Verify server wires agySkipPermissions into spawned agy CLI.
+	binDir := t.TempDir()
+	argsLog := filepath.Join(binDir, "agy-skip.args")
+	mockAgy := writeScript(t, binDir, "mock-agy-skip", `
+printf '%s\n' "$@" > "`+argsLog+`"
+echo '{"event":"init","conversation_id":"agy-skip-1"}'
+echo '{"event":"result","result":{"conversation_id":"agy-skip-1","status":"SUCCESS","response":"ok"}}'
+`)
+	srv, ts, tok, rootDir, _ := newTestServer(t, mockAgy, "nonexistent-codex")
+	srv.agySkipPermissions = true
+
+	cBody, _ := json.Marshal(map[string]string{"harness": "agy", "cwd": rootDir})
+	cReq, _ := http.NewRequest("POST", ts.URL+"/api/sessions", bytes.NewReader(cBody))
+	cReq.Header.Set("Authorization", "Bearer "+tok)
+	cReq.Header.Set("Content-Type", "application/json")
+	cRes, _ := http.DefaultClient.Do(cReq)
+	var sess Session
+	_ = json.NewDecoder(cRes.Body).Decode(&sess)
+	cRes.Body.Close()
+
+	sReq, _ := http.NewRequest("POST", ts.URL+"/api/sessions/"+sess.ID+"/send", strings.NewReader(`{"text":"go"}`))
+	sReq.Header.Set("Authorization", "Bearer "+tok)
+	sRes, err := http.DefaultClient.Do(sReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = readSSEEvents(t, sRes.Body)
+	sRes.Body.Close()
+
+	gotArgs := mustReadFile(t, argsLog)
+	if !strings.Contains(gotArgs, "--dangerously-skip-permissions") {
+		t.Fatalf("expected --dangerously-skip-permissions in spawned agy args: %s", gotArgs)
 	}
 }
 

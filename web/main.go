@@ -33,15 +33,16 @@ type harnessInfo struct {
 }
 
 type server struct {
-	auth         *TokenAuth
-	sessions     *SessionStore
-	uploads      *UploadStore
-	runs         *RunManager
-	agyBin       string
-	codexBin     string
-	agyBase      string // optional override for tests
-	agyLSAddr    string // optional override for Antigravity ConversationService host:port
-	agyCSRFToken string // optional override for Antigravity CSRF token
+	auth               *TokenAuth
+	sessions           *SessionStore
+	uploads            *UploadStore
+	runs               *RunManager
+	agyBin             string
+	codexBin           string
+	agySkipPermissions bool
+	agyBase            string // optional override for tests
+	agyLSAddr          string // optional override for Antigravity ConversationService host:port
+	agyCSRFToken       string // optional override for Antigravity CSRF token
 
 	modelMu     sync.Mutex
 	agyModels   []modelOption
@@ -138,6 +139,18 @@ func envOr(key, fallback string) string {
 	return fallback
 }
 
+func envBool(key string, fallback bool) bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+	switch v {
+	case "1", "true", "yes":
+		return true
+	case "0", "false", "no":
+		return false
+	default:
+		return fallback
+	}
+}
+
 func defaultPaths() (tokenFile, dataDir, roots string) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -165,6 +178,7 @@ func main() {
 	rootsFlag := flag.String("roots", envOr("MBX_WEB_ROOTS", defRoots), "Comma-separated allowed workspace root directories")
 	agyBin := flag.String("agy-bin", envOr("MBX_WEB_AGY_BIN", "agy"), "Path or name of the agy CLI binary")
 	codexBin := flag.String("codex-bin", envOr("MBX_WEB_CODEX_BIN", "codex"), "Path or name of the codex CLI binary")
+	agySkipPermissions := flag.Bool("agy-skip-permissions", envBool("MBX_WEB_AGY_SKIP_PERMISSIONS", false), "Pass --dangerously-skip-permissions to agy CLI")
 	flag.Parse()
 
 	if *initToken {
@@ -213,12 +227,13 @@ func main() {
 	}
 
 	srv := &server{
-		auth:     auth,
-		sessions: sessions,
-		uploads:  uploads,
-		runs:     newRunManager(),
-		agyBin:   *agyBin,
-		codexBin: *codexBin,
+		auth:               auth,
+		sessions:           sessions,
+		uploads:            uploads,
+		runs:               newRunManager(),
+		agyBin:             *agyBin,
+		codexBin:           *codexBin,
+		agySkipPermissions: *agySkipPermissions,
 	}
 
 	httpServer := &http.Server{
@@ -455,11 +470,11 @@ func (s *server) loadSessionWindow(sess *Session, limit int, hasBefore bool, bef
 	return localWin, nil
 }
 
-func writeSessionWindow(w http.ResponseWriter, sess any, active bool, win messageWindow) {
+func writeSessionWindow(w http.ResponseWriter, sess any, active bool, activeRun *ActiveRunSnapshot, win messageWindow) {
 	if win.Messages == nil {
 		win.Messages = []Message{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"session":        sess,
 		"messages":       win.Messages,
 		"active":         active,
@@ -468,7 +483,11 @@ func writeSessionWindow(w http.ResponseWriter, sess any, active bool, win messag
 		"next_before":    win.NextBefore,
 		"window_start":   win.Start,
 		"window_end":     win.End,
-	})
+	}
+	if active && activeRun != nil {
+		payload["active_run"] = activeRun
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
@@ -480,7 +499,8 @@ func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if sess, ok := s.sessions.get(id); ok {
-		sess.Active = s.runs.isActive(sess.ID)
+		activeRun := s.runs.snapshot(sess.ID)
+		sess.Active = activeRun != nil
 		s.markSessionPresence(sess, s.currentPresence(r.Context()))
 		s.enrichManagedAgyTitle(sess, s.agyServiceTitles(r.Context()))
 		win, err := s.loadSessionWindow(sess, limit, hasBefore, before)
@@ -488,7 +508,7 @@ func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to read history"})
 			return
 		}
-		writeSessionWindow(w, sess, sess.Active, win)
+		writeSessionWindow(w, sess, sess.Active, activeRun, win)
 		return
 	}
 
@@ -496,7 +516,8 @@ func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		extID := strings.TrimPrefix(id, agySessionPrefix)
 		svcTitles := s.agyServiceTitles(r.Context())
 		if existing, ok := s.sessions.findByExternalID("agy", extID); ok {
-			existing.Active = s.runs.isActive(existing.ID)
+			activeRun := s.runs.snapshot(existing.ID)
+			existing.Active = activeRun != nil
 			s.markSessionPresence(existing, s.currentPresence(r.Context()))
 			s.enrichManagedAgyTitle(existing, svcTitles)
 			win, err := s.loadSessionWindow(existing, limit, hasBefore, before)
@@ -504,7 +525,7 @@ func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to read history"})
 				return
 			}
-			writeSessionWindow(w, existing, existing.Active, win)
+			writeSessionWindow(w, existing, existing.Active, activeRun, win)
 			return
 		}
 		win, err := readAgyTranscriptWindowFromBase(s.agyBaseDir(), extID, limit, hasBefore, before)
@@ -540,7 +561,7 @@ func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		s.markSessionPresence(&meta, s.currentPresence(r.Context()))
-		writeSessionWindow(w, meta, false, win)
+		writeSessionWindow(w, meta, false, nil, win)
 		return
 	}
 	writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
@@ -730,15 +751,16 @@ func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
 	defer unsub()
 
 	runReq := RunRequest{
-		SessionID:  sess.ID,
-		Harness:    sess.Harness,
-		Binary:     binPath,
-		Cwd:        sess.Cwd,
-		Model:      model,
-		Effort:     effort,
-		ExternalID: sess.ExternalID,
-		Prompt:     prompt,
-		ImagePaths: imagePaths,
+		SessionID:          sess.ID,
+		Harness:            sess.Harness,
+		Binary:             binPath,
+		Cwd:                sess.Cwd,
+		Model:              model,
+		Effort:             effort,
+		ExternalID:         sess.ExternalID,
+		Prompt:             prompt,
+		ImagePaths:         imagePaths,
+		AgySkipPermissions: s.agySkipPermissions,
 	}
 
 	// Send initial session meta event immediately before streaming CLI output.
@@ -763,11 +785,6 @@ func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
 		defer s.runs.finish(sess.ID, run)
 
 		var (
-			textBuf    strings.Builder
-			thinkBuf   strings.Builder
-			tools      []ToolEntry
-			toolIdx    = make(map[string]int)
-			finalUsage *Usage
 			lastErr    string
 			savedExtID = sess.ExternalID
 			doneEv     *StreamEvent
@@ -782,38 +799,8 @@ func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
 						cur.ExternalID = ev.ExternalID
 					})
 				}
-			case "delta":
-				textBuf.WriteString(ev.Text)
-			case "thinking":
-				thinkBuf.WriteString(ev.Text)
-			case "tool":
-				if ev.Tool != nil {
-					if ev.Tool.ID != "" {
-						if i, exists := toolIdx[ev.Tool.ID]; exists {
-							if ev.Tool.Name != "" {
-								tools[i].Name = ev.Tool.Name
-							}
-							if ev.Tool.Status != "" {
-								tools[i].Status = ev.Tool.Status
-							}
-							if ev.Tool.Input != "" {
-								tools[i].Input = ev.Tool.Input
-							}
-							if ev.Tool.Output != "" {
-								tools[i].Output = ev.Tool.Output
-							}
-						} else {
-							toolIdx[ev.Tool.ID] = len(tools)
-							tools = append(tools, *ev.Tool)
-						}
-					} else {
-						tools = append(tools, *ev.Tool)
-					}
-				}
-			case "usage":
-				if ev.Usage != nil {
-					finalUsage = ev.Usage
-				}
+			case "delta", "thinking", "tool", "usage":
+				run.recordEvent(ev)
 			case "error":
 				lastErr = ev.Error
 			case "done":
@@ -824,12 +811,14 @@ func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
 			run.emit(ev)
 		})
 
-		if textBuf.Len() > 0 || thinkBuf.Len() > 0 || len(tools) > 0 {
+		cancelled := doneEv != nil && doneEv.Cancelled
+		finalText, finalThinking, finalTools, finalUsage := run.finalize(cancelled)
+		if finalText != "" || finalThinking != "" || len(finalTools) > 0 {
 			_ = s.sessions.appendMessage(sess.ID, Message{
 				Role:     "assistant",
-				Text:     textBuf.String(),
-				Thinking: thinkBuf.String(),
-				Tools:    tools,
+				Text:     finalText,
+				Thinking: finalThinking,
+				Tools:    finalTools,
 				Usage:    finalUsage,
 			})
 		}

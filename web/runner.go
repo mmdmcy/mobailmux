@@ -29,29 +29,49 @@ type StreamEvent struct {
 
 // RunRequest configures a single CLI agent turn.
 type RunRequest struct {
-	SessionID  string
-	Harness    string
-	Binary     string
-	Cwd        string
-	Model      string
-	Effort     string
-	ExternalID string
-	Prompt     string
-	ImagePaths []string
+	SessionID          string
+	Harness            string
+	Binary             string
+	Cwd                string
+	Model              string
+	Effort             string
+	ExternalID         string
+	Prompt             string
+	ImagePaths         []string
+	AgySkipPermissions bool
+}
+
+// ActiveRunSnapshot captures live in-progress turn state for polling or reconnecting clients.
+type ActiveRunSnapshot struct {
+	StartedAt   time.Time   `json:"started_at"`
+	ElapsedSec  int         `json:"elapsed_sec"`
+	Phase       string      `json:"phase"` // "starting", "thinking", "tool", "streaming"
+	CurrentTool string      `json:"current_tool,omitempty"`
+	Text        string      `json:"text,omitempty"`
+	Thinking    string      `json:"thinking,omitempty"`
+	Tools       []ToolEntry `json:"tools,omitempty"`
+	Usage       *Usage      `json:"usage,omitempty"`
 }
 
 // ActiveRun tracks a running subprocess group and broadcasts events.
 type ActiveRun struct {
-	mu      sync.Mutex
-	cmd     *exec.Cmd
-	cancel  context.CancelFunc
-	pid     int
-	pgid    int
-	killed  bool
-	done    chan struct{}
-	subs    map[chan StreamEvent]struct{}
-	closed  bool
-	started time.Time
+	mu          sync.Mutex
+	cmd         *exec.Cmd
+	cancel      context.CancelFunc
+	pid         int
+	pgid        int
+	killed      bool
+	done        chan struct{}
+	subs        map[chan StreamEvent]struct{}
+	closed      bool
+	started     time.Time
+	phase       string
+	currentTool string
+	textBuf     strings.Builder
+	thinkBuf    strings.Builder
+	tools       []ToolEntry
+	toolIdx     map[string]int
+	usage       *Usage
 }
 
 // RunManager coordinates active turns per session ID.
@@ -81,10 +101,156 @@ func (m *RunManager) start(sessionID string, cancel context.CancelFunc) (*Active
 		cancel:  cancel,
 		done:    make(chan struct{}),
 		subs:    make(map[chan StreamEvent]struct{}),
-		started: time.Now(),
+		started: time.Now().UTC(),
+		phase:   "starting",
+		toolIdx: make(map[string]int),
 	}
 	m.runs[sessionID] = run
 	return run, nil
+}
+
+func (m *RunManager) snapshot(sessionID string) *ActiveRunSnapshot {
+	m.mu.Lock()
+	run, ok := m.runs[sessionID]
+	m.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	return run.snapshot()
+}
+
+func isTerminalToolStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "done", "completed", "error", "failed", "stopped", "cancelled", "canceled":
+		return true
+	default:
+		return false
+	}
+}
+
+func (r *ActiveRun) recordEvent(ev StreamEvent) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	switch ev.Type {
+	case "delta":
+		if ev.Text != "" {
+			r.textBuf.WriteString(ev.Text)
+			r.phase = "streaming"
+			r.currentTool = ""
+		}
+	case "thinking":
+		if ev.Text != "" {
+			r.thinkBuf.WriteString(ev.Text)
+			r.phase = "thinking"
+			r.currentTool = ""
+		}
+	case "tool":
+		if ev.Tool != nil {
+			t := *ev.Tool
+			if t.ID != "" {
+				if i, exists := r.toolIdx[t.ID]; exists {
+					if t.Name != "" {
+						r.tools[i].Name = t.Name
+					}
+					if t.Status != "" {
+						r.tools[i].Status = t.Status
+					}
+					if t.Input != "" {
+						r.tools[i].Input = t.Input
+					}
+					if t.Output != "" {
+						r.tools[i].Output = t.Output
+					}
+					t = r.tools[i]
+				} else {
+					r.toolIdx[t.ID] = len(r.tools)
+					r.tools = append(r.tools, t)
+				}
+			} else {
+				r.tools = append(r.tools, t)
+			}
+			if !isTerminalToolStatus(t.Status) {
+				r.phase = "tool"
+				r.currentTool = formatToolDisplay(t.Name, t.Input)
+			} else {
+				activeTool := ""
+				for i := len(r.tools) - 1; i >= 0; i-- {
+					if !isTerminalToolStatus(r.tools[i].Status) {
+						activeTool = formatToolDisplay(r.tools[i].Name, r.tools[i].Input)
+						break
+					}
+				}
+				if activeTool != "" {
+					r.phase = "tool"
+					r.currentTool = activeTool
+				} else {
+					r.phase = "thinking"
+					r.currentTool = ""
+				}
+			}
+		}
+	case "usage":
+		if ev.Usage != nil {
+			u := *ev.Usage
+			r.usage = &u
+		}
+	}
+}
+
+func (r *ActiveRun) snapshot() *ActiveRunSnapshot {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	elapsed := int(time.Since(r.started).Seconds())
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	var toolsCopy []ToolEntry
+	if len(r.tools) > 0 {
+		toolsCopy = make([]ToolEntry, len(r.tools))
+		copy(toolsCopy, r.tools)
+	}
+	var usageCopy *Usage
+	if r.usage != nil {
+		u := *r.usage
+		usageCopy = &u
+	}
+	phase := r.phase
+	if phase == "" {
+		phase = "starting"
+	}
+	return &ActiveRunSnapshot{
+		StartedAt:   r.started,
+		ElapsedSec:  elapsed,
+		Phase:       phase,
+		CurrentTool: r.currentTool,
+		Text:        r.textBuf.String(),
+		Thinking:    r.thinkBuf.String(),
+		Tools:       toolsCopy,
+		Usage:       usageCopy,
+	}
+}
+
+func (r *ActiveRun) finalize(cancelled bool) (text, thinking string, tools []ToolEntry, usage *Usage) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	finalStatus := "done"
+	if cancelled {
+		finalStatus = "stopped"
+	}
+	if len(r.tools) > 0 {
+		tools = make([]ToolEntry, len(r.tools))
+		for i, t := range r.tools {
+			if !isTerminalToolStatus(t.Status) {
+				t.Status = finalStatus
+			}
+			tools[i] = t
+		}
+	}
+	if r.usage != nil {
+		u := *r.usage
+		usage = &u
+	}
+	return r.textBuf.String(), r.thinkBuf.String(), tools, usage
 }
 
 func (m *RunManager) finish(sessionID string, run *ActiveRun) {
@@ -258,6 +424,9 @@ func filteredEnv() []string {
 
 func buildAgyArgs(req RunRequest) []string {
 	args := []string{"--output-format", "stream-json"}
+	if req.AgySkipPermissions {
+		args = append(args, "--dangerously-skip-permissions")
+	}
 	model := strings.TrimSpace(req.Model)
 	if model != "" && !strings.HasPrefix(model, "-") && safeModelRe.MatchString(model) {
 		args = append(args, "--model", model)
@@ -412,7 +581,13 @@ func parseAgyLine(line string, sawDelta bool) []StreamEvent {
 			Output         json.RawMessage `json:"output"`
 			Result         json.RawMessage `json:"result"`
 			Error          string          `json:"error"`
-			Usage          *agyUsage       `json:"usage"`
+			ToolInfo       *struct {
+				Name       string          `json:"name"`
+				Parameters json.RawMessage `json:"parameters"`
+				Output     json.RawMessage `json:"output"`
+				Error      string          `json:"error"`
+			} `json:"tool_info"`
+			Usage *agyUsage `json:"usage"`
 		} `json:"step_update"`
 		Result struct {
 			ConversationID string    `json:"conversation_id"`
@@ -448,7 +623,11 @@ func parseAgyLine(line string, sawDelta bool) []StreamEvent {
 		if toolName == "" {
 			toolName = su.Name
 		}
-		if toolName != "" || strings.Contains(su.StepType, "tool") {
+		if toolName == "" && su.ToolInfo != nil {
+			toolName = su.ToolInfo.Name
+		}
+		isToolStep := toolName != "" || su.ToolInfo != nil || strings.Contains(su.StepType, "tool")
+		if isToolStep {
 			if toolName == "" {
 				toolName = su.StepType
 			}
@@ -456,22 +635,40 @@ func parseAgyLine(line string, sawDelta bool) []StreamEvent {
 			if inStr == "" {
 				inStr = rawOrString(su.Input)
 			}
+			if inStr == "" && su.ToolInfo != nil {
+				inStr = rawOrString(su.ToolInfo.Parameters)
+			}
 			outStr := rawOrString(su.Output)
 			if outStr == "" {
 				outStr = rawOrString(su.Result)
+			}
+			if outStr == "" && su.ToolInfo != nil {
+				outStr = rawOrString(su.ToolInfo.Output)
+			}
+			toolErr := su.Error
+			if toolErr == "" && su.ToolInfo != nil {
+				toolErr = su.ToolInfo.Error
+			}
+			status := strings.ToLower(su.State)
+			if toolErr != "" {
+				status = "error"
+				if outStr != "" {
+					outStr = toolErr + "\n" + outStr
+				} else {
+					outStr = toolErr
+				}
 			}
 			out = append(out, StreamEvent{
 				Type: "tool",
 				Tool: &ToolEntry{
 					ID:     "step-" + itoa(su.StepIndex),
 					Name:   toolName,
-					Status: strings.ToLower(su.State),
+					Status: status,
 					Input:  truncateRaw(inStr, 600),
 					Output: truncateRaw(outStr, 800),
 				},
 			})
-		}
-		if su.Error != "" {
+		} else if su.Error != "" {
 			out = append(out, StreamEvent{Type: "error", Error: su.Error})
 		}
 		if su.Usage != nil {
@@ -699,6 +896,51 @@ func rawOrString(raw json.RawMessage) string {
 		return s
 	}
 	return string(trimmed)
+}
+
+func formatToolDisplay(name, input string) string {
+	name = strings.TrimSpace(name)
+	hint := extractToolTargetHint(input)
+	if name == "" {
+		return hint
+	}
+	if hint == "" {
+		return name
+	}
+	return name + " · " + hint
+}
+
+func extractToolTargetHint(input string) string {
+	s := strings.TrimSpace(input)
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, "{") {
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(s), &obj); err == nil {
+			for _, k := range []string{"toolSummary", "summary"} {
+				if v, ok := obj[k].(string); ok && strings.TrimSpace(v) != "" {
+					return truncateText(v, 44)
+				}
+			}
+			for _, k := range []string{"Path", "path", "file_path", "TargetFile", "DirectoryPath", "SearchPath"} {
+				if v, ok := obj[k].(string); ok && strings.TrimSpace(v) != "" {
+					clean := strings.TrimRight(strings.TrimSpace(v), "/")
+					if idx := strings.LastIndex(clean, "/"); idx >= 0 && idx+1 < len(clean) {
+						clean = clean[idx+1:]
+					}
+					return truncateText(clean, 40)
+				}
+			}
+			for _, k := range []string{"CommandLine", "command", "cmd", "Query", "query", "Pattern", "pattern"} {
+				if v, ok := obj[k].(string); ok && strings.TrimSpace(v) != "" {
+					return firstLineTitle(v, 44)
+				}
+			}
+		}
+		return ""
+	}
+	return firstLineTitle(s, 44)
 }
 
 func copyStream(w io.Writer, flush func(), ch <-chan StreamEvent, done <-chan struct{}) {

@@ -56,6 +56,8 @@
     loadingEarlier: false,
     streaming: false,
     streamAbort: null,
+    liveRun: null, // { startedAtMs, phase, currentTool, reconnecting }
+    liveTimer: null,
     pendingImages: [], // {id, url, name, mime}
     followBottom: true,
     pollTimer: null,
@@ -152,16 +154,178 @@
     }
   }
 
-  function setStatus(text, isError = false) {
+  function isToolInProgress(status) {
+    const s = String(status || "").trim().toLowerCase();
+    return s === "" || s === "active" || s === "running" || s === "started" || s === "in_progress" || s === "pending" || s === "waiting";
+  }
+
+  function finalizeToolStatuses(tools, cancelled = false) {
+    if (!Array.isArray(tools)) return;
+    const finalStatus = cancelled ? "stopped" : "done";
+    for (const t of tools) {
+      if (t && isToolInProgress(t.status)) {
+        t.status = finalStatus;
+      }
+    }
+  }
+
+  function truncateHint(raw, maxLen) {
+    const s = String(raw || "").replace(/\s+/g, " ").trim();
+    if (!s) return "";
+    return s.length <= maxLen ? s : s.slice(0, maxLen - 1) + "…";
+  }
+
+  function extractToolTargetHint(input) {
+    const s = String(input || "").trim();
+    if (!s) return "";
+    if (s.startsWith("{")) {
+      try {
+        const obj = JSON.parse(s);
+        if (obj && typeof obj === "object") {
+          for (const k of ["toolSummary", "summary"]) {
+            if (typeof obj[k] === "string" && obj[k].trim()) {
+              return truncateHint(obj[k], 44);
+            }
+          }
+          for (const k of ["Path", "path", "file_path", "TargetFile", "DirectoryPath", "SearchPath"]) {
+            if (typeof obj[k] === "string" && obj[k].trim()) {
+              return truncateHint(basename(obj[k].trim()), 40);
+            }
+          }
+          for (const k of ["CommandLine", "command", "cmd", "Query", "query", "Pattern", "pattern"]) {
+            if (typeof obj[k] === "string" && obj[k].trim()) {
+              const firstLine = obj[k].split(/\r?\n/).find((l) => l.trim()) || obj[k];
+              return truncateHint(firstLine, 44);
+            }
+          }
+        }
+      } catch {
+        return "";
+      }
+      return "";
+    }
+    const firstLine = s.split(/\r?\n/).find((l) => l.trim()) || s;
+    return truncateHint(firstLine, 44);
+  }
+
+  function formatToolDisplay(name, input) {
+    const n = String(name || "").trim();
+    const hint = extractToolTargetHint(input);
+    if (!n) return hint;
+    return hint ? `${n} · ${hint}` : n;
+  }
+
+  function formatElapsed(sec) {
+    const s = Math.max(0, Math.floor(sec || 0));
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return `${m}m ${rem}s`;
+  }
+
+  function formatLiveRunLabel(lr) {
+    if (!lr) return "";
+    const sec = Math.max(0, Math.floor((Date.now() - lr.startedAtMs) / 1000));
+    const t = formatElapsed(sec);
+    const prefix = lr.reconnecting ? "Reconnecting · " : "";
+    if (lr.phase === "tool") {
+      const toolLabel = lr.currentTool ? `Running ${lr.currentTool}` : "Running tool";
+      return `${prefix || "Working · "}${toolLabel} (${t})`;
+    }
+    if (lr.phase === "streaming") {
+      return `${prefix}Writing reply… (${t})`;
+    }
+    if (lr.phase === "thinking") {
+      return `${prefix}Thinking… (${t})`;
+    }
+    return `${prefix}Starting… (${t})`;
+  }
+
+  function setStatus(text, isError = false, livePhase = "") {
     if (!text) {
       el.statusLine.hidden = true;
       el.statusLine.textContent = "";
-      el.statusLine.classList.remove("error");
+      el.statusLine.classList.remove("error", "running");
+      delete el.statusLine.dataset.phase;
       return;
     }
-    el.statusLine.textContent = text;
-    el.statusLine.classList.toggle("error", isError);
+    el.statusLine.classList.toggle("error", Boolean(isError));
+    if (livePhase) {
+      el.statusLine.classList.add("running");
+      el.statusLine.dataset.phase = livePhase;
+      let dot = el.statusLine.querySelector(".status-dot");
+      let txt = el.statusLine.querySelector(".status-text");
+      if (!dot || !txt) {
+        el.statusLine.textContent = "";
+        dot = document.createElement("span");
+        dot.className = "status-dot";
+        dot.setAttribute("aria-hidden", "true");
+        txt = document.createElement("span");
+        txt.className = "status-text";
+        el.statusLine.append(dot, txt);
+      }
+      txt.textContent = text;
+    } else {
+      el.statusLine.classList.remove("running");
+      delete el.statusLine.dataset.phase;
+      el.statusLine.textContent = text;
+    }
     el.statusLine.hidden = false;
+  }
+
+  function renderLiveTick() {
+    const lr = state.liveRun;
+    if (!lr) return;
+    const label = formatLiveRunLabel(lr);
+    const phase = lr.phase || "starting";
+    setStatus(label, false, phase);
+    const indicators = el.messages.querySelectorAll(".live-run-indicator");
+    indicators.forEach((ind) => {
+      ind.dataset.phase = phase;
+      const lbl = ind.querySelector(".live-run-label");
+      if (lbl) lbl.textContent = label;
+    });
+  }
+
+  function startLiveRun(opts = {}) {
+    const startedAtMs = typeof opts.startedAtMs === "number" && Number.isFinite(opts.startedAtMs)
+      ? opts.startedAtMs
+      : Date.now();
+    state.liveRun = {
+      startedAtMs,
+      phase: opts.phase || "starting",
+      currentTool: opts.currentTool || "",
+      reconnecting: Boolean(opts.reconnecting),
+    };
+    if (!state.liveTimer) {
+      state.liveTimer = setInterval(renderLiveTick, 1000);
+    }
+    renderLiveTick();
+  }
+
+  function updateLiveRun(patch) {
+    if (!state.liveRun) {
+      startLiveRun(patch);
+      return;
+    }
+    if (patch.phase !== undefined) state.liveRun.phase = patch.phase;
+    if (patch.currentTool !== undefined) state.liveRun.currentTool = patch.currentTool;
+    if (patch.reconnecting !== undefined) state.liveRun.reconnecting = Boolean(patch.reconnecting);
+    if (typeof patch.startedAtMs === "number" && Number.isFinite(patch.startedAtMs)) {
+      state.liveRun.startedAtMs = patch.startedAtMs;
+    }
+    renderLiveTick();
+  }
+
+  function stopLiveRun() {
+    if (state.liveTimer) {
+      clearInterval(state.liveTimer);
+      state.liveTimer = null;
+    }
+    state.liveRun = null;
+    if (el.statusLine.classList.contains("running")) {
+      setStatus("");
+    }
   }
 
   function openDrawer(open) {
@@ -803,17 +967,30 @@
     renderCodexControls();
   }
 
-  function buildDisclosure(summaryText, statusText, sections) {
+  function buildDisclosure(summaryText, statusText, sections, hintText = "") {
     const det = document.createElement("details");
     det.className = "disclosure";
     const sum = document.createElement("summary");
     const left = document.createElement("span");
     left.className = "disclosure-summary-left";
-    left.textContent = summaryText;
+    const nameSpan = document.createElement("span");
+    nameSpan.textContent = summaryText;
+    left.appendChild(nameSpan);
+    if (hintText) {
+      const hintSpan = document.createElement("span");
+      hintSpan.className = "disclosure-hint";
+      hintSpan.textContent = `· ${hintText}`;
+      left.appendChild(hintSpan);
+    }
     sum.appendChild(left);
     if (statusText) {
       const st = document.createElement("span");
-      st.className = "disclosure-status";
+      const norm = String(statusText).trim().toLowerCase();
+      let cls = "disclosure-status";
+      if (isToolInProgress(norm)) cls += " running";
+      else if (norm === "error" || norm === "failed") cls += " error";
+      else if (norm === "stopped" || norm === "cancelled" || norm === "canceled") cls += " stopped";
+      st.className = cls;
       st.textContent = statusText;
       sum.appendChild(st);
     }
@@ -835,7 +1012,7 @@
     return det;
   }
 
-  function buildMessageEl(msg, isStreamingLast = false) {
+  function buildMessageEl(msg, isStreamingLast = false, nextMsg = null) {
     const wrap = document.createElement("article");
     wrap.className = `msg msg-${msg.role}`;
 
@@ -890,7 +1067,8 @@
             [
               { label: "Input", text: t.input || "" },
               { label: "Output", text: t.output || "" },
-            ]
+            ],
+            extractToolTargetHint(t.input)
           ));
         }
       }
@@ -903,11 +1081,34 @@
       body.appendChild(renderMarkdown(msg.text));
     }
     if (isStreamingLast) {
-      const cur = document.createElement("span");
-      cur.className = "stream-cursor";
-      cur.setAttribute("aria-hidden", "true");
-      const target = body.lastElementChild && body.lastElementChild.tagName === "P" ? body.lastElementChild : body;
-      target.appendChild(cur);
+      if (msg.text) {
+        const cur = document.createElement("span");
+        cur.className = "stream-cursor";
+        cur.setAttribute("aria-hidden", "true");
+        const target = body.lastElementChild && body.lastElementChild.tagName === "P" ? body.lastElementChild : body;
+        target.appendChild(cur);
+      }
+      const liveInd = document.createElement("div");
+      liveInd.className = "live-run-indicator";
+      liveInd.dataset.phase = (state.liveRun && state.liveRun.phase) || "starting";
+      const dot = document.createElement("span");
+      dot.className = "live-dot";
+      dot.setAttribute("aria-hidden", "true");
+      const lbl = document.createElement("span");
+      lbl.className = "live-run-label";
+      lbl.textContent = state.liveRun ? formatLiveRunLabel(state.liveRun) : "Working…";
+      liveInd.append(dot, lbl);
+      body.appendChild(liveInd);
+    } else if (!msg.text && msg.tools && msg.tools.length > 0 && !(nextMsg && nextMsg.role === "error")) {
+      const stopped = msg.tools.some((t) => {
+        const st = String((t && t.status) || "").toLowerCase();
+        return st === "stopped" || st === "cancelled" || st === "canceled";
+      });
+      const note = document.createElement("p");
+      note.className = "msg-empty-done";
+      const n = msg.tools.length;
+      note.textContent = `${stopped ? "Stopped" : "Done"} — ${n} tool ${n === 1 ? "step" : "steps"}, no final text reply`;
+      body.appendChild(note);
     }
     wrap.appendChild(body);
 
@@ -979,7 +1180,8 @@
     for (let i = 0; i < state.messages.length; i++) {
       const isLast = i === state.messages.length - 1;
       const streamingCursor = isLast && state.streaming && state.messages[i].role === "assistant";
-      frag.appendChild(buildMessageEl(state.messages[i], streamingCursor));
+      const nextMsg = i + 1 < state.messages.length ? state.messages[i + 1] : null;
+      frag.appendChild(buildMessageEl(state.messages[i], streamingCursor, nextMsg));
     }
     el.messages.appendChild(frag);
     scrollToBottom(false);
@@ -1093,7 +1295,8 @@
 
   function autoResizePrompt() {
     el.promptInput.style.height = "auto";
-    el.promptInput.style.height = Math.min(el.promptInput.scrollHeight, 180) + "px";
+    const maxH = (window.innerWidth <= 820 && el.app.classList.contains("keyboard-open")) ? 104 : 180;
+    el.promptInput.style.height = Math.min(el.promptInput.scrollHeight, maxH) + "px";
   }
 
   // --- Data loading ---
@@ -1147,6 +1350,34 @@
     }
   }
 
+  function buildMessagesWithActiveRun(data, reconnecting = false) {
+    const serverMsgs = Array.isArray(data.messages) ? data.messages.slice() : [];
+    if (data.active) {
+      const ar = data.active_run || null;
+      serverMsgs.push({
+        role: "assistant",
+        text: (ar && ar.text) || "",
+        thinking: (ar && ar.thinking) || "",
+        tools: (ar && Array.isArray(ar.tools)) ? ar.tools : [],
+        usage: (ar && ar.usage) || null,
+        live: true,
+      });
+      const elapsedSec = ar && typeof ar.elapsed_sec === "number" ? Math.max(0, ar.elapsed_sec) : 0;
+      const startedAtMs = ar
+        ? (Date.now() - elapsedSec * 1000)
+        : (state.liveRun ? state.liveRun.startedAtMs : Date.now());
+      startLiveRun({
+        startedAtMs,
+        phase: (ar && ar.phase) || "starting",
+        currentTool: (ar && ar.current_tool) || "",
+        reconnecting,
+      });
+    } else {
+      stopLiveRun();
+    }
+    return serverMsgs;
+  }
+
   async function selectSession(id, keepScroll = false) {
     stopPoll();
     cancelRecovery();
@@ -1160,12 +1391,21 @@
       const data = await res.json();
       state.activeId = data.session.id;
       state.activeSession = data.session;
-      state.messages = data.messages || [];
-      state.totalMessages = typeof data.total_messages === "number" ? data.total_messages : state.messages.length;
+      state.activeSession.active = Boolean(data.active);
+      state.totalMessages = typeof data.total_messages === "number" ? data.total_messages : (data.messages || []).length;
       state.hasMoreMessages = Boolean(data.has_more);
       state.nextBefore = typeof data.next_before === "number" ? data.next_before : 0;
-      setStatus(data.active ? "Turn running on server…" : "");
-      setStreaming(Boolean(data.active) && !state.streamAbort);
+
+      if (data.active) {
+        state.messages = buildMessagesWithActiveRun(data, false);
+        setStreaming(true);
+      } else {
+        stopLiveRun();
+        state.messages = data.messages || [];
+        setStatus("");
+        setStreaming(false);
+      }
+
       renderHeader();
       renderSessions();
       if (!keepScroll) state.followBottom = true;
@@ -1173,7 +1413,9 @@
       if (!keepScroll) scrollToBottom(true);
 
       if (data.active && !state.streamAbort) {
-        state.pollTimer = setTimeout(() => selectSession(state.activeId, true), 1800);
+        state.pollTimer = setTimeout(() => selectSession(state.activeId, true), 1500);
+      } else if (!data.active && keepScroll) {
+        loadSessions();
       }
     } catch (err) {
       if (err && err.message !== "Authentication required") {
@@ -1210,6 +1452,8 @@
       }
       stopPoll();
       cancelRecovery();
+      stopLiveRun();
+      setStreaming(false);
       state.activeId = data.id;
       state.activeSession = data;
       state.messages = [];
@@ -1645,8 +1889,8 @@
       };
     });
 
-    setStatus("Connection interrupted — syncing reply...");
-    const deadline = Date.now() + 120000;
+    updateLiveRun({ reconnecting: true });
+    const deadline = Date.now() + 180000;
     let consecutiveFailures = 0;
 
     try {
@@ -1656,27 +1900,31 @@
           if (!res.ok) {
             consecutiveFailures++;
             if (consecutiveFailures > 10) {
+              stopLiveRun();
               setStatus("Connection lost — tap Refresh to sync.", true);
-              return false;
+              return "error";
             }
           } else {
             consecutiveFailures = 0;
             const data = await res.json();
-            if (cancelled) return false;
+            if (cancelled) return "cancelled";
             if (state.activeId && state.activeId !== sessionId && state.activeId !== data.session.id) {
-              return false;
+              return "switched";
             }
             state.activeId = data.session.id;
             state.activeSession = data.session;
+            state.activeSession.active = Boolean(data.active);
             renderHeader();
 
             const serverMsgs = Array.isArray(data.messages) ? data.messages : [];
             const serverTotal = typeof data.total_messages === "number" ? data.total_messages : serverMsgs.length;
+            state.totalMessages = serverTotal;
+            state.hasMoreMessages = Boolean(data.has_more);
+            state.nextBefore = typeof data.next_before === "number" ? data.next_before : 0;
+
             if (!data.active) {
+              stopLiveRun();
               state.messages = serverMsgs;
-              state.totalMessages = serverTotal;
-              state.hasMoreMessages = Boolean(data.has_more);
-              state.nextBefore = typeof data.next_before === "number" ? data.next_before : 0;
               const lastMsg = serverMsgs.length > 0 ? serverMsgs[serverMsgs.length - 1] : null;
               if (serverTotal > preSendTotal + 1 || (lastMsg && (lastMsg.role === "assistant" || lastMsg.role === "error"))) {
                 setStatus("");
@@ -1685,37 +1933,39 @@
               } else {
                 setStatus("Connection interrupted before server received message.", true);
               }
+              setStreaming(false);
               renderMessages();
               scrollToBottom(false);
               loadSessions();
-              return true;
+              return "done";
             }
-            if (serverTotal > state.totalMessages) {
-              state.messages = serverMsgs;
-              state.totalMessages = serverTotal;
-              state.hasMoreMessages = Boolean(data.has_more);
-              state.nextBefore = typeof data.next_before === "number" ? data.next_before : 0;
-              renderMessages();
-            }
+
+            state.messages = buildMessagesWithActiveRun(data, true);
+            setStreaming(true);
+            renderMessages();
+            scrollToBottom(false);
           }
         } catch (err) {
           if (err && err.message === "Authentication required") {
-            return false;
+            stopLiveRun();
+            return "error";
           }
           consecutiveFailures++;
           if (consecutiveFailures > 10) {
+            stopLiveRun();
             setStatus("Connection lost — tap Refresh to sync.", true);
-            return false;
+            return "error";
           }
         }
         await waitMs(1500);
       }
 
       if (!cancelled && state.activeId) {
-        setStatus("Turn still running on server…");
-        state.pollTimer = setTimeout(() => selectSession(state.activeId, true), 1800);
+        updateLiveRun({ reconnecting: false });
+        state.pollTimer = setTimeout(() => selectSession(state.activeId, true), 1500);
+        return "still_active";
       }
-      return false;
+      return "cancelled";
     } finally {
       state.recovering = false;
       state.recoveryCancel = null;
@@ -1767,6 +2017,7 @@
     const ac = new AbortController();
     state.streamAbort = ac;
     setStreaming(true);
+    startLiveRun({ startedAtMs: Date.now(), phase: "starting", currentTool: "", reconnecting: false });
     renderMessages();
     scrollToBottom(true);
 
@@ -1790,6 +2041,7 @@
 
     let recoveryTargetId = targetId;
     let sawDone = false;
+    let sawCancelled = false;
     let needsRecovery = false;
     let httpFailed = false;
 
@@ -1845,20 +2097,44 @@
             renderHeader();
             break;
           case "delta":
-            if (ev.text) assistantMsg.text += ev.text;
+            if (ev.text) {
+              assistantMsg.text += ev.text;
+              updateLiveRun({ phase: "streaming", currentTool: "" });
+            }
             scheduleRender();
             break;
           case "thinking":
-            if (ev.text) assistantMsg.thinking += ev.text;
+            if (ev.text) {
+              assistantMsg.thinking += ev.text;
+              updateLiveRun({ phase: "thinking", currentTool: "" });
+            }
             scheduleRender();
             break;
           case "tool":
             if (ev.tool) {
               const idx = ev.tool.id ? assistantMsg.tools.findIndex((t) => t.id === ev.tool.id) : -1;
+              let merged = ev.tool;
               if (idx >= 0) {
-                assistantMsg.tools[idx] = { ...assistantMsg.tools[idx], ...ev.tool };
+                merged = { ...assistantMsg.tools[idx], ...ev.tool };
+                assistantMsg.tools[idx] = merged;
               } else {
                 assistantMsg.tools.push(ev.tool);
+              }
+              if (isToolInProgress(merged.status)) {
+                updateLiveRun({ phase: "tool", currentTool: formatToolDisplay(merged.name, merged.input) });
+              } else {
+                let activeTool = "";
+                for (let k = assistantMsg.tools.length - 1; k >= 0; k--) {
+                  if (isToolInProgress(assistantMsg.tools[k].status)) {
+                    activeTool = formatToolDisplay(assistantMsg.tools[k].name, assistantMsg.tools[k].input);
+                    break;
+                  }
+                }
+                if (activeTool) {
+                  updateLiveRun({ phase: "tool", currentTool: activeTool });
+                } else {
+                  updateLiveRun({ phase: "thinking", currentTool: "" });
+                }
               }
               scheduleRender();
             }
@@ -1873,7 +2149,9 @@
             break;
           case "done":
             sawDone = true;
-            if (ev.cancelled) setStatus("Stopped.");
+            if (ev.cancelled) {
+              sawCancelled = true;
+            }
             break;
         }
       };
@@ -1911,14 +2189,22 @@
     }
 
     if (needsRecovery && !httpFailed) {
-      await recoverActiveTurn(recoveryTargetId, preSendTotal);
-      setStreaming(false);
-      renderMessages();
-      loadSessions();
+      const outcome = await recoverActiveTurn(recoveryTargetId, preSendTotal);
+      if (outcome !== "still_active") {
+        stopLiveRun();
+        setStreaming(false);
+        renderMessages();
+        loadSessions();
+      }
       return;
     }
 
+    finalizeToolStatuses(assistantMsg.tools, sawCancelled || ac.signal.aborted);
+    stopLiveRun();
     setStreaming(false);
+    if (sawCancelled || ac.signal.aborted) {
+      setStatus("Stopped.");
+    }
     // Drop empty placeholder assistant turn if only an error came back.
     if (!assistantMsg.text && !assistantMsg.thinking && assistantMsg.tools.length === 0) {
       const idx = state.messages.indexOf(assistantMsg);
@@ -1932,15 +2218,22 @@
 
   async function stopTurn() {
     if (!state.activeSession) return;
+    const id = state.activeSession.id;
+    stopLiveRun();
     setStatus("Stopping…");
+    stopPoll();
     cancelRecovery();
     try {
-      await apiFetch(`/api/sessions/${encodeURIComponent(state.activeSession.id)}/cancel`, { method: "POST" });
+      await apiFetch(`/api/sessions/${encodeURIComponent(id)}/cancel`, { method: "POST" });
     } catch {
       // ignore
     }
     if (state.streamAbort) {
       state.streamAbort.abort();
+    } else {
+      setTimeout(() => {
+        if (state.activeId === id) selectSession(id, true);
+      }, 350);
     }
   }
 
@@ -1948,23 +2241,42 @@
   function setupViewportHandling() {
     let promptFocused = false;
     let wasKeyboardOpen = false;
+    let rafId = 0;
 
-    const syncViewport = () => {
+    const applyViewport = () => {
+      rafId = 0;
       const vv = window.visualViewport;
       const isMobile = window.innerWidth <= 820;
       let kbOpen = false;
       if (vv && vv.height > 0) {
-        el.app.style.setProperty("--app-height", `${Math.round(vv.height)}px`);
         kbOpen = (window.innerHeight - vv.height > 110) || (isMobile && promptFocused);
+        // iOS Safari scrolls the layout viewport when focusing a bottom textarea;
+        // reset document scroll and pin .app-shell to the exact visual viewport.
+        if (kbOpen && window.scrollY !== 0) {
+          window.scrollTo(0, 0);
+        }
+        const top = Math.max(0, Math.round(vv.offsetTop));
+        const height = Math.max(200, Math.round(vv.height));
+        el.app.style.setProperty("--app-top", `${top}px`);
+        el.app.style.setProperty("--app-height", `${height}px`);
       } else {
+        el.app.style.setProperty("--app-top", "0px");
         el.app.style.removeProperty("--app-height");
         kbOpen = isMobile && promptFocused;
       }
       el.app.classList.toggle("keyboard-open", kbOpen);
+      if (kbOpen !== wasKeyboardOpen) {
+        autoResizePrompt();
+      }
       if (kbOpen && !wasKeyboardOpen && state.followBottom) {
-        el.messagesWrap.scrollTo({ top: el.messagesWrap.scrollHeight, behavior: "smooth" });
+        el.messagesWrap.scrollTo({ top: el.messagesWrap.scrollHeight, behavior: "auto" });
       }
       wasKeyboardOpen = kbOpen;
+    };
+
+    const syncViewport = () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(applyViewport);
     };
 
     if (window.visualViewport) {
@@ -1972,15 +2284,19 @@
       window.visualViewport.addEventListener("scroll", syncViewport);
     }
     window.addEventListener("resize", syncViewport);
+    window.addEventListener("scroll", syncViewport, { passive: true });
     el.promptInput.addEventListener("focusin", () => {
       promptFocused = true;
-      syncViewport();
+      applyViewport();
+      setTimeout(syncViewport, 60);
+      setTimeout(syncViewport, 250);
     });
     el.promptInput.addEventListener("focusout", () => {
       promptFocused = false;
       setTimeout(syncViewport, 50);
+      setTimeout(syncViewport, 250);
     });
-    syncViewport();
+    applyViewport();
   }
 
   // --- Voice: Dictation & Hands-Free Call Mode ---
@@ -2586,6 +2902,8 @@
   document.getElementById("btn-sign-out").addEventListener("click", async () => {
     stopPoll();
     cancelRecovery();
+    stopLiveRun();
+    setStreaming(false);
     stopDictation();
     endCallMode();
     await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
@@ -2633,16 +2951,45 @@
     }
   });
 
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState !== "visible") return;
+  function handlePageResume() {
     if (state.recoveryTriggerNow) {
       state.recoveryTriggerNow();
-    } else if (state.activeId && !state.streamAbort && (state.pollTimer || (state.activeSession && state.activeSession.active))) {
+    } else if (state.activeId && !state.streamAbort) {
       selectSession(state.activeId, true);
+    } else if (state.activeId && state.streamAbort) {
+      const id = state.activeId;
+      apiFetch(`/api/sessions/${encodeURIComponent(id)}?limit=1`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (!data || state.activeId !== id) return;
+          if (!data.active && state.streamAbort) {
+            // Stream stalled while backgrounded and turn already completed on server.
+            state.streamAbort.abort();
+            setTimeout(() => {
+              if (state.activeId === id) selectSession(id, true);
+            }, 60);
+          } else if (data.active && data.active_run) {
+            const ar = data.active_run;
+            updateLiveRun({
+              startedAtMs: Date.now() - Math.max(0, Number(ar.elapsed_sec || 0)) * 1000,
+              phase: ar.phase || "starting",
+              currentTool: ar.current_tool || "",
+            });
+          }
+        })
+        .catch(() => {});
     }
     if (voice.callActive) {
       acquireWakeLock();
     }
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible") return;
+    handlePageResume();
+  });
+  window.addEventListener("pageshow", () => {
+    handlePageResume();
   });
 
   el.btnDeleteSession.addEventListener("click", async () => {
@@ -2650,6 +2997,10 @@
     const id = state.activeSession.id;
     const res = await apiFetch(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" });
     if (res.ok) {
+      stopPoll();
+      cancelRecovery();
+      stopLiveRun();
+      setStreaming(false);
       state.activeId = null;
       state.activeSession = null;
       state.messages = [];
@@ -2754,6 +3105,10 @@
       return;
     }
     el.newDialog.close();
+    stopPoll();
+    cancelRecovery();
+    stopLiveRun();
+    setStreaming(false);
     state.activeId = data.id;
     state.activeSession = data;
     state.messages = [];
@@ -2834,6 +3189,8 @@
     speakableText,
     splitSpeechChunks,
     updateVoiceAvailability,
+    extractToolTargetHint,
+    formatLiveRunLabel,
   });
 
   registerSW();
