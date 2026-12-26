@@ -1790,5 +1790,71 @@ class MbxAgentUserSnapshotTest(MbxSnapshotTmuxTest):
         self.assertEqual(snapshot, f"a\t{project}\tmbx agent claude --resume {session_id}\n")
 
 
+class MbxInstallAppTest(unittest.TestCase):
+    def run_mbx(self, *args: str, env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        env = os.environ.copy()
+        if env_extra:
+            env.update(env_extra)
+        return subprocess.run(
+            [str(MBX), *args],
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    def test_install_app_macos_dry_run_install_and_remove(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp) / "Apps"
+            env = {"MBX_INSTALL_OS": "Darwin", "PATH": "/usr/bin:/bin"}
+            url = "https://example.ts.net:8462/"
+
+            dry = self.run_mbx("install-app", url, "--dir", str(app_dir), "--dry-run", env_extra=env)
+            self.assertEqual(dry.returncode, 0, dry.stderr)
+            self.assertFalse((app_dir / "Mobailmux.app").exists())
+
+            inst = self.run_mbx("install-app", url, "--dir", str(app_dir), env_extra=env)
+            self.assertEqual(inst.returncode, 0, inst.stderr)
+            app = app_dir / "Mobailmux.app"
+            plist = app / "Contents" / "Info.plist"
+            launcher = app / "Contents" / "MacOS" / "Mobailmux"
+            self.assertTrue(plist.is_file())
+            self.assertTrue(launcher.is_file())
+            self.assertTrue(os.access(launcher, os.X_OK))
+            self.assertIn("<string>Mobailmux</string>", plist.read_text())
+            self.assertIn(f"URL='{url}'", launcher.read_text())
+            syntax = subprocess.run(["sh", "-n", str(launcher)], text=True, capture_output=True, check=False)
+            self.assertEqual(syntax.returncode, 0, syntax.stderr)
+
+            rem = self.run_mbx("install-app", "--remove", "--dir", str(app_dir), env_extra=env)
+            self.assertEqual(rem.returncode, 0, rem.stderr)
+            self.assertFalse(app.exists())
+
+    def test_install_app_linux_and_rejects_bad_inputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp) / "apps"
+            env = {"MBX_INSTALL_OS": "Linux"}
+            url = "https://example.ts.net:8462/"
+
+            inst = self.run_mbx("install-app", url, "--dir", str(app_dir), env_extra=env)
+            self.assertEqual(inst.returncode, 0, inst.stderr)
+            desktop = app_dir / "mobailmux.desktop"
+            self.assertTrue(desktop.is_file())
+            self.assertIn(f"Exec=xdg-open {url}", desktop.read_text())
+
+            rem = self.run_mbx("install-app", "--remove", "--dir", str(app_dir), env_extra=env)
+            self.assertEqual(rem.returncode, 0, rem.stderr)
+            self.assertFalse(desktop.exists())
+
+            for bad_args in (
+                ("install-app", "javascript:alert(1)", "--dir", str(app_dir)),
+                ("install-app", "https://example.com/';rm -rf /", "--dir", str(app_dir)),
+                ("install-app", url, "--name", "../bad", "--dir", str(app_dir)),
+                ("install-app", "--dir", str(app_dir)),
+            ):
+                res = self.run_mbx(*bad_args, env_extra=env)
+                self.assertNotEqual(res.returncode, 0, bad_args)
+
+
 if __name__ == "__main__":
     unittest.main()

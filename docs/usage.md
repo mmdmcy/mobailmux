@@ -22,6 +22,7 @@ mbx who        # which agent runs in each terminal, and what it works on
 mbx log b      # the recent conversation of the agent in terminal b
 mbx peek b     # what terminal b shows right now, as text
 mbx config     # show the settings; mbx config layout top changes one
+mbx install-app https://host:8462/  # desktop shortcut (.app on macOS, .desktop on Linux)
 ```
 
 A new slot starts as an untouched shell in your home directory. From there,
