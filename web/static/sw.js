@@ -1,4 +1,4 @@
-const SHELL_CACHE = "mbx-web-shell-v8";
+const SHELL_CACHE = "mbx-web-shell-v9";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
@@ -6,6 +6,10 @@ const SHELL_ASSETS = [
   "/app.js",
   "/manifest.webmanifest",
   "/icon.svg",
+  "/icon-180.png",
+  "/icon-192.png",
+  "/icon-512.png",
+  "/icon-maskable-512.png",
 ];
 
 self.addEventListener("install", (event) => {

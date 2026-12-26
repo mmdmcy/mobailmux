@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"image/png"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -987,7 +988,7 @@ func TestIsAgySessionLockedAndPresenceAPI(t *testing.T) {
 func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 	checks := map[string][]string{
 		"static/sw.js": {
-			"mbx-web-shell-v8",
+			"mbx-web-shell-v9",
 			"Response.error()",
 		},
 		"static/style.css": {
@@ -1911,6 +1912,94 @@ echo '{"event":"result","result":{"conversation_id":"agy-skip-1","status":"SUCCE
 	gotArgs := mustReadFile(t, argsLog)
 	if !strings.Contains(gotArgs, "--dangerously-skip-permissions") {
 		t.Fatalf("expected --dangerously-skip-permissions in spawned agy args: %s", gotArgs)
+	}
+}
+
+func TestPWAManifestAndIcons(t *testing.T) {
+	_, ts, _, _, _ := newTestServer(t, "nonexistent-agy", "nonexistent-codex")
+
+	res, err := http.Get(ts.URL + "/manifest.webmanifest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("manifest status=%d want 200", res.StatusCode)
+	}
+	if ct := res.Header.Get("Content-Type"); !strings.Contains(ct, "application/manifest+json") {
+		t.Fatalf("manifest content-type=%q want application/manifest+json", ct)
+	}
+	var manifest struct {
+		Name  string `json:"name"`
+		Icons []struct {
+			Src     string `json:"src"`
+			Sizes   string `json:"sizes"`
+			Type    string `json:"type"`
+			Purpose string `json:"purpose"`
+		} `json:"icons"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&manifest); err != nil {
+		t.Fatalf("decode manifest: %v", err)
+	}
+
+	wantPNG := map[string]int{
+		"/icon-192.png":          192,
+		"/icon-512.png":          512,
+		"/icon-maskable-512.png": 512,
+	}
+	seenPNG := map[string]bool{}
+	for _, ic := range manifest.Icons {
+		if ic.Type == "image/png" {
+			seenPNG[ic.Src] = true
+		}
+	}
+	for src := range wantPNG {
+		if !seenPNG[src] {
+			t.Fatalf("manifest missing PNG icon %s", src)
+		}
+	}
+
+	// Verify every manifest PNG plus the 180x180 apple-touch-icon decodes at exact dimensions.
+	checkPNG := map[string]int{
+		"/icon-180.png":          180,
+		"/icon-192.png":          192,
+		"/icon-512.png":          512,
+		"/icon-maskable-512.png": 512,
+	}
+	for src, dim := range checkPNG {
+		ir, err := http.Get(ts.URL + src)
+		if err != nil {
+			t.Fatalf("GET %s: %v", src, err)
+		}
+		body, err := io.ReadAll(ir.Body)
+		ir.Body.Close()
+		if err != nil {
+			t.Fatalf("read %s: %v", src, err)
+		}
+		if ir.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status=%d want 200", src, ir.StatusCode)
+		}
+		if ct := ir.Header.Get("Content-Type"); !strings.Contains(ct, "image/png") {
+			t.Fatalf("GET %s content-type=%q want image/png", src, ct)
+		}
+		cfg, err := png.DecodeConfig(bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("decode PNG %s: %v", src, err)
+		}
+		if cfg.Width != dim || cfg.Height != dim {
+			t.Fatalf("%s dimensions=%dx%d want %dx%d", src, cfg.Width, cfg.Height, dim, dim)
+		}
+	}
+
+	// Verify index.html references the PNG apple-touch-icon.
+	idxRes, err := http.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	idxBody, _ := io.ReadAll(idxRes.Body)
+	idxRes.Body.Close()
+	if !strings.Contains(string(idxBody), `href="/icon-180.png"`) {
+		t.Fatalf("index.html missing PNG apple-touch-icon link")
 	}
 }
 
