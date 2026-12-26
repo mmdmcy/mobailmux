@@ -56,6 +56,12 @@ Each `mbx-web` instance manages only the local sessions on its own machine — s
 
 When all instances share an optional OpenID Connect (OIDC) provider, signing in once covers every device automatically; local token sign-in remains available at `/?local=1` if the identity provider is offline.
 
+### Sessions, subagents, and follow-up queueing
+
+- **Antigravity subagents**: `mbx-web` reads child subagent metadata from `conversation_summaries.db`, parent/child transcripts, and active tool runs, streams live `subagents` SSE events during active turns, and displays running/completed subagent status, elapsed duration, current activity, and expandable task/tool details in the chat panel alongside sidebar badges.
+- **Follow-up message queue**: sending a message while a turn is active queues it server-side (`POST /api/sessions/{id}/queue`, `DELETE /api/sessions/{id}/queue/{qid}`, `POST /api/sessions/{id}/queue/drain`, up to 20 per session). Queued messages auto-drain in FIFO order on normal completion and pause when a turn is explicitly stopped.
+- **Per-session drafts and isolation**: composer text and pending image attachments are stored per session (text persisted in `localStorage`, cleared on delete or sign-out). Switching sessions detaches the browser SSE reader without stopping the server-side turn and clears the previous view immediately while the selected session loads.
+
 ### Running under systemd (user service)
 
 When running `mbx-web` as a `systemd --user` unit, remember that spawned agent CLIs (`agy`, `codex`) and any build/test tools they invoke run inside the same cgroup. Give the unit generous memory headroom and set `OOMPolicy=continue` so a memory-heavy child process never OOM-kills the `mbx-web` server itself:
@@ -100,4 +106,4 @@ Use the `https://<host>.<tailnet>.ts.net:8462` URL printed by Tailscale. Trusted
 - All API routes except `GET /api/health`, `GET /api/auth/info`, and `POST /api/auth/login` fail closed without a valid bearer token or derived `HttpOnly` session cookie (`Secure` is set automatically over HTTPS; local token login uses `SameSite=Strict`, OIDC login uses `SameSite=Lax` with `Sec-Fetch-Site: cross-site` rejection on state-changing requests).
 - Workspace directories (`cwd`) are canonicalized with symlink resolution and restricted to `--roots`.
 - Image uploads are capped at 20 MiB, verified with MIME sniffing (`png`, `jpeg`, `webp`, `gif` only), saved with `0600` permissions, and served behind auth with `X-Content-Type-Options: nosniff`.
-- The service worker caches the UI shell only and never caches `/api/*` responses.
+- The service worker caches the UI shell only and never caches `/api/*` responses; `/`, `/index.html`, `/app.js`, `/style.css`, and `/sw.js` are served with `Cache-Control: no-cache` so mobile PWAs load updated bundles on reload.
