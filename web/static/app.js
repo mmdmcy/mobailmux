@@ -97,13 +97,16 @@
     hasMoreMessages: false,
     nextBefore: 0,
     loadingEarlier: false,
+    loadingSession: false,
     streaming: false,
     streamAbort: null,
     streamSessionId: null,
-    streamDetached: false,
+    detachActiveStream: null,
     viewToken: 0,
     selectAbort: null,
     sessionsLoadSeq: 0,
+    lastRenderedKey: "",
+    lastRenderedSubagentsKey: "",
     liveRun: null, // { startedAtMs, phase, currentTool, reconnecting }
     liveTimer: null,
     statusErrorUntil: 0,
@@ -1400,7 +1403,79 @@
     return wrap;
   }
 
-  function renderMessages() {
+  function computeMessagesRenderKey() {
+    const msgs = state.messages || [];
+    const n = msgs.length;
+    const tail = msgs.slice(Math.max(0, n - 2)).map((m) => ({
+      id: m.id || "",
+      role: m.role || "",
+      text: m.text || "",
+      thinking: m.thinking || "",
+      live: Boolean(m.live),
+      tools: Array.isArray(m.tools) ? m.tools : [],
+      usage: m.usage || null,
+    }));
+    return JSON.stringify({
+      id: state.activeId || "",
+      loading: Boolean(state.loadingSession),
+      streaming: Boolean(state.streaming),
+      hasMore: Boolean(state.hasMoreMessages),
+      nextBefore: state.nextBefore || 0,
+      n,
+      firstId: n > 0 ? (msgs[0].id || msgs[0].text || "") : "",
+      tail,
+    });
+  }
+
+  function renderMessages(incremental = false) {
+    const nextKey = computeMessagesRenderKey();
+    if (incremental && nextKey === state.lastRenderedKey) {
+      return;
+    }
+
+    if (state.loadingSession && state.messages.length === 0) {
+      state.lastRenderedKey = nextKey;
+      el.messages.textContent = "";
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      const h2 = document.createElement("h2");
+      h2.textContent = (state.activeSession && state.activeSession.title) || "Loading…";
+      const p = document.createElement("p");
+      p.textContent = "Loading conversation…";
+      empty.append(h2, p);
+      el.messages.appendChild(empty);
+      updateLatestPill();
+      return;
+    }
+
+    // Fast path for active-turn polling: if only the trailing live assistant bubble changed,
+    // patch that single DOM node in place so mobile touch scrolling & text selection stay smooth.
+    if (
+      incremental &&
+      state.streaming &&
+      state.messages.length > 0 &&
+      state.messages[state.messages.length - 1].role === "assistant"
+    ) {
+      const hasLoadMore = Boolean(document.getElementById("load-earlier-wrap"));
+      const expectedChildren = state.messages.length + (hasLoadMore ? 1 : 0);
+      const lastNode = el.messages.lastElementChild;
+      if (
+        el.messages.children.length === expectedChildren &&
+        lastNode &&
+        lastNode.classList.contains("msg-assistant")
+      ) {
+        const idx = state.messages.length - 1;
+        const msg = state.messages[idx];
+        const msgKey = msg.id || (msg.live ? "live" : `idx-${idx}`);
+        const updated = buildMessageEl(msg, true, null, msgKey);
+        el.messages.replaceChild(updated, lastNode);
+        state.lastRenderedKey = nextKey;
+        scrollToBottom(false);
+        return;
+      }
+    }
+
+    state.lastRenderedKey = nextKey;
     el.messages.textContent = "";
     if (!state.activeSession && state.messages.length === 0) {
       const empty = document.createElement("div");
@@ -1511,6 +1586,7 @@
 
       const delta = el.messagesWrap.scrollHeight - prevScrollHeight;
       el.messagesWrap.scrollTop = prevScrollTop + delta;
+      state.lastRenderedKey = computeMessagesRenderKey();
       state.followBottom = isNearBottom();
       updateLatestPill();
     } catch (err) {
@@ -1664,9 +1740,10 @@
     }
   }
 
-  function renderSubagents() {
+  function renderSubagents(force = false) {
     const subs = state.subagents || [];
     if (subs.length === 0) {
+      state.lastRenderedSubagentsKey = "";
       stopSubagentTimer();
       el.subagentsPanel.hidden = true;
       el.subagentsPanel.classList.remove("has-running");
@@ -1676,6 +1753,28 @@
       el.btnSubagentsToggle.setAttribute("aria-expanded", "false");
       return;
     }
+
+    const subKey = JSON.stringify({
+      id: state.activeId || "",
+      expanded: Boolean(state.subagentsExpanded),
+      items: subs.map((s) => ({
+        id: s.id,
+        role: s.role,
+        type_name: s.type_name,
+        model: s.model,
+        status: s.status,
+        step_count: s.step_count,
+        current_activity: s.current_activity,
+        prompt: s.prompt,
+        latest_output: s.latest_output,
+        error: s.error,
+        tools: s.tools,
+      })),
+    });
+    if (!force && subKey === state.lastRenderedSubagentsKey) {
+      return;
+    }
+    state.lastRenderedSubagentsKey = subKey;
 
     const runningCount = subs.filter((s) => isSubagentActiveStatus(s.status)).length;
     const errorCount = subs.filter((s) => s.status === "error").length;
@@ -2021,8 +2120,13 @@
   }
 
   function detachStream() {
-    if (state.streamAbort) {
-      state.streamDetached = true;
+    if (state.detachActiveStream) {
+      const fn = state.detachActiveStream;
+      state.detachActiveStream = null;
+      state.streamAbort = null;
+      state.streamSessionId = null;
+      fn();
+    } else if (state.streamAbort) {
       const ac = state.streamAbort;
       state.streamAbort = null;
       state.streamSessionId = null;
@@ -2056,16 +2160,31 @@
     stopLiveRun();
     stopSubagentTimer();
     state.loadingEarlier = false;
+    state.loadingSession = Boolean(opts.loading && nextId);
     state.activeId = nextId || null;
+    const previewSession = opts.session !== undefined
+      ? opts.session
+      : (nextId ? (state.sessions.find((s) => s.id === nextId) || null) : null);
+    state.activeSession = previewSession ? { ...previewSession } : null;
+    state.messages = [];
+    state.totalMessages = 0;
+    state.hasMoreMessages = false;
+    state.nextBefore = 0;
+    state.lastRenderedKey = "";
+    state.lastRenderedSubagentsKey = "";
     state.subagentsUserToggled = false;
     state.subagentsExpanded = false;
     state.subagents = [];
     state.queuedMessages = [];
+    setStreaming(false);
+    setStatus("");
     if (!opts.skipRestoreDraft) {
       restoreDraft(nextId || null);
     }
-    renderSubagents();
+    renderHeader();
+    renderSubagents(true);
     renderQueueStrip();
+    renderMessages();
     return myToken;
   }
 
@@ -2109,7 +2228,7 @@
       }
       myToken = state.viewToken;
     } else {
-      myToken = beginViewTransition(id);
+      myToken = beginViewTransition(id, { loading: true });
       renderSessions();
     }
 
@@ -2123,6 +2242,8 @@
       );
       if (myToken !== state.viewToken) return;
       if (!res.ok) {
+        state.loadingSession = false;
+        renderMessages();
         setStatus("Could not load conversation.", true);
         return;
       }
@@ -2132,9 +2253,11 @@
         return;
       }
 
-      if (data.session && data.session.id && data.session.id !== id) {
+      const idChanged = Boolean(data.session && data.session.id && data.session.id !== id);
+      if (idChanged) {
         migrateDraft(id, data.session.id);
       }
+      state.loadingSession = false;
       state.activeId = data.session.id;
       state.activeSession = data.session;
       state.activeSession.active = Boolean(data.active);
@@ -2159,9 +2282,11 @@
       }
 
       renderHeader();
-      renderSessions();
+      if (!keepScroll || idChanged) {
+        renderSessions();
+      }
       if (!keepScroll) state.followBottom = true;
-      renderMessages();
+      renderMessages(keepScroll);
       if (!keepScroll) scrollToBottom(true);
 
       const activeSubs = hasActiveSubagents(state.subagents);
@@ -2175,12 +2300,14 @@
             selectSession(pollId, true);
           }
         }, intervalMs);
-      } else if (!data.active && keepScroll) {
+      } else if ((!data.active && keepScroll) || idChanged) {
         loadSessions();
       }
     } catch (err) {
       if (err && err.name === "AbortError") return;
       if (myToken !== state.viewToken) return;
+      state.loadingSession = false;
+      renderMessages();
       if (err && err.message !== "Authentication required") {
         setStatus(formatFetchError(err, "Could not load conversation."), true);
       }
@@ -2222,20 +2349,11 @@
         openNewDialog();
         return;
       }
-      beginViewTransition(data.id);
-      setStreaming(false);
-      state.activeSession = data;
-      state.messages = [];
-      state.totalMessages = 0;
-      state.hasMoreMessages = false;
-      state.nextBefore = 0;
+      beginViewTransition(data.id, { session: data });
       if (!state.sessions.some((s) => s.id === data.id)) {
         state.sessions = [data, ...state.sessions];
       }
-      setStatus("");
-      renderHeader();
       renderSessions();
-      renderMessages();
       loadSessions();
       if (window.matchMedia && window.matchMedia("(pointer: fine)").matches) {
         el.promptInput.focus();
@@ -2770,6 +2888,7 @@
 
   // --- Follow-up queueing ---
   async function enqueueMessage(overrideText = null) {
+    if (state.loadingSession) return;
     if (voice.dictating) stopDictation();
     const useOverride = typeof overrideText === "string";
     const rawText = useOverride ? overrideText : el.promptInput.value;
@@ -2877,7 +2996,7 @@
   }
 
   async function drainQueuedMessages() {
-    if (!state.activeSession || state.streaming || state.drainingQueue) return;
+    if (!state.activeSession || state.loadingSession || state.streaming || state.drainingQueue) return;
     const id = state.activeSession.id;
     const myToken = state.viewToken;
     state.drainingQueue = true;
@@ -2912,6 +3031,7 @@
 
   // --- Sending & SSE streaming ---
   async function sendMessage(overrideText = null) {
+    if (state.loadingSession) return;
     if (state.streaming) {
       await enqueueMessage(overrideText);
       return;
@@ -2969,9 +3089,14 @@
     state.messages.push(assistantMsg);
     state.followBottom = true;
     const ac = new AbortController();
+    let streamDetached = false;
+    const detachThisStream = () => {
+      streamDetached = true;
+      ac.abort();
+    };
     state.streamAbort = ac;
     state.streamSessionId = targetId;
-    state.streamDetached = false;
+    state.detachActiveStream = detachThisStream;
     setStreaming(true);
     startLiveRun({ startedAtMs: Date.now(), phase: "starting", currentTool: "", reconnecting: false });
     renderMessages();
@@ -2979,7 +3104,7 @@
 
     let recoveryTargetId = targetId;
     const isStillCurrent = () =>
-      !state.streamDetached &&
+      !streamDetached &&
       myToken === state.viewToken &&
       (state.activeId === targetId || state.activeId === recoveryTargetId);
 
@@ -2995,6 +3120,7 @@
         if (last && last.classList && last.classList.contains("msg-assistant")) {
           const updated = buildMessageEl(assistantMsg, state.streaming, null, "live");
           el.messages.replaceChild(updated, last);
+          state.lastRenderedKey = computeMessagesRenderKey();
           scrollToBottom(false);
         } else {
           renderMessages();
@@ -3207,7 +3333,7 @@
         needsRecovery = true;
       }
     } catch (err) {
-      if (state.streamDetached || myToken !== state.viewToken) {
+      if (streamDetached || myToken !== state.viewToken) {
         wasDetached = true;
       } else if (err && err.name !== "AbortError" && err.message !== "Authentication required") {
         needsRecovery = true;
@@ -3216,6 +3342,9 @@
       if (state.streamAbort === ac) {
         state.streamAbort = null;
         state.streamSessionId = null;
+      }
+      if (state.detachActiveStream === detachThisStream) {
+        state.detachActiveStream = null;
       }
     }
 
@@ -3263,7 +3392,7 @@
   }
 
   async function stopTurn() {
-    if (!state.activeSession) return;
+    if (!state.activeSession || state.loadingSession) return;
     const id = state.activeSession.id;
     const myToken = state.viewToken;
     stopLiveRun();
@@ -3277,7 +3406,6 @@
     }
     if (myToken !== state.viewToken) return;
     if (state.streamAbort && state.streamSessionId === id) {
-      state.streamDetached = false;
       state.streamAbort.abort();
     } else {
       setTimeout(() => {
@@ -4175,20 +4303,11 @@
         return;
       }
       el.newDialog.close();
-      beginViewTransition(data.id);
-      setStreaming(false);
-      state.activeSession = data;
-      state.messages = [];
-      state.totalMessages = 0;
-      state.hasMoreMessages = false;
-      state.nextBefore = 0;
+      beginViewTransition(data.id, { session: data });
       if (!state.sessions.some((s) => s.id === data.id)) {
         state.sessions = [data, ...state.sessions];
       }
-      setStatus("");
-      renderHeader();
       renderSessions();
-      renderMessages();
       loadSessions();
       el.promptInput.focus();
     } finally {

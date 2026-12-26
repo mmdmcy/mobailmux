@@ -344,7 +344,7 @@ func (s *server) handler() http.Handler {
 			http.Redirect(w, r, "/auth/oidc/start", http.StatusSeeOther)
 			return
 		}
-		if p == "/sw.js" {
+		if p == "/" || p == "/index.html" || p == "/app.js" || p == "/style.css" || p == "/sw.js" {
 			w.Header().Set("Cache-Control", "no-cache")
 		}
 		if p == "/manifest.webmanifest" {
