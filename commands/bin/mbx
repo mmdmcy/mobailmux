@@ -239,6 +239,16 @@ copy_feedback() {
       if-shell -F '#{==:#{@mbx_role},scroll}' \
       "send-keys -X copy-pipe ; run-shell -b \"$1\" ; select-pane -D" \
       "send-keys -X copy-pipe-and-cancel ; run-shell -b \"$1\""
+    # Keep double/triple clicks inside the read-only scroll split from running
+    # tmux's default copy-pipe-and-cancel without returning focus to view.
+    tmux bind-key -T "$table" DoubleClick1Pane \
+      if-shell -F -t = '#{==:#{@mbx_role},scroll}' \
+      "select-pane -t = ; send-keys -X -t = select-word ; send-keys -X -t = copy-pipe ; run-shell -b \"$1\" ; select-pane -D" \
+      "select-pane -t = ; send-keys -X -t = select-word ; run-shell -d 0.3 ; send-keys -X -t = copy-pipe-and-cancel ; run-shell -b \"$1\""
+    tmux bind-key -T "$table" TripleClick1Pane \
+      if-shell -F -t = '#{==:#{@mbx_role},scroll}' \
+      "select-pane -t = ; send-keys -X -t = select-line ; send-keys -X -t = copy-pipe ; run-shell -b \"$1\" ; select-pane -D" \
+      "select-pane -t = ; send-keys -X -t = select-line ; run-shell -d 0.3 ; send-keys -X -t = copy-pipe-and-cancel ; run-shell -b \"$1\""
     tmux bind-key -T "$table" C-c \
       if-shell -F '#{selection_present}' \
       "send-keys -X copy-pipe-and-cancel ; run-shell -b \"$1\"" \

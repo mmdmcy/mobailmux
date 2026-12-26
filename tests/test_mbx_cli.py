@@ -240,6 +240,11 @@ class MbxCliTest(unittest.TestCase):
                 log,
                 rf"bind-key -T {table} MouseDragEnd1Pane if-shell -F #\{{\==:#\{{@mbx_role\}},scroll\}} .*select-pane -D.*send-keys -X copy-pipe-and-cancel ; run-shell -b \".*mbx __copied",
             )
+            for event in ("DoubleClick1Pane", "TripleClick1Pane"):
+                self.assertRegex(
+                    log,
+                    rf"bind-key -T {table} {event} if-shell -F -t = #\{{\==:#\{{@mbx_role\}},scroll\}} .*copy-pipe ; run-shell -b \".*mbx __copied.*select-pane -D.*copy-pipe-and-cancel",
+                )
             self.assertRegex(
                 log,
                 rf"bind-key -T {table} C-c if-shell -F #\{{\s*selection_present\}} send-keys -X copy-pipe-and-cancel ; run-shell -b \".*mbx __copied.*send-keys -X cancel",
