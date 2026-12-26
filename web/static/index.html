@@ -103,7 +103,7 @@
             <div id="codex-effort-group" class="compact-seg" role="radiogroup" aria-label="Reasoning effort"></div>
           </div>
           <div class="composer-row">
-            <input id="file-input" type="file" accept="image/*" multiple hidden>
+            <input id="file-input" type="file" accept="image/*" multiple hidden aria-label="Attach images">
             <button id="btn-attach" class="icon-btn attach-btn" type="button" title="Attach image" aria-label="Attach image">
               <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
             </button>
@@ -127,7 +127,7 @@
         <h2 id="auth-title">Sign in to mbx-web</h2>
       </div>
       <p class="modal-copy">Enter your access token to unlock local agent sessions. Your browser stores an HttpOnly session cookie.</p>
-      <label class="field">
+      <label class="field" for="auth-token">
         <span class="field-label">Access token</span>
         <input id="auth-token" class="input" type="password" autocomplete="current-password" required placeholder="Paste token">
       </label>
@@ -177,7 +177,7 @@
         </div>
       </div>
 
-      <label class="field">
+      <label class="field" for="new-model-select">
         <span class="field-label">Model</span>
         <select id="new-model-select" class="input"></select>
       </label>
@@ -187,7 +187,7 @@
         <div id="effort-options" class="segmented" role="radiogroup" aria-label="Reasoning effort"></div>
       </div>
 
-      <label class="field">
+      <label class="field" for="new-title-input">
         <span class="field-label">Title (optional)</span>
         <input id="new-title-input" class="input" type="text" maxlength="80" placeholder="Auto-filled from your first message">
       </label>
