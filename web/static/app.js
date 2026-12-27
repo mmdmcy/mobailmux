@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const CLIENT_SHELL_VERSION = "mbx-web-shell-v27";
+  const CLIENT_SHELL_VERSION = "mbx-web-shell-v28";
   const SHELL_RELOAD_GUARD_KEY = "mbx-web-reloaded-for";
   const REOPEN_SESSION_KEY = "mbx-web-reopen-session";
   const COLLAPSED_GROUPS_KEY = "mbx-web-collapsed-groups";
@@ -250,6 +250,7 @@
     btnDoneSettings: document.getElementById("btn-done-settings"),
     btnReloadApp: document.getElementById("btn-reload-app"),
     settingsShellVersion: document.getElementById("settings-shell-version"),
+    appVersionTag: document.getElementById("app-version-tag"),
     btnUpdateApp: document.getElementById("btn-update-app"),
     prefGroupActivity: document.getElementById("pref-group-activity"),
     prefPinActive: document.getElementById("pref-pin-active"),
@@ -3036,8 +3037,10 @@
     if (metaRes.ok) {
       state.meta = await metaRes.json();
       if (state.meta.host) state.host = String(state.meta.host);
+      if (state.meta.version) state.version = String(state.meta.version);
       state.devices = Array.isArray(state.meta.devices) ? state.meta.devices : [];
       renderDeviceControls();
+      renderVersionInfo();
       const avail = (state.meta.harnesses || []).find((h) => h.available);
       if (avail) state.selectedHarness = avail.id;
       return true;
@@ -5713,6 +5716,17 @@
     el.lightboxImg.src = "";
   });
 
+  function renderVersionInfo() {
+    const shortShell = CLIENT_SHELL_VERSION.replace(/^mbx-web-shell-/, "");
+    const ver = String(state.version || shortShell).trim();
+    if (el.appVersionTag) {
+      el.appVersionTag.textContent = ver;
+    }
+    if (el.settingsShellVersion) {
+      el.settingsShellVersion.textContent = `mbx-web ${ver}`;
+    }
+  }
+
   if (el.btnUpdateApp) {
     el.btnUpdateApp.addEventListener("click", () => {
       reloadIntoUpdatedShell(true);
@@ -5724,9 +5738,14 @@
       reloadIntoUpdatedShell(true);
     });
   }
-  if (el.settingsShellVersion) {
-    el.settingsShellVersion.textContent = CLIENT_SHELL_VERSION.replace(/^mbx-web-shell-/, "");
+  if (el.appVersionTag && el.settingsDialog) {
+    el.appVersionTag.addEventListener("click", () => {
+      applyDisplayPrefs();
+      renderVersionInfo();
+      if (!el.settingsDialog.open) el.settingsDialog.showModal();
+    });
   }
+  renderVersionInfo();
 
   if (el.btnSettings && el.settingsDialog) {
     el.btnSettings.addEventListener("click", () => {

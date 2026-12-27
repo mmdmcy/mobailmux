@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -233,6 +234,8 @@ func (a *TokenAuth) handleLogout(w http.ResponseWriter, r *http.Request) {
 var (
 	shellVersionOnce sync.Once
 	shellVersionVal  string
+	buildVersionOnce sync.Once
+	buildVersionVal  string
 )
 
 func embeddedShellVersion() string {
@@ -253,6 +256,41 @@ func embeddedShellVersion() string {
 		}
 	})
 	return shellVersionVal
+}
+
+func embeddedBuildVersion() string {
+	buildVersionOnce.Do(func() {
+		shortShell := strings.TrimPrefix(embeddedShellVersion(), "mbx-web-shell-")
+		var rev string
+		var modified bool
+		if info, ok := debug.ReadBuildInfo(); ok && info != nil {
+			for _, s := range info.Settings {
+				switch s.Key {
+				case "vcs.revision":
+					rev = strings.TrimSpace(s.Value)
+				case "vcs.modified":
+					modified = s.Value == "true"
+				}
+			}
+		}
+		if len(rev) > 7 {
+			rev = rev[:7]
+		}
+		if rev != "" && modified {
+			rev += "*"
+		}
+		switch {
+		case shortShell != "" && rev != "":
+			buildVersionVal = shortShell + " · " + rev
+		case shortShell != "":
+			buildVersionVal = shortShell
+		case rev != "":
+			buildVersionVal = rev
+		default:
+			buildVersionVal = "dev"
+		}
+	})
+	return buildVersionVal
 }
 
 func securityHeaders(next http.Handler) http.Handler {

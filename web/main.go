@@ -344,8 +344,9 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":    true,
-			"shell": embeddedShellVersion(),
+			"ok":      true,
+			"shell":   embeddedShellVersion(),
+			"version": embeddedBuildVersion(),
 		})
 	})
 	mux.HandleFunc("GET /api/auth/info", s.handleAuthInfo)
@@ -566,6 +567,7 @@ func (s *server) handleMeta(w http.ResponseWriter, r *http.Request) {
 	dirs, workspaceGroups := s.sessions.discoverWorkspaces()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"host":             s.hostName,
+		"version":          embeddedBuildVersion(),
 		"devices":          s.resolveDevices(),
 		"harnesses":        harnesses,
 		"roots":            s.sessions.roots(),

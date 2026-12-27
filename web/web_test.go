@@ -988,7 +988,7 @@ func TestIsAgySessionLockedAndPresenceAPI(t *testing.T) {
 func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 	checks := map[string][]string{
 		"static/sw.js": {
-			"mbx-web-shell-v27",
+			"mbx-web-shell-v28",
 			"/auth/",
 			"Response.error()",
 		},
@@ -1026,6 +1026,7 @@ func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 			"id=\"header-device-select\"",
 			"id=\"btn-update-app\"",
 			"id=\"btn-reload-app\"",
+			"id=\"app-version-tag\"",
 			"id=\"btn-auth-sso\"",
 			"placeholder=\"Message...\"",
 		},
@@ -1112,14 +1113,15 @@ func TestHealthAndAPIIncludeShellVersionHeader(t *testing.T) {
 		t.Fatalf("X-MBX-Shell header = %q, want %q", got, want)
 	}
 	var payload struct {
-		OK    bool   `json:"ok"`
-		Shell string `json:"shell"`
+		OK      bool   `json:"ok"`
+		Shell   string `json:"shell"`
+		Version string `json:"version"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
 		t.Fatalf("decode health JSON: %v", err)
 	}
-	if !payload.OK || payload.Shell != want {
-		t.Fatalf("health payload = %+v, want ok=true shell=%q", payload, want)
+	if !payload.OK || payload.Shell != want || payload.Version == "" {
+		t.Fatalf("health payload = %+v, want ok=true shell=%q non-empty version", payload, want)
 	}
 }
 

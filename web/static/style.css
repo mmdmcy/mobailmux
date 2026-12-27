@@ -3373,6 +3373,39 @@ a:focus-visible {
   }
 }
 
+.composer-footer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 16px;
+}
+
+.app-version-tag {
+  margin-left: auto;
+  border: none;
+  background: transparent;
+  padding: 0 2px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.2;
+  color: var(--ink-subtle);
+  opacity: 0.62;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  touch-action: manipulation;
+}
+
+.app-version-tag:hover {
+  opacity: 1;
+  color: var(--ink-muted);
+}
+
+.app-shell.keyboard-open .app-version-tag {
+  display: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .sidebar,
   .disclosure > summary::before,
