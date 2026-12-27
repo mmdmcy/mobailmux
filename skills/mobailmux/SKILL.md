@@ -26,8 +26,9 @@ d     done   bash     -        ~                -
   For anything else it is mbx's guess from tmux activity: `working`,
   `quiet` (silent for 5 seconds or more), `done` (back at the shell prompt)
   or `exited`.
-- NAME: the Claude Code session name, which is also its address for
-  `SendMessage`.
+- NAME: the terminal session name. For Claude Code this is also its address
+  for `SendMessage`. For Antigravity (`agy`), `mbx who --format json` includes
+  the session conversation id.
 - DOING: the session's own title (from Claude Code, the Codex thread name,
   or Antigravity's title from `conversation_summaries.db`, falling back to its
   first prompt), or else its last prompt.
@@ -52,10 +53,18 @@ prompt that is waiting on screen.
 
 ## Talking to another session
 
-- From Claude Code to Claude Code, use Claude Code's own `SendMessage` tool,
-  with `to` set to the NAME from `mbx who`. `ListAgents` lists the same
-  names. The other session receives it as a message from another session,
-  not from its user, and its answer comes back to you the same way.
+- Use each harness's native messaging tool when communicating between agent
+  sessions, with `mbx who` and `mbx log` to inspect running terminal slots:
+  - Claude Code to Claude Code: use `SendMessage` with `to` set to the `NAME`
+    from `mbx who` (`ListAgents` lists the same names). The other session
+    receives it as a peer message rather than user input and replies the same
+    way.
+  - Antigravity (`agy`): use `send_message` with `Recipient` set to the target
+    conversation id (parent, subagent, or peer session id from
+    `invoke_subagent`); use `mbx who --format json` and `mbx log` to inspect
+    terminal slots.
+- In headless `agy -p` runs, a turn exits as soon as it ends without tool
+  calls; wait for any background tasks to finish before ending the turn.
 - Write a message that stands on its own: what you want and why, what you
   already know, and what you want sent back.
 - Codex and other programs have no native free-form message channel. The
