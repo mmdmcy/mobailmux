@@ -2,11 +2,30 @@
   "use strict";
 
   const COLLAPSED_GROUPS_KEY = "mbx-web-collapsed-groups";
+  const STATUS_FILTER_KEY = "mbx-web-status-filter";
   const VOICE_LANG_KEY = "mbx-web-voice-lang";
   const DRAFTS_STORAGE_KEY = "mbx-web-drafts";
   const MAX_STORED_DRAFTS = 40;
   const VALID_VOICE_LANGS = new Set(["", "en-US", "nl-NL"]);
+  const VALID_STATUS_FILTERS = new Set(["all", "active", "done"]);
   const MESSAGE_PAGE_SIZE = 40;
+
+  function loadStatusFilter() {
+    try {
+      const v = localStorage.getItem(STATUS_FILTER_KEY);
+      return v && VALID_STATUS_FILTERS.has(v) ? v : "all";
+    } catch {
+      return "all";
+    }
+  }
+
+  function saveStatusFilter(v) {
+    try {
+      localStorage.setItem(STATUS_FILTER_KEY, VALID_STATUS_FILTERS.has(v) ? v : "all");
+    } catch {
+      // ignore storage errors
+    }
+  }
 
   function loadStoredDrafts() {
     const map = new Map();
@@ -153,6 +172,10 @@
     selectedHarness: "agy",
     selectedEffort: "medium",
     filter: "",
+    statusFilter: loadStatusFilter(),
+    sessionsRefreshTimer: null,
+    sessionsLoading: false,
+    scrollPositions: new Map(), // Map<sessionId, { atBottom: boolean, scrollTop: number }>
     collapsedGroups: loadCollapsedGroups(),
     selectedCwd: "",
     cwdFilter: "",
@@ -181,6 +204,8 @@
     drawerScrim: document.getElementById("drawer-scrim"),
     sessionList: document.getElementById("session-list"),
     sessionSearch: document.getElementById("session-search"),
+    sessionStatusFilter: document.getElementById("session-status-filter"),
+    statusActiveCount: document.getElementById("status-active-count"),
     sidebarHostBadge: document.getElementById("sidebar-host-badge"),
     sidebarDeviceBar: document.getElementById("sidebar-device-bar"),
     sidebarDeviceSelect: document.getElementById("sidebar-device-select"),
@@ -1112,11 +1137,69 @@
     el.btnLatest.hidden = true;
   });
 
+  function isSessionRunning(s) {
+    return Boolean(s && (s.active || s.open_in_terminal || s.running_subagents > 0 || s.queued_count > 0));
+  }
+
+  function hasActiveMessageSelection() {
+    const sel = window.getSelection ? window.getSelection() : null;
+    if (!sel || sel.isCollapsed || !String(sel).trim()) return false;
+    const anchor = sel.anchorNode;
+    return Boolean(anchor && el.messages && el.messages.contains(anchor));
+  }
+
+  function patchSessionInList(matchId, patch) {
+    if (!matchId || !patch) return;
+    let found = false;
+    for (let i = 0; i < state.sessions.length; i++) {
+      const s = state.sessions[i];
+      if (s && (s.id === matchId || (patch.id && s.id === patch.id))) {
+        state.sessions[i] = { ...s, ...patch };
+        found = true;
+        break;
+      }
+    }
+    if (!found && patch.id) {
+      state.sessions = [patch, ...state.sessions];
+    }
+    renderSessions();
+    scheduleSessionsRefresh();
+  }
+
+  function ensureFolderExpandedForSession(sess) {
+    if (!sess) return;
+    const grp = sessionGroupName(sess);
+    if (state.collapsedGroups.has(grp)) {
+      state.collapsedGroups.delete(grp);
+      saveCollapsedGroups(state.collapsedGroups);
+    }
+    if (state.statusFilter === "active") {
+      state.statusFilter = "all";
+      saveStatusFilter("all");
+      renderStatusFilterControls();
+    }
+  }
+
+  function renderStatusFilterControls() {
+    if (!el.sessionStatusFilter) return;
+    const activeTotal = (state.sessions || []).filter(isSessionRunning).length;
+    if (el.statusActiveCount) {
+      el.statusActiveCount.textContent = String(activeTotal);
+      el.statusActiveCount.hidden = activeTotal === 0;
+    }
+    el.sessionStatusFilter.querySelectorAll(".status-filter-btn").forEach((btn) => {
+      const isSel = btn.dataset.status === state.statusFilter;
+      btn.classList.toggle("selected", isSel);
+      btn.setAttribute("aria-selected", isSel ? "true" : "false");
+    });
+  }
+
   // --- Render functions ---
   function computeSessionsRenderKey(q, list) {
     const minuteBucket = Math.floor(Date.now() / 60000);
     const parts = [
       q,
+      state.statusFilter || "all",
       state.activeId || "",
       String(minuteBucket),
       String(state.collapsedGroups.size),
@@ -1132,8 +1215,12 @@
   }
 
   function renderSessions(force = false) {
+    renderStatusFilterControls();
     const q = state.filter.trim().toLowerCase();
+    const sf = state.statusFilter || "all";
     const list = state.sessions.filter((s) => {
+      if (sf === "active" && !isSessionRunning(s)) return false;
+      if (sf === "done" && isSessionRunning(s)) return false;
       if (!q) return true;
       return (s.title || "").toLowerCase().includes(q) ||
         (s.cwd || "").toLowerCase().includes(q) ||
@@ -1151,7 +1238,15 @@
     if (list.length === 0) {
       const empty = document.createElement("div");
       empty.className = "session-empty";
-      empty.textContent = state.sessions.length === 0 ? "No conversations yet." : "No matches.";
+      if (state.sessions.length === 0) {
+        empty.textContent = "No conversations yet.";
+      } else if (sf === "active" && !q) {
+        empty.textContent = "No active sessions.";
+      } else if (sf === "done" && !q) {
+        empty.textContent = "No finished sessions.";
+      } else {
+        empty.textContent = "No matches.";
+      }
       el.sessionList.appendChild(empty);
       return;
     }
@@ -1162,11 +1257,12 @@
       const ts = sessionTimestamp(s);
       let grp = byGroup.get(name);
       if (!grp) {
-        grp = { name, latestTs: ts, items: [] };
+        grp = { name, latestTs: ts, activeCount: 0, items: [] };
         byGroup.set(name, grp);
       } else if (ts > grp.latestTs) {
         grp.latestTs = ts;
       }
+      if (isSessionRunning(s)) grp.activeCount++;
       grp.items.push(s);
     }
 
@@ -1180,11 +1276,11 @@
 
       const det = document.createElement("details");
       det.className = "session-group";
-      const shouldOpen = q !== "" || !state.collapsedGroups.has(group.name);
+      const shouldOpen = q !== "" || sf === "active" || !state.collapsedGroups.has(group.name);
       let lastOpen = shouldOpen;
       det.open = shouldOpen;
       det.addEventListener("toggle", () => {
-        if (state.filter.trim() !== "") return;
+        if (state.filter.trim() !== "" || state.statusFilter === "active") return;
         if (det.open === lastOpen) return;
         lastOpen = det.open;
         if (det.open) state.collapsedGroups.delete(group.name);
@@ -1204,11 +1300,25 @@
 
       left.append(buildFolderIcon(), nameEl);
 
+      const rightWrap = document.createElement("span");
+      rightWrap.className = "session-group-right";
+      if (group.activeCount > 0) {
+        const runEl = document.createElement("span");
+        runEl.className = "session-group-running";
+        runEl.title = `${group.activeCount} active in ${group.name}`;
+        const rdot = document.createElement("span");
+        rdot.className = "session-group-running-dot";
+        rdot.setAttribute("aria-hidden", "true");
+        runEl.append(rdot, document.createTextNode(String(group.activeCount)));
+        rightWrap.appendChild(runEl);
+      }
+
       const countEl = document.createElement("span");
       countEl.className = "session-group-count";
       countEl.textContent = String(group.items.length);
+      rightWrap.appendChild(countEl);
 
-      sum.append(left, countEl);
+      sum.append(left, rightWrap);
       det.appendChild(sum);
 
       const itemsWrap = document.createElement("div");
@@ -1261,10 +1371,13 @@
           metaLeft.appendChild(qBadge);
         }
         if (s.active) {
+          const runPill = document.createElement("span");
+          runPill.className = "running-pill";
           const dot = document.createElement("span");
           dot.className = "active-dot";
-          dot.setAttribute("aria-label", "Running");
-          metaLeft.appendChild(dot);
+          dot.setAttribute("aria-hidden", "true");
+          runPill.append(dot, document.createTextNode("Running"));
+          metaLeft.appendChild(runPill);
         }
 
         const right = document.createElement("span");
@@ -1634,6 +1747,9 @@
   function renderMessages(incremental = false) {
     const nextKey = computeMessagesRenderKey();
     if (incremental && nextKey === state.lastRenderedKey) {
+      return;
+    }
+    if (incremental && hasActiveMessageSelection()) {
       return;
     }
 
@@ -2419,7 +2535,29 @@
     }
   }
 
+  function stopSessionsRefresh() {
+    if (state.sessionsRefreshTimer) {
+      clearTimeout(state.sessionsRefreshTimer);
+      state.sessionsRefreshTimer = null;
+    }
+  }
+
+  function scheduleSessionsRefresh() {
+    stopSessionsRefresh();
+    if (document.hidden || !state.authInfo.authenticated) return;
+    const anyRunning = (state.sessions || []).some(isSessionRunning) || state.streaming;
+    const delayMs = anyRunning ? 5000 : 30000;
+    state.sessionsRefreshTimer = setTimeout(() => {
+      state.sessionsRefreshTimer = null;
+      if (!document.hidden && state.authInfo.authenticated) {
+        loadSessions();
+      }
+    }, delayMs);
+  }
+
   async function loadSessions() {
+    if (state.sessionsLoading) return;
+    state.sessionsLoading = true;
     const seq = ++state.sessionsLoadSeq;
     try {
       const res = await apiFetch("/api/sessions");
@@ -2437,6 +2575,9 @@
       if (err && err.name !== "AbortError" && err.message !== "Authentication required") {
         setStatus(formatFetchError(err, "Could not refresh conversations."), true);
       }
+    } finally {
+      state.sessionsLoading = false;
+      scheduleSessionsRefresh();
     }
   }
 
@@ -2473,6 +2614,12 @@
   }
 
   function beginViewTransition(nextId, opts = {}) {
+    if (state.activeId && el.messagesWrap && state.messages.length > 0) {
+      state.scrollPositions.set(state.activeId, {
+        atBottom: state.followBottom || isNearBottom(),
+        scrollTop: el.messagesWrap.scrollTop,
+      });
+    }
     if (!opts.skipSaveDraft && state.activeId) {
       saveCurrentDraft(state.activeId, true);
     }
@@ -2617,9 +2764,19 @@
       if (!keepScroll || idChanged) {
         renderSessions();
       }
-      if (!keepScroll) state.followBottom = true;
+      const savedScroll = !keepScroll ? state.scrollPositions.get(state.activeId) : null;
+      if (!keepScroll) {
+        state.followBottom = !savedScroll || savedScroll.atBottom;
+      }
       renderMessages(keepScroll);
-      if (!keepScroll) scrollToBottom(true);
+      if (!keepScroll) {
+        if (savedScroll && !savedScroll.atBottom) {
+          el.messagesWrap.scrollTop = savedScroll.scrollTop;
+          updateLatestPill();
+        } else {
+          scrollToBottom(true);
+        }
+      }
 
       const activeSubs = hasActiveSubagents(state.subagents);
       stopPoll();
@@ -2684,11 +2841,12 @@
         openNewDialog();
         return;
       }
+      ensureFolderExpandedForSession(data);
       beginViewTransition(data.id, { session: data });
       if (!state.sessions.some((s) => s.id === data.id)) {
         state.sessions = [data, ...state.sessions];
       }
-      renderSessions();
+      renderSessions(true);
       loadSessions();
       if (window.matchMedia && window.matchMedia("(pointer: fine)").matches) {
         el.promptInput.focus();
@@ -3197,7 +3355,7 @@
 
             state.messages = buildMessagesWithActiveRun(data, true);
             setStreaming(true);
-            renderMessages();
+            renderMessages(true);
             scrollToBottom(false);
           }
         } catch (err) {
@@ -3467,6 +3625,7 @@
     state.detachActiveStream = detachThisStream;
     state.lastStreamActivityAt = Date.now();
     setStreaming(true);
+    patchSessionInList(targetId, { active: true, updated_at: new Date().toISOString() });
     startLiveRun({ startedAtMs: Date.now(), phase: "starting", currentTool: "", reconnecting: false });
     renderMessages();
     scrollToBottom(true);
@@ -3579,6 +3738,12 @@
         signal: ac.signal,
       });
 
+      if (res.ok) {
+        // Clear draft as soon as the server confirms 200 OK even if the user switched away
+        // mid-flight (prevents ghost duplicate draft when switching back).
+        confirmServerReceipt();
+      }
+
       if (!isStillCurrent()) {
         wasDetached = true;
         return;
@@ -3640,6 +3805,9 @@
                 migrateDraft(targetId, ev.session_id);
               }
               recoveryTargetId = ev.session_id;
+              if (state.streamAbort === ac) {
+                state.streamSessionId = ev.session_id;
+              }
               if (ev.session_id !== state.activeId) {
                 state.activeId = ev.session_id;
                 if (state.activeSession) {
@@ -3653,6 +3821,12 @@
               if (ev.title) state.activeSession.title = ev.title;
               if (ev.model) state.activeSession.model = ev.model;
               if (ev.effort) state.activeSession.effort = ev.effort;
+              patchSessionInList(targetId, {
+                ...state.activeSession,
+                id: ev.session_id || state.activeSession.id,
+                active: true,
+                updated_at: new Date().toISOString(),
+              });
             }
             renderHeader();
             break;
@@ -4648,6 +4822,7 @@
   function pauseBackgroundTimers() {
     persistStoredDraftsNow(state.drafts);
     stopPoll();
+    stopSessionsRefresh();
     if (state.liveTimer) {
       clearInterval(state.liveTimer);
       state.liveTimer = null;
@@ -4663,6 +4838,7 @@
     if (state.swReg) {
       state.swReg.update().catch(() => {});
     }
+    scheduleSessionsRefresh();
     if (state.liveRun && !state.liveTimer) {
       state.liveTimer = setInterval(renderLiveTick, 1000);
       renderLiveTick();
@@ -4758,6 +4934,16 @@
     }, 70);
   });
 
+  if (el.sessionStatusFilter) {
+    el.sessionStatusFilter.addEventListener("click", (e) => {
+      const btn = e.target.closest(".status-filter-btn");
+      if (!btn || !VALID_STATUS_FILTERS.has(btn.dataset.status)) return;
+      state.statusFilter = btn.dataset.status;
+      saveStatusFilter(state.statusFilter);
+      renderSessions(true);
+    });
+  }
+
   el.authForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     el.authError.hidden = true;
@@ -4851,11 +5037,12 @@
         return;
       }
       el.newDialog.close();
+      ensureFolderExpandedForSession(data);
       beginViewTransition(data.id, { session: data });
       if (!state.sessions.some((s) => s.id === data.id)) {
         state.sessions = [data, ...state.sessions];
       }
-      renderSessions();
+      renderSessions(true);
       loadSessions();
       if (window.matchMedia && window.matchMedia("(pointer: fine)").matches) {
         el.promptInput.focus();

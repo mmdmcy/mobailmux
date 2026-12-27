@@ -683,12 +683,19 @@ func buildAgyArgs(req RunRequest) []string {
 }
 
 func buildCodexArgs(req RunRequest) []string {
+	return buildCodexArgsWithLastMessage(req, "")
+}
+
+func buildCodexArgsWithLastMessage(req RunRequest, lastMsgPath string) []string {
 	var args []string
 	if req.ExternalID != "" {
 		// codex exec resume does not accept -C/--cd or -s/--sandbox; cmd.Dir sets cwd.
 		args = append(args, "exec", "resume", "--json", "--skip-git-repo-check")
 	} else {
 		args = append(args, "exec", "--json", "-C", req.Cwd, "--skip-git-repo-check")
+	}
+	if lastMsgPath != "" {
+		args = append(args, "--output-last-message", lastMsgPath)
 	}
 	model := strings.TrimSpace(req.Model)
 	if isValidCodexModel(model) {
@@ -710,14 +717,20 @@ func buildCodexArgs(req RunRequest) []string {
 
 func executeTurn(ctx context.Context, run *ActiveRun, req RunRequest, onEvent func(StreamEvent)) {
 	var (
-		args      []string
-		stdinText string
+		args            []string
+		stdinText       string
+		codexLastMsgTmp string
 	)
 	switch req.Harness {
 	case "agy":
 		args = buildAgyArgs(req)
 	case "codex":
-		args = buildCodexArgs(req)
+		if f, err := os.CreateTemp("", "mbx-web-codex-last-*.txt"); err == nil {
+			codexLastMsgTmp = f.Name()
+			_ = f.Close()
+			defer os.Remove(codexLastMsgTmp)
+		}
+		args = buildCodexArgsWithLastMessage(req, codexLastMsgTmp)
 		stdinText = req.Prompt
 	default:
 		onEvent(StreamEvent{Type: "error", Error: "unsupported harness: " + req.Harness})
@@ -800,6 +813,15 @@ func executeTurn(ctx context.Context, run *ActiveRun, req RunRequest, onEvent fu
 			emit(StreamEvent{Type: "error", Error: msg})
 		}
 		return
+	}
+	// Safety net: if codex exited 0 without streaming an agent_message delta,
+	// recover the final reply from --output-last-message.
+	if req.Harness == "codex" && !sawDelta && codexLastMsgTmp != "" {
+		if raw, err := os.ReadFile(codexLastMsgTmp); err == nil {
+			if fallback := strings.TrimSpace(string(raw)); fallback != "" {
+				emit(StreamEvent{Type: "delta", Text: fallback})
+			}
+		}
 	}
 	onEvent(StreamEvent{Type: "done"})
 }
@@ -1005,7 +1027,7 @@ func parseAgyLine(line string, sawDelta bool) []StreamEvent {
 		} else if suErr != "" {
 			out = append(out, StreamEvent{Type: "error", Error: suErr})
 		}
-		if su.Usage != nil {
+		if su.Usage != nil && !strings.EqualFold(su.StepType, "checkpoint") {
 			out = append(out, StreamEvent{Type: "usage", Usage: su.Usage.toUsage()})
 		}
 	case "result":
@@ -1020,11 +1042,16 @@ func parseAgyLine(line string, sawDelta bool) []StreamEvent {
 			out = append(out, StreamEvent{Type: "usage", Usage: res.Usage.toUsage()})
 		}
 		if res.Status != "" && !strings.EqualFold(res.Status, "SUCCESS") {
-			msg := parseAgyErrorField(res.Error)
-			if msg == "" {
-				msg = "agy ended with status " + res.Status
+			upper := strings.ToUpper(strings.TrimSpace(res.Status))
+			if upper == "CANCELED" || upper == "CANCELLED" || upper == "INTERRUPTED" {
+				out = append(out, StreamEvent{Type: "done", Cancelled: true})
+			} else {
+				msg := parseAgyErrorField(res.Error)
+				if msg == "" {
+					msg = "agy ended with status " + res.Status
+				}
+				out = append(out, StreamEvent{Type: "error", Error: msg})
 			}
-			out = append(out, StreamEvent{Type: "error", Error: msg})
 		}
 	case "error":
 		msg := parseAgyErrorField(env.Error)

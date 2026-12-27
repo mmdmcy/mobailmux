@@ -625,3 +625,61 @@ fi
 		t.Fatalf("cached discoverAgyModels slow or empty: len=%d dur=%v", len(models2), time.Since(start))
 	}
 }
+
+func TestParseAgyCheckpointUsageIgnoredAndCanceledStatus(t *testing.T) {
+	cpLine := `{"event":"step_update","step_update":{"step_index":3,"step_type":"checkpoint","state":"DONE","usage":{"input_tokens":120,"output_tokens":3,"total_tokens":123}}}`
+	for _, ev := range parseAgyLine(cpLine, false) {
+		if ev.Type == "usage" {
+			t.Fatalf("checkpoint step_update should not overwrite live usage: %+v", ev)
+		}
+	}
+	cancelLine := `{"event":"result","result":{"conversation_id":"conv-c","status":"CANCELED"}}`
+	evs := parseAgyLine(cancelLine, false)
+	sawCancelled := false
+	for _, ev := range evs {
+		if ev.Type == "error" {
+			t.Fatalf("CANCELED result should not emit error: %+v", ev)
+		}
+		if ev.Type == "done" && ev.Cancelled {
+			sawCancelled = true
+		}
+	}
+	if !sawCancelled {
+		t.Fatalf("expected done{Cancelled:true} for CANCELED result, got %+v", evs)
+	}
+}
+
+func TestCodexOutputLastMessageFallback(t *testing.T) {
+	binDir := t.TempDir()
+	mockCodex := writeScript(t, binDir, "mock-codex-fallback", `
+out=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--output-last-message" ]; then out="$2"; shift 2; else shift; fi
+done
+echo '{"type":"thread.started","thread_id":"codex-fb-1"}'
+if [ -n "$out" ]; then
+  printf 'Recovered final answer from output-last-message\n' > "$out"
+fi
+echo '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}'
+`)
+	run := newActiveRun(func() {})
+	var gotText string
+	var sawDone bool
+	executeTurn(t.Context(), run, RunRequest{
+		SessionID: "s1",
+		Harness:   "codex",
+		Binary:    mockCodex,
+		Cwd:       binDir,
+		Prompt:    "hi",
+	}, func(ev StreamEvent) {
+		if ev.Type == "delta" {
+			gotText += ev.Text
+		}
+		if ev.Type == "done" {
+			sawDone = true
+		}
+	})
+	if !sawDone || gotText != "Recovered final answer from output-last-message" {
+		t.Fatalf("expected fallback text and done, got done=%v text=%q", sawDone, gotText)
+	}
+}

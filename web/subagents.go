@@ -417,7 +417,7 @@ func countRunningAgySubagentsByParent(ctx context.Context, base string, procLock
 		"COALESCE(CAST(has_waiting_steps AS INTEGER), 0) AS has_waiting_steps " +
 		"FROM conversation_summaries " +
 		"WHERE (parent_conversation_id != '' OR spawner_conversation_id != '') " +
-		"AND killed = 0 AND (not_fully_idle = 1 OR has_waiting_steps = 1 OR status IN ('CASCADE_RUN_STATUS_RUNNING', 'CASCADE_RUN_STATUS_BUSY', 'CASCADE_RUN_STATUS_CANCELING'));"
+		"AND killed = 0 AND (not_fully_idle = 1 OR has_waiting_steps = 1 OR status IN ('CASCADE_RUN_STATUS_RUNNING', 'CASCADE_RUN_STATUS_BUSY'));"
 
 	cmd := exec.CommandContext(qctx, sqliteBin, "-readonly", "-cmd", ".timeout 1000", "-json", dbPath, query)
 	out, err := cmd.Output()

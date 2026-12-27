@@ -988,7 +988,7 @@ func TestIsAgySessionLockedAndPresenceAPI(t *testing.T) {
 func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 	checks := map[string][]string{
 		"static/sw.js": {
-			"mbx-web-shell-v18",
+			"mbx-web-shell-v19",
 			"/auth/",
 			"Response.error()",
 		},
@@ -1194,7 +1194,10 @@ echo '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":2}}'
 	if !strings.Contains(lines[0], " --model gpt-6-luna -c model_reasoning_effort=medium ") {
 		t.Fatalf("turn 1 codex args missing default model/effort: %s", lines[0])
 	}
-	if !strings.Contains(lines[1], "exec resume --json --skip-git-repo-check --model gpt-6.1-terra -c model_reasoning_effort=high codex-thread-42 -") {
+	if !strings.Contains(lines[1], "exec resume --json --skip-git-repo-check ") ||
+		!strings.Contains(lines[1], " --output-last-message ") ||
+		!strings.Contains(lines[1], " --model gpt-6.1-terra -c model_reasoning_effort=high ") ||
+		!strings.HasSuffix(lines[1], " codex-thread-42 -") {
 		t.Fatalf("turn 2 codex resume args mismatch: %s", lines[1])
 	}
 

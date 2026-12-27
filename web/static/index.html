@@ -12,7 +12,7 @@
   <link rel="icon" type="image/svg+xml" href="/icon.svg">
   <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
   <link rel="apple-touch-icon" sizes="180x180" href="/icon-180.png">
-  <link rel="stylesheet" href="/style.css?v=18">
+  <link rel="stylesheet" href="/style.css?v=19">
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -35,6 +35,11 @@
 
       <div class="sidebar-search">
         <input id="session-search" class="input input-sm" type="search" placeholder="Filter conversations" autocomplete="off" aria-label="Filter conversations">
+        <div id="session-status-filter" class="sidebar-status-filter" role="tablist" aria-label="Filter conversations by status">
+          <button type="button" class="status-filter-btn selected" role="tab" aria-selected="true" data-status="all">All</button>
+          <button type="button" class="status-filter-btn" role="tab" aria-selected="false" data-status="active">Active <span id="status-active-count" class="status-filter-count" hidden>0</span></button>
+          <button type="button" class="status-filter-btn" role="tab" aria-selected="false" data-status="done">Done</button>
+        </div>
       </div>
 
       <nav id="session-list" class="session-list" aria-label="Session history"></nav>
@@ -240,6 +245,6 @@
     <img id="lightbox-img" src="" alt="Attached preview">
   </div>
 
-  <script src="/app.js?v=18"></script>
+  <script src="/app.js?v=19"></script>
 </body>
 </html>

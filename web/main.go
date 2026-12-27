@@ -812,6 +812,29 @@ func writeSessionWindow(w http.ResponseWriter, sess any, active bool, activeRun 
 	writeJSON(w, http.StatusOK, payload)
 }
 
+func (s *server) serveManagedSession(w http.ResponseWriter, r *http.Request, sess *Session, svcTitles map[string]agyServiceMeta, limit int, hasBefore bool, before int, lite bool) {
+	var activeRun *ActiveRunSnapshot
+	if lite {
+		activeRun = s.runs.snapshotLite(sess.ID)
+	} else {
+		activeRun = s.runs.snapshot(sess.ID)
+	}
+	sess.Active = activeRun != nil
+	queued := s.runs.listQueue(sess.ID)
+	sess.QueuedCount = len(queued)
+	pres := s.sessionPresence(r.Context(), sess)
+	s.markSessionPresence(sess, pres)
+	s.enrichManagedAgyTitle(sess, svcTitles)
+	subagents := s.listSessionSubagents(r.Context(), sess, activeRun, pres)
+	sess.RunningSubagents = countRunningSubagents(subagents)
+	win, err := s.loadSessionWindow(sess, limit, hasBefore, before, activeRun)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to read history"})
+		return
+	}
+	writeSessionWindow(w, sess, sess.Active, activeRun, win, queued, subagents)
+}
+
 func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	limit, hasBefore, before, qerr := parseMessageWindowQuery(r)
@@ -822,26 +845,7 @@ func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 
 	lite := r.URL.Query().Get("lite") == "1"
 	if sess, ok := s.sessions.get(id); ok {
-		var activeRun *ActiveRunSnapshot
-		if lite {
-			activeRun = s.runs.snapshotLite(sess.ID)
-		} else {
-			activeRun = s.runs.snapshot(sess.ID)
-		}
-		sess.Active = activeRun != nil
-		queued := s.runs.listQueue(sess.ID)
-		sess.QueuedCount = len(queued)
-		pres := s.sessionPresence(r.Context(), sess)
-		s.markSessionPresence(sess, pres)
-		s.enrichManagedAgyTitle(sess, s.agyServiceTitles(r.Context()))
-		subagents := s.listSessionSubagents(r.Context(), sess, activeRun, pres)
-		sess.RunningSubagents = countRunningSubagents(subagents)
-		win, err := s.loadSessionWindow(sess, limit, hasBefore, before, activeRun)
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to read history"})
-			return
-		}
-		writeSessionWindow(w, sess, sess.Active, activeRun, win, queued, subagents)
+		s.serveManagedSession(w, r, sess, s.agyServiceTitles(r.Context()), limit, hasBefore, before, lite)
 		return
 	}
 
@@ -849,26 +853,7 @@ func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		extID := strings.TrimPrefix(id, agySessionPrefix)
 		svcTitles := s.agyServiceTitles(r.Context())
 		if existing, ok := s.sessions.findByExternalID("agy", extID); ok {
-			var activeRun *ActiveRunSnapshot
-			if lite {
-				activeRun = s.runs.snapshotLite(existing.ID)
-			} else {
-				activeRun = s.runs.snapshot(existing.ID)
-			}
-			existing.Active = activeRun != nil
-			queued := s.runs.listQueue(existing.ID)
-			existing.QueuedCount = len(queued)
-			pres := s.sessionPresence(r.Context(), existing)
-			s.markSessionPresence(existing, pres)
-			s.enrichManagedAgyTitle(existing, svcTitles)
-			subagents := s.listSessionSubagents(r.Context(), existing, activeRun, pres)
-			existing.RunningSubagents = countRunningSubagents(subagents)
-			win, err := s.loadSessionWindow(existing, limit, hasBefore, before, activeRun)
-			if err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to read history"})
-				return
-			}
-			writeSessionWindow(w, existing, existing.Active, activeRun, win, queued, subagents)
+			s.serveManagedSession(w, r, existing, svcTitles, limit, hasBefore, before, lite)
 			return
 		}
 		win, err := readAgyTranscriptWindowFromBase(s.agyBaseDir(), extID, limit, hasBefore, before)
