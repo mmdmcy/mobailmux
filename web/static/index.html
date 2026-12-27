@@ -12,7 +12,7 @@
   <link rel="icon" type="image/svg+xml" href="/icon.svg">
   <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
   <link rel="apple-touch-icon" sizes="180x180" href="/icon-180.png">
-  <link rel="stylesheet" href="/style.css?v=26">
+  <link rel="stylesheet" href="/style.css?v=27">
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -68,6 +68,10 @@
             </div>
           </div>
           <div class="header-actions">
+            <button id="btn-update-app" class="update-pill" type="button" title="New mbx-web version ready — click to update" aria-label="Update mbx-web" hidden>
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+              <span>Update</span>
+            </button>
             <span id="header-host-badge" class="host-pill" hidden></span>
             <select id="header-device-select" class="device-select header-device-select" aria-label="Switch device" hidden></select>
             <button id="btn-call" class="icon-btn call-toggle-btn" type="button" title="Voice Call Mode" aria-label="Toggle voice call mode" aria-pressed="false" hidden>
@@ -294,8 +298,12 @@
         </label>
       </div>
 
-      <div class="modal-actions">
-        <button id="btn-done-settings" class="btn btn-primary" type="button">Done</button>
+      <div class="modal-actions settings-actions">
+        <span id="settings-shell-version" class="settings-version"></span>
+        <div class="settings-actions-right">
+          <button id="btn-reload-app" class="btn btn-ghost" type="button">Reload app</button>
+          <button id="btn-done-settings" class="btn btn-primary" type="button">Done</button>
+        </div>
       </div>
     </div>
   </dialog>
@@ -304,6 +312,6 @@
     <img id="lightbox-img" src="" alt="Attached preview">
   </div>
 
-  <script src="/app.js?v=26"></script>
+  <script src="/app.js?v=27"></script>
 </body>
 </html>

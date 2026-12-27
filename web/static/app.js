@@ -1,8 +1,9 @@
 (() => {
   "use strict";
 
-  const CLIENT_SHELL_VERSION = "mbx-web-shell-v26";
+  const CLIENT_SHELL_VERSION = "mbx-web-shell-v27";
   const SHELL_RELOAD_GUARD_KEY = "mbx-web-reloaded-for";
+  const REOPEN_SESSION_KEY = "mbx-web-reopen-session";
   const COLLAPSED_GROUPS_KEY = "mbx-web-collapsed-groups";
   const STATUS_FILTER_KEY = "mbx-web-status-filter";
   const PREFS_STORAGE_KEY = "mbx-web-prefs";
@@ -247,6 +248,9 @@
     settingsDialog: document.getElementById("settings-dialog"),
     btnCloseSettings: document.getElementById("btn-close-settings"),
     btnDoneSettings: document.getElementById("btn-done-settings"),
+    btnReloadApp: document.getElementById("btn-reload-app"),
+    settingsShellVersion: document.getElementById("settings-shell-version"),
+    btnUpdateApp: document.getElementById("btn-update-app"),
     prefGroupActivity: document.getElementById("pref-group-activity"),
     prefPinActive: document.getElementById("pref-pin-active"),
     prefShowStatusFilter: document.getElementById("pref-show-status-filter"),
@@ -326,9 +330,15 @@
   let pendingShellTarget = "";
   let shellReloading = false;
 
+  function renderUpdatePill() {
+    if (!el.btnUpdateApp) return;
+    el.btnUpdateApp.hidden = !pendingShellReload;
+  }
+
   function canAutoReloadNow() {
     if (shellReloading) return false;
     if (state.streaming || state.recovering || voice.callActive) return false;
+    if (state.activeId && !state.followBottom) return false;
     if (el.promptInput && el.promptInput.value.trim() !== "") return false;
     if (Array.isArray(state.pendingImages) && state.pendingImages.length > 0) return false;
     if (el.newDialog && el.newDialog.open) return false;
@@ -337,22 +347,40 @@
     return true;
   }
 
-  function maybeApplyPendingReload() {
-    if (!pendingShellReload || !canAutoReloadNow()) return;
+  function reloadIntoUpdatedShell(force = false) {
+    if (shellReloading) return;
+    if (!force && !canAutoReloadNow()) return;
     const target = pendingShellTarget || "sw-controller";
-    try {
-      const prev = JSON.parse(sessionStorage.getItem(SHELL_RELOAD_GUARD_KEY) || "null");
-      if (prev && prev.v === target && Date.now() - Number(prev.at || 0) < 15000) {
-        pendingShellReload = false;
-        return;
+    if (!force) {
+      try {
+        const prev = JSON.parse(sessionStorage.getItem(SHELL_RELOAD_GUARD_KEY) || "null");
+        if (prev && prev.v === target && Date.now() - Number(prev.at || 0) < 15000) {
+          pendingShellReload = false;
+          renderUpdatePill();
+          return;
+        }
+        sessionStorage.setItem(SHELL_RELOAD_GUARD_KEY, JSON.stringify({ v: target, at: Date.now() }));
+      } catch {
+        // ignore storage errors
       }
-      sessionStorage.setItem(SHELL_RELOAD_GUARD_KEY, JSON.stringify({ v: target, at: Date.now() }));
-    } catch {
-      // ignore storage errors
     }
     shellReloading = true;
+    saveCurrentDraft();
     persistStoredDraftsNow(state.drafts);
+    if (state.activeId) {
+      try {
+        sessionStorage.setItem(REOPEN_SESSION_KEY, state.activeId);
+      } catch {
+        // ignore storage errors
+      }
+    }
     window.location.reload();
+  }
+
+  function maybeApplyPendingReload() {
+    renderUpdatePill();
+    if (!pendingShellReload) return;
+    reloadIntoUpdatedShell(false);
   }
 
   function noteServerShell(ver) {
@@ -360,6 +388,7 @@
     if (!v || v === CLIENT_SHELL_VERSION) return;
     pendingShellReload = true;
     pendingShellTarget = v;
+    renderUpdatePill();
     if (state.swReg && typeof state.swReg.update === "function") {
       state.swReg.update().catch(() => {});
     }
@@ -371,6 +400,7 @@
     navigator.serviceWorker.addEventListener("controllerchange", () => {
       pendingShellReload = true;
       if (!pendingShellTarget) pendingShellTarget = "sw-controller";
+      renderUpdatePill();
       maybeApplyPendingReload();
     });
     navigator.serviceWorker.register("/sw.js", { updateViaCache: "none" })
@@ -3030,6 +3060,16 @@
         window.history.replaceState({}, "", window.location.pathname);
       }
       await loadSessions();
+      let reopenId = "";
+      try {
+        reopenId = String(sessionStorage.getItem(REOPEN_SESSION_KEY) || "").trim();
+        if (reopenId) sessionStorage.removeItem(REOPEN_SESSION_KEY);
+      } catch {
+        reopenId = "";
+      }
+      if (reopenId && state.sessions.some((s) => s.id === reopenId)) {
+        selectSession(reopenId);
+      }
     } catch (err) {
       if (err && err.message !== "Authentication required") {
         setStatus(formatFetchError(err, "Could not connect to mbx-web."), true);
@@ -5672,6 +5712,21 @@
     el.lightbox.hidden = true;
     el.lightboxImg.src = "";
   });
+
+  if (el.btnUpdateApp) {
+    el.btnUpdateApp.addEventListener("click", () => {
+      reloadIntoUpdatedShell(true);
+    });
+  }
+  if (el.btnReloadApp) {
+    el.btnReloadApp.addEventListener("click", () => {
+      if (el.settingsDialog && el.settingsDialog.open) el.settingsDialog.close();
+      reloadIntoUpdatedShell(true);
+    });
+  }
+  if (el.settingsShellVersion) {
+    el.settingsShellVersion.textContent = CLIENT_SHELL_VERSION.replace(/^mbx-web-shell-/, "");
+  }
 
   if (el.btnSettings && el.settingsDialog) {
     el.btnSettings.addEventListener("click", () => {
