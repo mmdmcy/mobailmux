@@ -1155,6 +1155,9 @@
   let suppressScrollTrack = false;
   let lastObservedScrollTop = 0;
   let lastObservedScrollHeight = 0;
+  let lastObservedClientHeight = 0;
+  let latestJumpGen = 0;
+  let cancelLatestJump = null;
 
   function isNearBottom(threshold = 48) {
     const w = el.messagesWrap;
@@ -1165,16 +1168,23 @@
     el.btnLatest.hidden = state.followBottom || el.messagesWrap.scrollHeight <= el.messagesWrap.clientHeight + 40;
   }
 
+  function noteScrollMetrics(w) {
+    const box = w || el.messagesWrap;
+    const maxTop = Math.max(0, box.scrollHeight - box.clientHeight);
+    lastObservedScrollTop = Math.min(Math.max(0, box.scrollTop), maxTop);
+    lastObservedScrollHeight = box.scrollHeight;
+    lastObservedClientHeight = box.clientHeight;
+  }
+
   function setScrollTopSafely(top) {
+    if (cancelLatestJump) cancelLatestJump();
     const w = el.messagesWrap;
     suppressScrollTrack = true;
     w.scrollTop = top;
-    lastObservedScrollTop = Math.min(Math.max(0, w.scrollTop), Math.max(0, w.scrollHeight - w.clientHeight));
-    lastObservedScrollHeight = w.scrollHeight;
+    noteScrollMetrics(w);
     requestAnimationFrame(() => {
       suppressScrollTrack = false;
-      lastObservedScrollTop = Math.min(Math.max(0, w.scrollTop), Math.max(0, w.scrollHeight - w.clientHeight));
-      lastObservedScrollHeight = w.scrollHeight;
+      noteScrollMetrics(w);
     });
   }
 
@@ -1190,13 +1200,11 @@
       } else {
         w.scrollTop = prevTop;
       }
-      lastObservedScrollTop = Math.min(Math.max(0, w.scrollTop), Math.max(0, w.scrollHeight - w.clientHeight));
-      lastObservedScrollHeight = w.scrollHeight;
+      noteScrollMetrics(w);
     } finally {
       requestAnimationFrame(() => {
         suppressScrollTrack = false;
-        lastObservedScrollTop = Math.min(Math.max(0, w.scrollTop), Math.max(0, w.scrollHeight - w.clientHeight));
-        lastObservedScrollHeight = w.scrollHeight;
+        noteScrollMetrics(w);
       });
     }
     updateLatestPill();
@@ -1218,28 +1226,138 @@
     const maxTop = Math.max(0, w.scrollHeight - w.clientHeight);
     const curTop = Math.min(Math.max(0, w.scrollTop), maxTop);
     const heightShrank = w.scrollHeight < lastObservedScrollHeight;
+    // Keyboard and header resize change clientHeight and clamp scrollTop.
+    // That is not a user scroll, so it must not pause follow.
+    const clientChanged = lastObservedClientHeight > 0 && w.clientHeight !== lastObservedClientHeight;
     if (isNearBottom(24)) {
       state.followBottom = true;
-    } else if (!heightShrank && curTop < lastObservedScrollTop - 2) {
+    } else if (!heightShrank && !clientChanged && curTop < lastObservedScrollTop - 2) {
       // Any genuine upward user scroll away from the bottom immediately pauses auto-follow.
       state.followBottom = false;
     }
     lastObservedScrollTop = curTop;
     lastObservedScrollHeight = w.scrollHeight;
+    lastObservedClientHeight = w.clientHeight;
     updateLatestPill();
   }, { passive: true });
 
   el.btnLatest.addEventListener("click", () => {
+    const w = el.messagesWrap;
+    if (cancelLatestJump) cancelLatestJump();
+    const gen = ++latestJumpGen;
+    let rafId = 0;
+    let fallbackId = 0;
+    let lastTarget = -1;
+    let lastCur = -1;
+    let stillFrames = 0;
+    let settled = false;
+
+    const still = () => !settled && gen === latestJumpGen;
+
+    const detach = () => {
+      w.removeEventListener("scrollend", onScrollEnd);
+      w.removeEventListener("wheel", onUserNudge, true);
+      w.removeEventListener("touchstart", onUserNudge, true);
+      w.removeEventListener("pointerdown", onUserNudge, true);
+      if (rafId) cancelAnimationFrame(rafId);
+      if (fallbackId) clearTimeout(fallbackId);
+      rafId = 0;
+      fallbackId = 0;
+    };
+
+    const distanceToLiveBottom = () => {
+      const maxTop = Math.max(0, w.scrollHeight - w.clientHeight);
+      const cur = Math.min(Math.max(0, w.scrollTop), maxTop);
+      return { maxTop, cur, dist: maxTop - cur };
+    };
+
+    const syncSettled = (abortFollow) => {
+      if (!still()) {
+        detach();
+        return;
+      }
+      settled = true;
+      detach();
+      if (cancelLatestJump) cancelLatestJump = null;
+      suppressScrollTrack = false;
+      if (abortFollow) state.followBottom = false;
+      noteScrollMetrics(w);
+      updateLatestPill();
+    };
+
+    const chase = () => {
+      if (!still()) return;
+      const target = w.scrollHeight;
+      if (target === lastTarget) return;
+      lastTarget = target;
+      stillFrames = 0;
+      suppressScrollTrack = true;
+      w.scrollTo({ top: target, behavior: "smooth" });
+    };
+
+    const settleCheck = () => {
+      rafId = 0;
+      if (!still()) return;
+      const { cur, dist } = distanceToLiveBottom();
+      if (w.scrollHeight !== lastTarget) {
+        chase();
+        armFallback();
+        rafId = requestAnimationFrame(settleCheck);
+        return;
+      }
+      if (dist <= 2) {
+        syncSettled(false);
+        return;
+      }
+      stillFrames = cur === lastCur ? stillFrames + 1 : 0;
+      lastCur = cur;
+      if (stillFrames >= 8) {
+        suppressScrollTrack = true;
+        w.scrollTop = w.scrollHeight;
+        syncSettled(false);
+        return;
+      }
+      rafId = requestAnimationFrame(settleCheck);
+    };
+
+    const onScrollEnd = () => {
+      if (!still()) return;
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(settleCheck);
+    };
+
+    const onUserNudge = (ev) => {
+      if (!still()) return;
+      if (ev.type === "wheel" && !(ev.deltaY < 0)) return;
+      syncSettled(true);
+    };
+
+    function armFallback() {
+      if (fallbackId) clearTimeout(fallbackId);
+      fallbackId = setTimeout(() => {
+        fallbackId = 0;
+        if (!still()) return;
+        if (rafId) cancelAnimationFrame(rafId);
+        rafId = requestAnimationFrame(settleCheck);
+      }, 700);
+    }
+
+    cancelLatestJump = () => {
+      if (settled) return;
+      settled = true;
+      detach();
+    };
+
     state.followBottom = true;
     suppressScrollTrack = true;
-    el.messagesWrap.scrollTo({ top: el.messagesWrap.scrollHeight, behavior: "smooth" });
     el.btnLatest.hidden = true;
-    setTimeout(() => {
-      suppressScrollTrack = false;
-      const w = el.messagesWrap;
-      lastObservedScrollTop = Math.min(Math.max(0, w.scrollTop), Math.max(0, w.scrollHeight - w.clientHeight));
-      lastObservedScrollHeight = w.scrollHeight;
-    }, 350);
+    w.addEventListener("scrollend", onScrollEnd);
+    w.addEventListener("wheel", onUserNudge, true);
+    w.addEventListener("touchstart", onUserNudge, true);
+    w.addEventListener("pointerdown", onUserNudge, true);
+    chase();
+    armFallback();
+    rafId = requestAnimationFrame(settleCheck);
   });
 
   function isSessionRunning(s) {
@@ -4406,6 +4524,9 @@
     let promptFocused = false;
     let wasKeyboardOpen = false;
     let rafId = 0;
+    const vv0 = window.visualViewport;
+    let lastVpW = vv0 ? Math.round(vv0.width) : window.innerWidth;
+    let lastVpH = vv0 ? Math.round(vv0.height) : window.innerHeight;
 
     const applyViewport = () => {
       rafId = 0;
@@ -4430,13 +4551,21 @@
         kbOpen = isTouchMobile && promptFocused;
       }
       el.app.classList.toggle("keyboard-open", kbOpen);
-      if (kbOpen !== wasKeyboardOpen) {
+      const kbToggled = kbOpen !== wasKeyboardOpen;
+      if (kbToggled) {
         autoResizePrompt();
       }
-      if (kbOpen && !wasKeyboardOpen && state.followBottom) {
-        el.messagesWrap.scrollTo({ top: el.messagesWrap.scrollHeight, behavior: "auto" });
+      const vpW = vv ? Math.round(vv.width) : window.innerWidth;
+      const vpH = vv ? Math.round(vv.height) : window.innerHeight;
+      const vpResized = vpW !== lastVpW || vpH !== lastVpH;
+      // Pin after keyboard open/close and after a real viewport resize.
+      // setScrollTopSafely suppresses scroll tracking so the clamp is not a scroll-up.
+      if ((kbToggled || vpResized) && state.followBottom) {
+        setScrollTopSafely(el.messagesWrap.scrollHeight);
       }
       wasKeyboardOpen = kbOpen;
+      lastVpW = vpW;
+      lastVpH = vpH;
     };
 
     const syncViewport = () => {

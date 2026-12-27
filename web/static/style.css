@@ -3168,7 +3168,8 @@ a:focus-visible {
 }
 
 .activity-group,
-.activity-fold {
+.activity-fold,
+.disclosure {
   background: var(--bg-rail);
   border-color: transparent;
   border-radius: 10px;
@@ -3182,7 +3183,8 @@ a:focus-visible {
 }
 
 .activity-group[open],
-.activity-fold[open] {
+.activity-fold[open],
+.disclosure[open] {
   border-color: var(--border-hair);
 }
 
@@ -3282,6 +3284,19 @@ a:focus-visible {
   }
 }
 
+@media (max-width: 420px) {
+  .chat-subtitle-row {
+    flex-wrap: wrap;
+    gap: 3px 5px;
+    overflow: visible;
+  }
+
+  .chat-subtitle {
+    flex: 1 1 4rem;
+    max-width: max-content;
+  }
+}
+
 @media (max-width: 360px) {
   .header-main-row {
     gap: 4px;
@@ -3301,7 +3316,8 @@ a:focus-visible {
   }
 
   .header-device-select {
-    max-width: 100px;
+    max-width: 88px;
+    padding: 4px;
   }
 }
 
