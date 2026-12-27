@@ -255,6 +255,7 @@
     headerHostBadge: document.getElementById("header-host-badge"),
     headerDeviceSelect: document.getElementById("header-device-select"),
     chatTitle: document.getElementById("chat-title"),
+    chatSubtitleRow: document.getElementById("chat-subtitle-row"),
     chatSubtitle: document.getElementById("chat-subtitle"),
     btnSubtitleSubagents: document.getElementById("btn-subtitle-subagents"),
     chatTerminalBadge: document.getElementById("chat-terminal-badge"),
@@ -1627,6 +1628,7 @@
     if (!s) {
       el.chatTitle.textContent = "mbx-web";
       el.chatSubtitle.textContent = "";
+      if (el.chatSubtitleRow) el.chatSubtitleRow.hidden = true;
       el.chatTerminalBadge.hidden = true;
       el.chatBadge.hidden = true;
       el.btnDeleteSession.hidden = true;
@@ -1641,6 +1643,7 @@
     if (s.effort) subParts.push(s.effort);
     if (s.source === "agy-db") subParts.push("imported");
     el.chatSubtitle.textContent = subParts.join("  ");
+    if (el.chatSubtitleRow) el.chatSubtitleRow.hidden = false;
     el.chatTerminalBadge.hidden = !Boolean(s.open_in_terminal);
     el.chatBadge.textContent = s.harness;
     el.chatBadge.className = "harness-pill " + s.harness;
@@ -4396,10 +4399,11 @@
     const applyViewport = () => {
       rafId = 0;
       const vv = window.visualViewport;
-      const isMobile = window.innerWidth <= 820;
+      const hasCoarsePointer = Boolean(window.matchMedia && window.matchMedia("(pointer: coarse)").matches);
+      const isTouchMobile = window.innerWidth <= 820 && hasCoarsePointer;
       let kbOpen = false;
       if (vv && vv.height > 0) {
-        kbOpen = (window.innerHeight - vv.height > 110) || (isMobile && promptFocused);
+        kbOpen = (window.innerHeight - vv.height > 110) || (isTouchMobile && promptFocused);
         // iOS Safari scrolls the layout viewport when focusing a bottom textarea;
         // reset document scroll and pin .app-shell to the exact visual viewport.
         if (kbOpen && window.scrollY !== 0) {
@@ -4412,7 +4416,7 @@
       } else {
         el.app.style.setProperty("--app-top", "0px");
         el.app.style.removeProperty("--app-height");
-        kbOpen = isMobile && promptFocused;
+        kbOpen = isTouchMobile && promptFocused;
       }
       el.app.classList.toggle("keyboard-open", kbOpen);
       if (kbOpen !== wasKeyboardOpen) {

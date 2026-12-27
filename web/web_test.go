@@ -988,7 +988,7 @@ func TestIsAgySessionLockedAndPresenceAPI(t *testing.T) {
 func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 	checks := map[string][]string{
 		"static/sw.js": {
-			"mbx-web-shell-v22",
+			"mbx-web-shell-v23",
 			"/auth/",
 			"Response.error()",
 		},
@@ -1067,6 +1067,15 @@ func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 				t.Errorf("%s missing expected marker %q", path, needle)
 			}
 		}
+	}
+
+	// Ensure device switching in the header is never hidden on small viewports.
+	cssRaw, err := staticFS.ReadFile("static/style.css")
+	if err != nil {
+		t.Fatalf("read embedded style.css: %v", err)
+	}
+	if strings.Contains(string(cssRaw), "#header-device-select {\n    display: none") {
+		t.Errorf("static/style.css must not hide #header-device-select on small viewports")
 	}
 }
 

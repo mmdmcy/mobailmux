@@ -156,6 +156,7 @@ body {
   font-size: 13px;
   font-weight: 500;
   cursor: pointer;
+  touch-action: manipulation;
 }
 
 .device-select:hover {
@@ -544,9 +545,9 @@ body {
 
 .chat-header {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  flex-direction: column;
+  justify-content: center;
+  gap: 3px;
   min-height: 54px;
   padding: calc(8px + env(safe-area-inset-top)) 16px 8px;
   border-bottom: 1px solid var(--border-hair);
@@ -554,15 +555,26 @@ body {
   z-index: 10;
 }
 
+.header-main-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+  width: 100%;
+}
+
 .header-left {
   display: flex;
   align-items: center;
   gap: 10px;
+  flex: 1 1 auto;
   min-width: 0;
 }
 
 .header-title-wrap {
   min-width: 0;
+  flex: 1 1 auto;
 }
 
 .chat-title {
@@ -576,12 +588,17 @@ body {
 }
 
 .chat-subtitle {
-  margin: 1px 0 0;
+  margin: 0;
   font-size: 12px;
   color: var(--ink-muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
+}
+
+.chat-subtitle:empty {
+  display: none;
 }
 
 .header-actions {
@@ -2384,6 +2401,7 @@ a:focus-visible {
     gap: 8px;
   }
 
+  .app-shell.keyboard-open .chat-subtitle-row,
   .app-shell.keyboard-open .chat-subtitle {
     display: none;
   }
@@ -2434,8 +2452,17 @@ a:focus-visible {
 .chat-subtitle-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+  width: 100%;
   min-width: 0;
+  overflow: hidden;
+}
+
+.chat-subtitle-row .harness-pill,
+.chat-subtitle-row .terminal-pill {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  font-size: 10.5px;
 }
 
 .subtitle-subagents-btn {
@@ -2934,13 +2961,12 @@ a:focus-visible {
 }
 
 @media (max-width: 820px) {
-  #header-host-badge,
-  #header-device-select {
-    display: none !important;
-  }
-
   .chat-header {
     padding: calc(6px + env(safe-area-inset-top)) 10px 6px;
+    gap: 4px;
+  }
+
+  .header-main-row {
     gap: 8px;
   }
 
@@ -2949,7 +2975,18 @@ a:focus-visible {
   }
 
   .header-actions {
-    gap: 5px;
+    gap: 4px;
+  }
+
+  .header-device-select {
+    max-width: 132px;
+    min-height: 34px;
+    padding: 4px 8px;
+    font-size: 12.5px;
+  }
+
+  #header-host-badge {
+    max-width: 104px;
   }
 
   .subagents-panel {
@@ -3021,6 +3058,33 @@ a:focus-visible {
 }
 
 @media (max-width: 520px) {
+  .header-device-select {
+    max-width: 112px;
+    min-height: 32px;
+    padding: 4px 6px;
+    font-size: 12px;
+  }
+
+  #header-host-badge {
+    max-width: 92px;
+  }
+
+  .chat-subtitle-row {
+    gap: 5px;
+  }
+
+  .chat-subtitle-row .harness-pill,
+  .chat-subtitle-row .terminal-pill {
+    font-size: 10px;
+    padding: 1px 5px;
+  }
+
+  .subtitle-subagents-btn {
+    font-size: 10.5px;
+    padding: 1px 7px;
+    min-height: 20px;
+  }
+
   .composer-row.streaming-mode {
     flex-wrap: wrap;
     row-gap: 6px;
