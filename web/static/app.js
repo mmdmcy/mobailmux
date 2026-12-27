@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const CLIENT_SHELL_VERSION = "mbx-web-shell-v28";
+  const CLIENT_SHELL_VERSION = "mbx-web-shell-v29";
   const SHELL_RELOAD_GUARD_KEY = "mbx-web-reloaded-for";
   const REOPEN_SESSION_KEY = "mbx-web-reopen-session";
   const COLLAPSED_GROUPS_KEY = "mbx-web-collapsed-groups";
@@ -186,6 +186,7 @@
     lastRenderedSessionsKey: "",
     liveRun: null, // { startedAtMs, phase, currentTool, reconnecting }
     liveTimer: null,
+    contextTimer: null,
     statusErrorUntil: 0,
     drainingQueue: false,
     pendingImages: [], // {id, url, name, mime}
@@ -205,6 +206,7 @@
     recoveryCancel: null,
     recoveryTriggerNow: null,
     dismissedTerminalNotices: new Set(),
+    dismissedContextNotices: new Map(),
     selectedHarness: "agy",
     selectedEffort: "medium",
     filter: "",
@@ -289,6 +291,10 @@
     terminalNotice: document.getElementById("terminal-notice"),
     btnNewSameFolder: document.getElementById("btn-new-same-folder"),
     btnDismissTerminalNotice: document.getElementById("btn-dismiss-terminal-notice"),
+    contextNotice: document.getElementById("context-notice"),
+    contextNoticeText: document.getElementById("context-notice-text"),
+    btnContextNew: document.getElementById("btn-context-new"),
+    btnDismissContextNotice: document.getElementById("btn-dismiss-context-notice"),
     attachmentStrip: document.getElementById("attachment-strip"),
     codexControls: document.getElementById("codex-controls"),
     codexModelGroup: document.getElementById("codex-model-group"),
@@ -584,6 +590,7 @@
       state.liveTimer = setInterval(renderLiveTick, 1000);
     }
     renderLiveTick();
+    renderContextNotice();
   }
 
   function updateLiveRun(patch) {
@@ -609,6 +616,7 @@
     if (el.statusLine.classList.contains("running")) {
       setStatus("");
     }
+    renderContextNotice();
   }
 
   function openDrawer(open) {
@@ -830,6 +838,129 @@
     if (u.cache_read_tokens) parts.push(`${u.cache_read_tokens.toLocaleString()} cached`);
     if (u.output_tokens) parts.push(`${u.output_tokens.toLocaleString()} out`);
     return parts.join(" / ");
+  }
+
+  function computeContextTokens(u, harness) {
+    if (!u || typeof u !== "object") return 0;
+    const inp = Math.max(0, Number(u.input_tokens || 0));
+    const cached = Math.max(0, Number(u.cache_read_tokens || u.cached_input_tokens || 0));
+    const out = Math.max(0, Number(u.output_tokens || 0));
+    const tot = Math.max(0, Number(u.total_tokens || 0));
+    if (inp > 0 || cached > 0) {
+      // OpenAI Codex input_tokens already includes cached_input_tokens.
+      return harness === "codex" ? Math.max(inp, cached) : inp + cached;
+    }
+    return Math.max(0, tot - out);
+  }
+
+  function formatCompactTokens(tokens) {
+    const n = Math.max(0, Math.floor(Number(tokens || 0)));
+    if (n < 1000) return String(n);
+    return `${Math.floor(n / 1000)}k`;
+  }
+
+  function formatIdleDuration(ms) {
+    const mins = Math.max(0, Math.floor(ms / 60000));
+    if (mins < 60) return `${mins}m`;
+    const hours = Math.floor(mins / 60);
+    const rem = mins % 60;
+    return rem > 0 ? `${hours}h ${rem}m` : `${hours}h`;
+  }
+
+  function buildContextNotice(messages, session, isStreaming, nowMs = Date.now()) {
+    if (!session || !Array.isArray(messages) || messages.length === 0) return null;
+    const harness = session.harness || "";
+    let usageMsg = null;
+    let tokens = 0;
+    let latestAssistantTs = 0;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (!m || m.role !== "assistant") continue;
+      if (!latestAssistantTs && m.created_at) {
+        const ts = new Date(m.created_at).getTime();
+        if (Number.isFinite(ts) && ts > 0) latestAssistantTs = ts;
+      }
+      if (!usageMsg && m.usage) {
+        const t = computeContextTokens(m.usage, harness);
+        if (t > 0) {
+          usageMsg = m;
+          tokens = t;
+        }
+      }
+      if (latestAssistantTs && usageMsg) break;
+    }
+    if (!usageMsg || tokens < 160000) return null;
+
+    const tokLabel = formatCompactTokens(tokens);
+    let tier = "info";
+    let text = `${tokLabel} ctx`;
+    let showNew = false;
+    if (tokens >= 400000) {
+      tier = "danger";
+      text = `${tokLabel} ctx · nearing compaction`;
+      showNew = true;
+    } else if (tokens >= 180000) {
+      tier = "warn";
+      text = `${tokLabel} ctx · fresh chat advised`;
+      showNew = true;
+    }
+
+    let cold = false;
+    const active = Boolean(isStreaming || session.active);
+    if (tokens >= 200000 && !active) {
+      const refTs = latestAssistantTs || (usageMsg.created_at ? new Date(usageMsg.created_at).getTime() : 0);
+      if (Number.isFinite(refTs) && refTs > 0) {
+        const idleMs = nowMs - refTs;
+        if (idleMs >= 15 * 60 * 1000) {
+          cold = true;
+          text += ` · idle ${formatIdleDuration(idleMs)} (cold prefill)`;
+        }
+      }
+    }
+
+    return {
+      tier,
+      text,
+      showNew,
+      cold,
+      tokens,
+      dismissKey: `${tier}${cold ? ":cold" : ""}`,
+    };
+  }
+
+  let activeContextDismissKey = "";
+
+  function renderContextNotice() {
+    if (!el.contextNotice || !el.contextNoticeText) return;
+    const s = state.activeSession;
+    const info = buildContextNotice(state.messages, s, state.streaming);
+    if (!info) {
+      activeContextDismissKey = "";
+      el.contextNotice.hidden = true;
+      return;
+    }
+    activeContextDismissKey = info.dismissKey;
+    if (s && state.dismissedContextNotices.get(s.id) === info.dismissKey) {
+      el.contextNotice.hidden = true;
+      return;
+    }
+    el.contextNotice.className = `context-notice tier-${info.tier}`;
+    el.contextNoticeText.textContent = info.text;
+    el.contextNoticeText.title = info.text;
+    if (el.btnContextNew) el.btnContextNew.hidden = !info.showNew;
+    el.contextNotice.hidden = false;
+  }
+
+  function startContextTimer() {
+    if (state.contextTimer || document.hidden) return;
+    state.contextTimer = setInterval(renderContextNotice, 60000);
+  }
+
+  function stopContextTimer() {
+    if (state.contextTimer) {
+      clearInterval(state.contextTimer);
+      state.contextTimer = null;
+    }
   }
 
   function basename(p) {
@@ -1838,6 +1969,7 @@
       el.chatBadge.hidden = true;
       el.btnDeleteSession.hidden = true;
       renderTerminalNotice();
+      renderContextNotice();
       renderCodexControls();
       return;
     }
@@ -1855,6 +1987,7 @@
     el.chatBadge.hidden = false;
     el.btnDeleteSession.hidden = s.source !== "managed";
     renderTerminalNotice();
+    renderContextNotice();
     renderCodexControls();
   }
 
@@ -2187,6 +2320,11 @@
         note.textContent = `${stopped ? "Stopped" : "Done"} — ${n} tool ${n === 1 ? "step" : "steps"}, no final text reply`;
       }
       body.appendChild(note);
+    } else if (!isStreamingLast && String(msg.stop_reason || "").toLowerCase() === "server_restart" && !(nextMsg && nextMsg.role === "error")) {
+      const note = document.createElement("p");
+      note.className = "msg-empty-done";
+      note.textContent = "Interrupted by server restart";
+      body.appendChild(note);
     }
     wrap.appendChild(body);
 
@@ -2313,6 +2451,7 @@
           el.messages.replaceChild(updated, lastNode);
         });
         state.lastRenderedKey = nextKey;
+        renderContextNotice();
         return;
       }
     }
@@ -2333,6 +2472,7 @@
       btn.addEventListener("click", openNewDialog);
       empty.append(h2, p, btn);
       el.messages.appendChild(empty);
+      renderContextNotice();
       updateLatestPill();
       return;
     }
@@ -2349,6 +2489,7 @@
       if (state.activeSession.cwd) p.title = state.activeSession.cwd;
       empty.append(h2, p);
       el.messages.appendChild(empty);
+      renderContextNotice();
       updateLatestPill();
       return;
     }
@@ -2373,6 +2514,7 @@
     withScrollPreserved(() => {
       el.messages.replaceChildren(frag);
     });
+    renderContextNotice();
   }
 
   async function loadEarlierMessages() {
@@ -3355,7 +3497,7 @@
     }
   }
 
-  async function createNewChatInSameFolder() {
+  async function createNewChatInSameFolder(triggerBtn) {
     const cur = state.activeSession;
     const roots = state.meta.roots || [];
     const cwd = (cur && cur.cwd) || roots[0] || "";
@@ -3364,7 +3506,8 @@
       return;
     }
     const harness = (cur && (cur.harness === "codex" || cur.harness === "agy")) ? cur.harness : state.selectedHarness;
-    el.btnNewSameFolder.disabled = true;
+    const btn = triggerBtn && typeof triggerBtn === "object" && "disabled" in triggerBtn ? triggerBtn : el.btnNewSameFolder;
+    if (btn) btn.disabled = true;
     try {
       const payload = {
         harness,
@@ -3399,7 +3542,7 @@
     } catch {
       setStatus("Could not start new chat in folder.", true);
     } finally {
-      el.btnNewSameFolder.disabled = false;
+      if (btn) btn.disabled = false;
     }
   }
 
@@ -5322,6 +5465,7 @@
     state.hasMoreMessages = false;
     state.nextBefore = 0;
     state.dismissedTerminalNotices.clear();
+    state.dismissedContextNotices.clear();
     renderSessions();
     renderHeader();
     renderMessages();
@@ -5355,13 +5499,24 @@
     });
   }
 
-  el.btnNewSameFolder.addEventListener("click", createNewChatInSameFolder);
+  el.btnNewSameFolder.addEventListener("click", () => createNewChatInSameFolder(el.btnNewSameFolder));
   el.btnDismissTerminalNotice.addEventListener("click", () => {
     if (state.activeSession) {
       state.dismissedTerminalNotices.add(state.activeSession.id);
     }
     renderTerminalNotice();
   });
+  if (el.btnContextNew) {
+    el.btnContextNew.addEventListener("click", () => createNewChatInSameFolder(el.btnContextNew));
+  }
+  if (el.btnDismissContextNotice) {
+    el.btnDismissContextNotice.addEventListener("click", () => {
+      if (state.activeSession && activeContextDismissKey) {
+        state.dismissedContextNotices.set(state.activeSession.id, activeContextDismissKey);
+      }
+      renderContextNotice();
+    });
+  }
 
   el.btnMic.addEventListener("click", toggleDictation);
   el.btnCall.addEventListener("click", () => {
@@ -5395,6 +5550,7 @@
       state.liveTimer = null;
     }
     stopSubagentTimer();
+    stopContextTimer();
   }
 
   function handlePageResume() {
@@ -5407,6 +5563,8 @@
     }
     maybeApplyPendingReload();
     scheduleSessionsRefresh();
+    startContextTimer();
+    renderContextNotice();
     if (state.liveRun && !state.liveTimer) {
       state.liveTimer = setInterval(renderLiveTick, 1000);
       renderLiveTick();
@@ -5478,6 +5636,7 @@
     if (res.ok) {
       clearDraft(id);
       state.dismissedTerminalNotices.delete(id);
+      state.dismissedContextNotices.delete(id);
       beginViewTransition(null, { skipSaveDraft: true });
       setStreaming(false);
       state.activeId = null;
@@ -5781,6 +5940,8 @@
     extractToolTargetHint,
     formatLiveRunLabel,
     groupDisplayItems,
+    computeContextTokens,
+    buildContextNotice,
   });
 
   applyDisplayPrefs();
@@ -5788,6 +5949,7 @@
   setupViewportHandling();
   updateVoiceAvailability();
   renderCallLangButtons();
+  startContextTimer();
   renderHeader();
   renderMessages();
   bootstrap();

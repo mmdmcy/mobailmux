@@ -12,7 +12,7 @@
   <link rel="icon" type="image/svg+xml" href="/icon.svg">
   <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
   <link rel="apple-touch-icon" sizes="180x180" href="/icon-180.png">
-  <link rel="stylesheet" href="/style.css?v=28">
+  <link rel="stylesheet" href="/style.css?v=29">
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -143,6 +143,13 @@
             <div class="terminal-notice-actions">
               <button id="btn-new-same-folder" class="btn btn-sm btn-notice" type="button">New chat in same folder</button>
               <button id="btn-dismiss-terminal-notice" class="icon-btn notice-dismiss" type="button" title="Dismiss" aria-label="Dismiss terminal notice">×</button>
+            </div>
+          </div>
+          <div id="context-notice" class="context-notice" role="status" aria-live="polite" hidden>
+            <span id="context-notice-text" class="context-notice-text"></span>
+            <div class="context-notice-actions">
+              <button id="btn-context-new" class="btn btn-sm btn-context-new" type="button" hidden>New</button>
+              <button id="btn-dismiss-context-notice" class="icon-btn context-dismiss" type="button" title="Dismiss" aria-label="Dismiss context notice">×</button>
             </div>
           </div>
           <div id="queue-strip" class="queue-strip" role="region" aria-label="Queued follow-up messages" hidden></div>
@@ -315,6 +322,6 @@
     <img id="lightbox-img" src="" alt="Attached preview">
   </div>
 
-  <script src="/app.js?v=28"></script>
+  <script src="/app.js?v=29"></script>
 </body>
 </html>
