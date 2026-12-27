@@ -38,6 +38,7 @@ type messageWindow struct {
 	NextBefore int
 	Start      int
 	End        int
+	Model      string
 }
 
 func computeWindowBounds(total, limit int, hasBefore bool, before int) (start, end int, hasMore bool, nextBefore int) {
@@ -1216,7 +1217,7 @@ func getOrBuildTranscriptIndex(path string) ([]transcriptMsgSpan, error) {
 	return spans, nil
 }
 
-func decodeTranscriptSpan(f *os.File, sp transcriptMsgSpan, buf *[]byte) (Message, bool, error) {
+func decodeTranscriptSpan(f *os.File, sp transcriptMsgSpan, buf *[]byte) (Message, string, bool, error) {
 	readSpan := func(b byteSpan) ([]byte, error) {
 		if cap(*buf) < b.length {
 			*buf = make([]byte, b.length)
@@ -1231,13 +1232,14 @@ func decodeTranscriptSpan(f *os.File, sp transcriptMsgSpan, buf *[]byte) (Messag
 
 	raw, err := readSpan(sp.main)
 	if err != nil || len(raw) == 0 {
-		return Message{}, false, err
+		return Message{}, "", false, err
 	}
 	var rec struct {
 		StepIndex       int    `json:"step_index"`
 		Source          string `json:"source"`
 		Type            string `json:"type"`
 		CreatedAt       string `json:"created_at"`
+		Model           string `json:"model"`
 		Content         string `json:"content"`
 		Thinking        string `json:"thinking"`
 		Error           string `json:"error"`
@@ -1250,22 +1252,23 @@ func decodeTranscriptSpan(f *os.File, sp transcriptMsgSpan, buf *[]byte) (Messag
 		} `json:"tool_calls"`
 	}
 	if err := json.Unmarshal(raw, &rec); err != nil {
-		return Message{}, false, nil
+		return Message{}, "", false, nil
 	}
 	ts := parseAgyTime(rec.CreatedAt)
 	switch rec.Type {
 	case "USER_INPUT":
 		text := unwrapUserRequest(rec.Content)
 		if strings.TrimSpace(text) == "" {
-			return Message{}, false, nil
+			return Message{}, "", false, nil
 		}
 		return Message{
 			ID:        "step-" + itoa(rec.StepIndex),
 			Role:      "user",
 			Text:      text,
 			CreatedAt: ts,
-		}, true, nil
+		}, "", true, nil
 	case "PLANNER_RESPONSE":
+		model := strings.TrimSpace(rec.Model)
 		var tools []ToolEntry
 		for _, tc := range rec.ToolCalls {
 			tools = append(tools, ToolEntry{
@@ -1284,7 +1287,7 @@ func decodeTranscriptSpan(f *os.File, sp transcriptMsgSpan, buf *[]byte) (Messag
 			}
 		}
 		if rec.Content == "" && rec.Thinking == "" && len(tools) == 0 {
-			return Message{}, false, nil
+			return Message{}, model, false, nil
 		}
 		if len(tools) > 0 && len(sp.generics) > 0 {
 			toolIdx := 0
@@ -1314,19 +1317,19 @@ func decodeTranscriptSpan(f *os.File, sp transcriptMsgSpan, buf *[]byte) (Messag
 			Tools:     tools,
 			Usage:     usage,
 			CreatedAt: ts,
-		}, true, nil
+		}, model, true, nil
 	case "ERROR_MESSAGE":
 		if rec.Error == "" {
-			return Message{}, false, nil
+			return Message{}, "", false, nil
 		}
 		return Message{
 			ID:        "step-" + itoa(rec.StepIndex),
 			Role:      "error",
 			Text:      rec.Error,
 			CreatedAt: ts,
-		}, true, nil
+		}, "", true, nil
 	}
-	return Message{}, false, nil
+	return Message{}, "", false, nil
 }
 
 func readAgyTranscriptWindowFromBase(base, conversationID string, limit int, hasBefore bool, before int) (messageWindow, error) {
@@ -1359,15 +1362,57 @@ func readAgyTranscriptWindowFromBase(base, conversationID string, limit int, has
 
 	var buf []byte
 	for i := start; i < end; i++ {
-		msg, ok, err := decodeTranscriptSpan(f, spans[i], &buf)
+		msg, model, ok, err := decodeTranscriptSpan(f, spans[i], &buf)
 		if err != nil {
 			return win, err
+		}
+		if model != "" {
+			win.Model = model
 		}
 		if ok {
 			win.Messages = append(win.Messages, msg)
 		}
 	}
+	if win.Model == "" && start > 0 {
+		for i := start - 1; i >= 0; i-- {
+			_, model, _, err := decodeTranscriptSpan(f, spans[i], &buf)
+			if err != nil {
+				break
+			}
+			if model != "" {
+				win.Model = model
+				break
+			}
+		}
+	}
 	return win, nil
+}
+
+func readAgyTranscriptLatestModelFromBase(base, conversationID string) string {
+	path, err := fullTranscriptPathForBase(base, conversationID)
+	if err != nil {
+		return ""
+	}
+	spans, err := getOrBuildTranscriptIndex(path)
+	if err != nil || len(spans) == 0 {
+		return ""
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	var buf []byte
+	for i := len(spans) - 1; i >= 0; i-- {
+		_, model, _, err := decodeTranscriptSpan(f, spans[i], &buf)
+		if err != nil {
+			return ""
+		}
+		if model != "" {
+			return model
+		}
+	}
+	return ""
 }
 
 func readAgyTranscript(conversationID string) ([]Message, error) {
@@ -1395,7 +1440,7 @@ func readAgyTranscriptFromBase(base, conversationID string) ([]Message, error) {
 	msgs := make([]Message, 0, len(spans))
 	var buf []byte
 	for _, sp := range spans {
-		msg, ok, err := decodeTranscriptSpan(f, sp, &buf)
+		msg, _, ok, err := decodeTranscriptSpan(f, sp, &buf)
 		if err != nil {
 			return msgs, err
 		}

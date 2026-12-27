@@ -469,6 +469,7 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("GET /api/sessions", s.auth.require(s.handleListSessions))
 	mux.HandleFunc("POST /api/sessions", s.auth.require(s.handleCreateSession))
 	mux.HandleFunc("GET /api/sessions/{id}", s.auth.require(s.handleGetSession))
+	mux.HandleFunc("PATCH /api/sessions/{id}", s.auth.require(s.handleUpdateSession))
 	mux.HandleFunc("DELETE /api/sessions/{id}", s.auth.require(s.handleDeleteSession))
 	mux.HandleFunc("POST /api/sessions/{id}/send", s.auth.require(s.handleSend))
 	mux.HandleFunc("POST /api/sessions/{id}/queue", s.auth.require(s.handleEnqueueMessage))
@@ -763,6 +764,33 @@ func (s *server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": out})
 }
 
+func (s *server) cachedAgyModels() []modelOption {
+	s.modelMu.Lock()
+	defer s.modelMu.Unlock()
+	if len(s.agyModels) == 0 {
+		return nil
+	}
+	return append([]modelOption(nil), s.agyModels...)
+}
+
+func (s *server) formatModelLabel(harness, rawModel string) string {
+	switch harness {
+	case "codex":
+		return normalizeModelLabel(rawModel, codexModels)
+	case "agy":
+		return normalizeModelLabel(rawModel, s.cachedAgyModels())
+	default:
+		return strings.TrimSpace(rawModel)
+	}
+}
+
+func (s *server) populateModelLabel(sess *Session) {
+	if sess == nil {
+		return
+	}
+	sess.ModelLabel = s.formatModelLabel(sess.Harness, sess.Model)
+}
+
 func (s *server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Harness    string `json:"harness"`
@@ -779,6 +807,7 @@ func (s *server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	if req.ExternalID != "" {
 		if existing, ok := s.sessions.findByExternalID(req.Harness, req.ExternalID); ok {
 			existing.Active = s.runs.isActive(existing.ID)
+			s.populateModelLabel(existing)
 			writeJSON(w, http.StatusOK, existing)
 			return
 		}
@@ -788,7 +817,54 @@ func (s *server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	s.populateModelLabel(sess)
 	writeJSON(w, http.StatusCreated, sess)
+}
+
+func (s *server) handleUpdateSession(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		Model  *string `json:"model"`
+		Effort *string `json:"effort"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	sess, err := s.ensureManagedSession(r, id)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	nextModel := sess.Model
+	if req.Model != nil {
+		nextModel = strings.TrimSpace(*req.Model)
+	}
+	nextEffort := sess.Effort
+	if req.Effort != nil {
+		nextEffort = strings.TrimSpace(*req.Effort)
+	}
+	validModel, validEffort, err := validateModelAndEffort(sess.Harness, nextModel, nextEffort, sess.Harness == "codex")
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	updated, err := s.sessions.update(sess.ID, func(cur *Session) {
+		cur.Model = validModel
+		cur.Effort = validEffort
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to update session"})
+		return
+	}
+	updated.Active = s.runs.isActive(updated.ID)
+	updated.QueuedCount = s.runs.queueCount(updated.ID)
+	s.populateModelLabel(updated)
+	writeJSON(w, http.StatusOK, updated)
 }
 
 func parseMessageWindowQuery(r *http.Request) (limit int, hasBefore bool, before int, err error) {
@@ -947,6 +1023,10 @@ func (s *server) serveManagedSession(w http.ResponseWriter, r *http.Request, ses
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to read history"})
 		return
 	}
+	if sess.Model == "" && win.Model != "" {
+		sess.Model = win.Model
+	}
+	s.populateModelLabel(sess)
 	writeSessionWindow(w, sess, sess.Active, activeRun, win, queued, subagents)
 }
 
@@ -1003,6 +1083,10 @@ func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 				UpdatedAt:  ts,
 			}
 		}
+		if meta.Model == "" && win.Model != "" {
+			meta.Model = win.Model
+		}
+		s.populateModelLabel(&meta)
 		pres := s.currentPresence(r.Context())
 		s.markSessionPresence(&meta, pres)
 		subagents := s.listSessionSubagents(r.Context(), &meta, nil, pres)
@@ -1066,7 +1150,8 @@ func (s *server) ensureManagedSession(r *http.Request, id string) (*Session, err
 		}
 		cwd = roots[0]
 	}
-	return s.sessions.create("agy", cwd, "", "", title, extID)
+	model := readAgyTranscriptLatestModelFromBase(s.agyBaseDir(), extID)
+	return s.sessions.create("agy", cwd, model, "", title, extID)
 }
 
 type preparedTurn struct {
@@ -1192,6 +1277,7 @@ func (s *server) runSessionTurnAsync(runCtx context.Context, cancelRun context.C
 			lastErr      string
 			extMu        sync.Mutex
 			savedExtID   = sess.ExternalID
+			savedModel   = sess.Model
 			doneEv       *StreamEvent
 			subPollStop  = make(chan struct{})
 			subPollDone  = make(chan struct{})
@@ -1249,6 +1335,21 @@ func (s *server) runSessionTurnAsync(runCtx context.Context, cancelRun context.C
 					if changed {
 						_, _ = s.sessions.update(sess.ID, func(cur *Session) {
 							cur.ExternalID = ev.ExternalID
+						})
+					}
+				}
+				if ev.Model != "" {
+					extMu.Lock()
+					fillModel := savedModel == ""
+					if fillModel {
+						savedModel = ev.Model
+					}
+					extMu.Unlock()
+					if fillModel {
+						_, _ = s.sessions.update(sess.ID, func(cur *Session) {
+							if cur.Model == "" {
+								cur.Model = ev.Model
+							}
 						})
 					}
 				}
@@ -1483,6 +1584,7 @@ func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
 		"external_id": sess.ExternalID,
 		"title":       sess.Title,
 		"model":       sess.Model,
+		"model_label": s.formatModelLabel(sess.Harness, sess.Model),
 		"effort":      sess.Effort,
 	})
 	_, _ = fmt.Fprintf(w, "event: meta\ndata: %s\n\n", initMeta)

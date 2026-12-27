@@ -20,6 +20,7 @@ import (
 type StreamEvent struct {
 	Type           string          `json:"type"` // meta, delta, thinking, tool, usage, subagents, queue, done, error
 	ExternalID     string          `json:"external_id,omitempty"`
+	Model          string          `json:"model,omitempty"`
 	Text           string          `json:"text,omitempty"`
 	Tool           *ToolEntry      `json:"tool,omitempty"`
 	Usage          *Usage          `json:"usage,omitempty"`
@@ -969,6 +970,9 @@ func parseAgyLine(line string, sawDelta bool) []StreamEvent {
 		Event          string          `json:"event"`
 		ConversationID string          `json:"conversation_id"`
 		Error          json.RawMessage `json:"error"`
+		Init           struct {
+			Model string `json:"model"`
+		} `json:"init"`
 		StepUpdate     struct {
 			ConversationID string          `json:"conversation_id"`
 			StepIndex      int             `json:"step_index"`
@@ -1015,8 +1019,12 @@ func parseAgyLine(line string, sawDelta bool) []StreamEvent {
 	var out []StreamEvent
 	switch env.Event {
 	case "init":
-		if env.ConversationID != "" {
-			out = append(out, StreamEvent{Type: "meta", ExternalID: env.ConversationID})
+		if env.ConversationID != "" || env.Init.Model != "" {
+			out = append(out, StreamEvent{
+				Type:       "meta",
+				ExternalID: env.ConversationID,
+				Model:      strings.TrimSpace(env.Init.Model),
+			})
 		}
 	case "step_update":
 		su := env.StepUpdate

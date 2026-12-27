@@ -93,6 +93,22 @@ func validateModelAndEffort(harness, model, effort string, applyDefaults bool) (
 	}
 }
 
+func normalizeModelLabel(rawModel string, known []modelOption) string {
+	raw := strings.TrimSpace(rawModel)
+	if raw == "" {
+		return ""
+	}
+	for _, opt := range known {
+		if strings.EqualFold(opt.ID, raw) || strings.EqualFold(opt.Label, raw) {
+			if strings.TrimSpace(opt.Label) != "" {
+				return opt.Label
+			}
+			return opt.ID
+		}
+	}
+	return raw
+}
+
 // Session tracks a local mbx-web chat thread and its CLI resume ID.
 type Session struct {
 	ID               string    `json:"id"`
@@ -100,6 +116,7 @@ type Session struct {
 	ExternalID       string    `json:"external_id,omitempty"`
 	Cwd              string    `json:"cwd"`
 	Model            string    `json:"model,omitempty"`
+	ModelLabel       string    `json:"model_label,omitempty"`
 	Effort           string    `json:"effort,omitempty"`
 	Title            string    `json:"title"`
 	Source           string    `json:"source,omitempty"` // "managed" or "agy-db"

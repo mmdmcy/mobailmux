@@ -988,7 +988,7 @@ func TestIsAgySessionLockedAndPresenceAPI(t *testing.T) {
 func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 	checks := map[string][]string{
 		"static/sw.js": {
-			"mbx-web-shell-v30",
+			"mbx-web-shell-v31",
 			"/auth/",
 			"Response.error()",
 		},
@@ -2080,4 +2080,208 @@ func mustReadFile(t *testing.T, p string) string {
 		t.Fatal(err)
 	}
 	return string(b)
+}
+
+func TestModelNormalizationAndPatchPersistence(t *testing.T) {
+	// parseAgyModelsOutput handles real output, spinner prefixes, duplicates, flags, and empty input.
+	if got := parseAgyModelsOutput(""); len(got) != 0 {
+		t.Fatalf("empty input expected 0 models, got %+v", got)
+	}
+	raw := "\r⠋ Fetching available models...\r⠙ Fetching available models...\rgemini-4-neon-high            Gemini Neon (High)\n" +
+		"gemini-4-neon-xhigh           Gemini Neon (XHigh)\n" +
+		"gemini-helium-high\tGemini Helium (High)\n" +
+		"gemini-helium-high            Duplicate Ignored\n" +
+		"custom-model-only\n" +
+		"--bad-flag                    Should Skip\n" +
+		"gemini-pro-orchestrator-neon  Orchestrator (Neon)\n"
+	parsed := parseAgyModelsOutput(raw)
+	if len(parsed) != 5 {
+		t.Fatalf("expected 5 parsed models, got %d: %+v", len(parsed), parsed)
+	}
+	if got := normalizeModelLabel("gemini-4-neon-high", parsed); got != "Gemini Neon (High)" {
+		t.Fatalf("gemini-4-neon-high label=%q", got)
+	}
+	if got := normalizeModelLabel("gemini-4-neon-xhigh", parsed); got != "Gemini Neon (XHigh)" {
+		t.Fatalf("gemini-4-neon-xhigh label=%q", got)
+	}
+	if got := normalizeModelLabel("gemini-helium-high", parsed); got != "Gemini Helium (High)" {
+		t.Fatalf("gemini-helium-high label=%q", got)
+	}
+	if got := normalizeModelLabel("custom-model-only", parsed); got != "custom-model-only" {
+		t.Fatalf("custom-model-only label=%q", got)
+	}
+	if got := normalizeModelLabel("unknown-future-model", parsed); got != "unknown-future-model" {
+		t.Fatalf("unknown model fallback=%q", got)
+	}
+	if got := normalizeModelLabel("", parsed); got != "" {
+		t.Fatalf("empty model expected empty label, got %q", got)
+	}
+
+	// parseAgyLine extracts init.model from stream-json init event.
+	initEvs := parseAgyLine(`{"event":"init","conversation_id":"conv-1","init":{"model":"gemini-helium-low"}}`, false)
+	if len(initEvs) != 1 || initEvs[0].Type != "meta" || initEvs[0].ExternalID != "conv-1" || initEvs[0].Model != "gemini-helium-low" {
+		t.Fatalf("unexpected init events: %+v", initEvs)
+	}
+
+	// Transcript window exposes latest model even when trailing record is USER_INPUT or model sits before window.
+	agyBase := t.TempDir()
+	extID := "hist-model-1"
+	logDir := filepath.Join(agyBase, "brain", extID, ".system_generated", "logs")
+	if err := os.MkdirAll(logDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lines := []string{
+		`{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-27T10:00:00Z","content":"<USER_REQUEST>Hi</USER_REQUEST>"}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-27T10:00:01Z","model":"gemini-4-neon-high","content":"Hello"}`,
+		`{"step_index":2,"type":"USER_INPUT","created_at":"2026-12-27T10:00:02Z","content":"<USER_REQUEST>Follow up</USER_REQUEST>"}`,
+	}
+	if err := os.WriteFile(filepath.Join(logDir, "transcript.jsonl"), []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	win, err := readAgyTranscriptWindowFromBase(agyBase, extID, 1, false, 0)
+	if err != nil {
+		t.Fatalf("readAgyTranscriptWindowFromBase error: %v", err)
+	}
+	if win.Model != "gemini-4-neon-high" {
+		t.Fatalf("expected backfilled model gemini-4-neon-high, got %q", win.Model)
+	}
+
+	// Mock agy CLI that logs args and emits init.model.
+	argsLog := filepath.Join(t.TempDir(), "agy-args.log")
+	mockAgy := filepath.Join(t.TempDir(), "mock-agy")
+	script := `#!/bin/sh
+if [ "$1" = "models" ]; then
+  printf 'gemini-4-neon-high            Gemini Neon (High)\ngemini-helium-high            Gemini Helium (High)\ngemini-4-neon-xhigh           Gemini Neon (XHigh)\n'
+  exit 0
+fi
+printf '%s\n' "$*" >> "` + argsLog + `"
+printf '{"event":"init","conversation_id":"agy-conv-9","init":{"model":"gemini-helium-high"}}\n'
+printf '{"event":"step_update","step_update":{"conversation_id":"agy-conv-9","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"ok"}}\n'
+printf '{"event":"result","result":{"conversation_id":"agy-conv-9","status":"SUCCESS","response":"ok"}}\n'
+`
+	if err := os.WriteFile(mockAgy, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, ts, tok, rootDir, _ := newTestServer(t, mockAgy, "nonexistent-codex")
+	srv.agyBase = agyBase
+	srv.modelMu.Lock()
+	srv.agyModels = parsed
+	srv.agyModelsLoaded = true
+	srv.agyModelsAt = time.Now()
+	srv.modelMu.Unlock()
+
+	doReq := func(method, path string, payload map[string]any) *http.Response {
+		t.Helper()
+		var body io.Reader
+		if payload != nil {
+			b, _ := json.Marshal(payload)
+			body = bytes.NewReader(b)
+		}
+		req, _ := http.NewRequest(method, ts.URL+path, body)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		if payload != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+
+	// Imported agy-db GET returns normalized model_label.
+	gImp := doReq("GET", "/api/sessions/agy-"+extID, nil)
+	if gImp.StatusCode != http.StatusOK {
+		t.Fatalf("GET imported agy session got %d", gImp.StatusCode)
+	}
+	var impPayload struct {
+		Session Session `json:"session"`
+	}
+	_ = json.NewDecoder(gImp.Body).Decode(&impPayload)
+	gImp.Body.Close()
+	if impPayload.Session.Model != "gemini-4-neon-high" || impPayload.Session.ModelLabel != "Gemini Neon (High)" {
+		t.Fatalf("imported agy model mismatch: %+v", impPayload.Session)
+	}
+
+	// PATCH imported session promotes and persists chosen model.
+	pImp := doReq("PATCH", "/api/sessions/agy-"+extID, map[string]any{"model": "gemini-helium-high"})
+	if pImp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH imported session got %d", pImp.StatusCode)
+	}
+	var promoted Session
+	_ = json.NewDecoder(pImp.Body).Decode(&promoted)
+	pImp.Body.Close()
+	if promoted.Model != "gemini-helium-high" || promoted.ModelLabel != "Gemini Helium (High)" {
+		t.Fatalf("promoted session mismatch: %+v", promoted)
+	}
+
+	// PATCH rejects invalid agy model and effort.
+	badPatch1 := doReq("PATCH", "/api/sessions/"+promoted.ID, map[string]any{"model": "--evil"})
+	badPatch1.Body.Close()
+	if badPatch1.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid PATCH model got %d want 400", badPatch1.StatusCode)
+	}
+	badPatch2 := doReq("PATCH", "/api/sessions/"+promoted.ID, map[string]any{"effort": "high"})
+	badPatch2.Body.Close()
+	if badPatch2.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid PATCH effort got %d want 400", badPatch2.StatusCode)
+	}
+
+	// New agy session starts default, turn 1 learns init.model, turn 2 switches to gemini-4-neon-xhigh.
+	cRes := doReq("POST", "/api/sessions", map[string]any{"harness": "agy", "cwd": rootDir})
+	if cRes.StatusCode != http.StatusCreated {
+		t.Fatalf("create agy session got %d", cRes.StatusCode)
+	}
+	var agySess Session
+	_ = json.NewDecoder(cRes.Body).Decode(&agySess)
+	cRes.Body.Close()
+
+	s1 := doReq("POST", "/api/sessions/"+agySess.ID+"/send", map[string]any{"text": "first"})
+	if s1.StatusCode != http.StatusOK {
+		t.Fatalf("agy turn 1 got %d", s1.StatusCode)
+	}
+	_ = readSSEEvents(t, s1.Body)
+	s1.Body.Close()
+
+	s2 := doReq("POST", "/api/sessions/"+agySess.ID+"/send", map[string]any{"text": "second", "model": "gemini-4-neon-xhigh"})
+	if s2.StatusCode != http.StatusOK {
+		t.Fatalf("agy turn 2 got %d", s2.StatusCode)
+	}
+	_ = readSSEEvents(t, s2.Body)
+	s2.Body.Close()
+
+	argLines := strings.Split(strings.TrimSpace(mustReadFile(t, argsLog)), "\n")
+	if len(argLines) != 2 {
+		t.Fatalf("expected 2 agy invocations, got %d: %v", len(argLines), argLines)
+	}
+	if strings.Contains(argLines[0], "--model ") {
+		t.Fatalf("turn 1 default should omit --model, got %s", argLines[0])
+	}
+	if !strings.Contains(argLines[1], "--model gemini-4-neon-xhigh") || !strings.Contains(argLines[1], "--resume agy-conv-9") {
+		t.Fatalf("turn 2 missing --model or --resume: %s", argLines[1])
+	}
+
+	// Verify persisted selection on GET after turn 2.
+	gAfter := doReq("GET", "/api/sessions/"+agySess.ID, nil)
+	var afterPayload struct {
+		Session Session `json:"session"`
+	}
+	_ = json.NewDecoder(gAfter.Body).Decode(&afterPayload)
+	gAfter.Body.Close()
+	if afterPayload.Session.Model != "gemini-4-neon-xhigh" || afterPayload.Session.ModelLabel != "Gemini Neon (XHigh)" {
+		t.Fatalf("persisted agy session mismatch: %+v", afterPayload.Session)
+	}
+
+	// Explicit PATCH empty model resets agy session back to Default.
+	pReset := doReq("PATCH", "/api/sessions/"+agySess.ID, map[string]any{"model": ""})
+	if pReset.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH reset got %d", pReset.StatusCode)
+	}
+	var resetSess Session
+	_ = json.NewDecoder(pReset.Body).Decode(&resetSess)
+	pReset.Body.Close()
+	if resetSess.Model != "" || resetSess.ModelLabel != "" {
+		t.Fatalf("reset session expected empty model, got %+v", resetSess)
+	}
 }

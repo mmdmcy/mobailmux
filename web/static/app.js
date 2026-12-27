@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const CLIENT_SHELL_VERSION = "mbx-web-shell-v30";
+  const CLIENT_SHELL_VERSION = "mbx-web-shell-v31";
   const SHELL_RELOAD_GUARD_KEY = "mbx-web-reloaded-for";
   const REOPEN_SESSION_KEY = "mbx-web-reopen-session";
   const COLLAPSED_GROUPS_KEY = "mbx-web-collapsed-groups";
@@ -207,6 +207,10 @@
     recoveryTriggerNow: null,
     dismissedTerminalNotices: new Set(),
     dismissedContextNotices: new Map(),
+    lastTurnModel: "",
+    lastTurnEffort: "",
+    modelSwitchHintDismissed: false,
+    modelPatchSeq: 0,
     selectedHarness: "agy",
     selectedEffort: "medium",
     filter: "",
@@ -269,6 +273,8 @@
     btnSubtitleSubagents: document.getElementById("btn-subtitle-subagents"),
     chatTerminalBadge: document.getElementById("chat-terminal-badge"),
     chatBadge: document.getElementById("chat-badge"),
+    chatModelSelect: document.getElementById("chat-model-select"),
+    chatModelLabel: document.getElementById("chat-model-label"),
     btnCall: document.getElementById("btn-call"),
     btnDeleteSession: document.getElementById("btn-delete-session"),
     messagesWrap: document.getElementById("messages-wrap"),
@@ -295,6 +301,9 @@
     contextNoticeText: document.getElementById("context-notice-text"),
     btnContextNew: document.getElementById("btn-context-new"),
     btnDismissContextNotice: document.getElementById("btn-dismiss-context-notice"),
+    modelSwitchHint: document.getElementById("model-switch-hint"),
+    modelSwitchHintText: document.getElementById("model-switch-hint-text"),
+    btnDismissModelHint: document.getElementById("btn-dismiss-model-hint"),
     attachmentStrip: document.getElementById("attachment-strip"),
     codexControls: document.getElementById("codex-controls"),
     codexModelGroup: document.getElementById("codex-model-group"),
@@ -1898,6 +1907,190 @@
     return (state.meta.harnesses || []).find((x) => x.id === id) || null;
   }
 
+  function formatModelLabel(harness, rawModel, fallbackLabel = "") {
+    const raw = String(rawModel || "").trim();
+    if (!raw) return fallbackLabel || "Default";
+    const h = getHarnessMeta(harness);
+    const models = (h && Array.isArray(h.models)) ? h.models : [];
+    const lower = raw.toLowerCase();
+    for (const m of models) {
+      if (!m) continue;
+      if (String(m.id || "").toLowerCase() === lower || String(m.label || "").toLowerCase() === lower) {
+        return m.label || m.id || raw;
+      }
+    }
+    if (fallbackLabel && String(fallbackLabel).trim()) return String(fallbackLabel).trim();
+    return raw;
+  }
+
+  function formatEffortLabel(harness, rawEffort) {
+    const raw = String(rawEffort || "").trim();
+    if (!raw) return "";
+    const h = getHarnessMeta(harness);
+    const efforts = (h && Array.isArray(h.efforts)) ? h.efforts : [];
+    const lower = raw.toLowerCase();
+    for (const e of efforts) {
+      if (e && String(e.id || "").toLowerCase() === lower) {
+        return e.label || e.id || raw;
+      }
+    }
+    return raw.charAt(0).toUpperCase() + raw.slice(1);
+  }
+
+  function latestContextTokens(messages, harness) {
+    if (!Array.isArray(messages) || messages.length === 0) return 0;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (!m || m.role !== "assistant" || !m.usage) continue;
+      const t = computeContextTokens(m.usage, harness || "");
+      if (t > 0) return t;
+    }
+    return 0;
+  }
+
+  function syncModelSwitchBaseline(session) {
+    state.lastTurnModel = session && session.model ? String(session.model) : "";
+    state.lastTurnEffort = session && session.effort ? String(session.effort) : "";
+    state.modelSwitchHintDismissed = false;
+  }
+
+  function renderModelSwitchHint() {
+    if (!el.modelSwitchHint) return;
+    const s = state.activeSession;
+    if (!s || state.modelSwitchHintDismissed) {
+      el.modelSwitchHint.hidden = true;
+      return;
+    }
+    const ctxTokens = latestContextTokens(state.messages, s.harness);
+    const curModel = String(s.model || "");
+    const curEffort = String(s.effort || "");
+    const changed = curModel !== state.lastTurnModel || (s.harness === "codex" && curEffort !== state.lastTurnEffort);
+    const show = ctxTokens >= 100000 && changed;
+    el.modelSwitchHint.hidden = !show;
+  }
+
+  async function persistSessionModelSelection(sessionId, patch) {
+    if (!sessionId || !patch || typeof patch !== "object") return;
+    const seq = ++state.modelPatchSeq;
+    const myToken = state.viewToken;
+    try {
+      const res = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        if (myToken === state.viewToken && seq === state.modelPatchSeq) {
+          setStatus(errData.error || "Could not save model choice.", true);
+        }
+        return;
+      }
+      const updated = await res.json().catch(() => null);
+      if (!updated || seq !== state.modelPatchSeq) return;
+      if (updated.id && updated.id !== sessionId) {
+        migrateDraft(sessionId, updated.id);
+      }
+      if (myToken === state.viewToken && (state.activeId === sessionId || state.activeId === updated.id)) {
+        state.activeId = updated.id || state.activeId;
+        state.activeSession = {
+          ...(state.activeSession || {}),
+          ...updated,
+        };
+        patchSessionInList(sessionId, state.activeSession);
+        renderHeader();
+      } else {
+        patchSessionInList(sessionId, updated);
+      }
+    } catch (err) {
+      if (myToken === state.viewToken && seq === state.modelPatchSeq && err && err.message !== "Authentication required") {
+        setStatus(formatFetchError(err, "Could not save model choice."), true);
+      }
+    }
+  }
+
+  function handleModelOrEffortChange(nextModel, nextEffort) {
+    const s = state.activeSession;
+    if (!s) return;
+    const patch = {};
+    if (nextModel !== undefined) {
+      const val = String(nextModel || "").trim();
+      if (val !== String(s.model || "")) {
+        s.model = val;
+        s.model_label = val ? formatModelLabel(s.harness, val) : "";
+        state.modelSwitchHintDismissed = false;
+      }
+      patch.model = val;
+    }
+    if (s.harness === "codex" && nextEffort !== undefined) {
+      const val = String(nextEffort || "").trim();
+      if (val !== String(s.effort || "")) {
+        s.effort = val;
+        state.modelSwitchHintDismissed = false;
+      }
+      patch.effort = val;
+    }
+    renderHeader();
+    persistSessionModelSelection(s.id, patch);
+  }
+
+  function renderChatModelControls() {
+    const s = state.activeSession;
+    if (!el.chatModelSelect || !el.chatModelLabel) return;
+    if (!s) {
+      el.chatModelSelect.hidden = true;
+      el.chatModelSelect.textContent = "";
+      el.chatModelLabel.hidden = true;
+      el.chatModelLabel.textContent = "";
+      return;
+    }
+    if (s.harness === "codex") {
+      el.chatModelSelect.hidden = true;
+      const mLabel = formatModelLabel("codex", s.model || "gpt-6-luna", s.model_label);
+      const eLabel = formatEffortLabel("codex", s.effort || "medium");
+      const text = eLabel ? `${mLabel} · ${eLabel}` : mLabel;
+      el.chatModelLabel.textContent = text;
+      el.chatModelLabel.title = text;
+      el.chatModelLabel.hidden = false;
+      return;
+    }
+
+    el.chatModelLabel.hidden = true;
+    const h = getHarnessMeta("agy");
+    const rawModels = (h && Array.isArray(h.models)) ? h.models : [];
+    const curModel = String(s.model || "").trim();
+    const curLabel = curModel ? formatModelLabel("agy", curModel, s.model_label) : "Default";
+    const opts = [];
+    const seen = new Set();
+    for (const m of rawModels) {
+      if (!m) continue;
+      const id = String(m.id || "").trim();
+      const label = String(m.label || id || "Default").trim();
+      if (seen.has(id)) continue;
+      seen.add(id);
+      opts.push({ id, label });
+    }
+    if (curModel && !seen.has(curModel)) {
+      opts.unshift({ id: curModel, label: curLabel });
+      seen.add(curModel);
+    }
+    if (opts.length === 0) {
+      opts.push({ id: "", label: "Default" });
+    }
+
+    el.chatModelSelect.textContent = "";
+    for (const opt of opts) {
+      const o = document.createElement("option");
+      o.value = opt.id;
+      o.textContent = opt.label;
+      o.selected = opt.id === curModel;
+      el.chatModelSelect.appendChild(o);
+    }
+    el.chatModelSelect.value = curModel;
+    el.chatModelSelect.title = `Model: ${curLabel}`;
+    el.chatModelSelect.hidden = false;
+  }
+
   function renderCodexControls() {
     const s = state.activeSession;
     const h = getHarnessMeta("codex");
@@ -1930,9 +2123,7 @@
       btn.textContent = m.label || m.id;
       btn.addEventListener("click", () => {
         if (!state.activeSession || state.activeSession.harness !== "codex") return;
-        state.activeSession.model = m.id;
-        renderHeader();
-        renderCodexControls();
+        handleModelOrEffortChange(m.id, state.activeSession.effort || curEffort);
       });
       el.codexModelGroup.appendChild(btn);
     }
@@ -1949,9 +2140,7 @@
       btn.textContent = ef.label || ef.id;
       btn.addEventListener("click", () => {
         if (!state.activeSession || state.activeSession.harness !== "codex") return;
-        state.activeSession.effort = ef.id;
-        renderHeader();
-        renderCodexControls();
+        handleModelOrEffortChange(state.activeSession.model || curModel, ef.id);
       });
       el.codexEffortGroup.appendChild(btn);
     }
@@ -1968,16 +2157,16 @@
       el.chatTerminalBadge.hidden = true;
       el.chatBadge.hidden = true;
       el.btnDeleteSession.hidden = true;
+      renderChatModelControls();
       renderTerminalNotice();
       renderContextNotice();
+      renderModelSwitchHint();
       renderCodexControls();
       return;
     }
     el.chatTitle.textContent = s.title || "Untitled session";
     const subParts = [];
     if (s.cwd) subParts.push(basename(s.cwd));
-    if (s.model) subParts.push(s.model);
-    if (s.effort) subParts.push(s.effort);
     if (s.source === "agy-db") subParts.push("imported");
     el.chatSubtitle.textContent = subParts.join("  ");
     if (el.chatSubtitleRow) el.chatSubtitleRow.hidden = false;
@@ -1986,8 +2175,10 @@
     el.chatBadge.className = "harness-pill " + s.harness;
     el.chatBadge.hidden = false;
     el.btnDeleteSession.hidden = s.source !== "managed";
+    renderChatModelControls();
     renderTerminalNotice();
     renderContextNotice();
+    renderModelSwitchHint();
     renderCodexControls();
   }
 
@@ -3185,6 +3376,7 @@
       renderVersionInfo();
       const avail = (state.meta.harnesses || []).find((h) => h.available);
       if (avail) state.selectedHarness = avail.id;
+      if (state.activeSession) renderHeader();
       return true;
     }
     return false;
@@ -3341,6 +3533,7 @@
     state.subagentsExpanded = false;
     state.subagents = [];
     state.queuedMessages = [];
+    syncModelSwitchBaseline(state.activeSession);
     setStreaming(false);
     setStatus("");
     if (!opts.skipRestoreDraft) {
@@ -3428,6 +3621,9 @@
       state.activeId = data.session.id;
       state.activeSession = data.session;
       state.activeSession.active = Boolean(data.active);
+      if (!keepScroll) {
+        syncModelSwitchBaseline(state.activeSession);
+      }
       state.totalMessages = typeof data.total_messages === "number" ? data.total_messages : (data.messages || []).length;
       state.hasMoreMessages = Boolean(data.has_more);
       state.nextBefore = typeof data.next_before === "number" ? data.next_before : 0;
@@ -4129,9 +4325,9 @@
       text,
       image_ids: images.map((i) => i.id),
     };
-    if (state.activeSession.harness === "codex") {
-      if (state.activeSession.model) payload.model = state.activeSession.model;
-      if (state.activeSession.effort) payload.effort = state.activeSession.effort;
+    if (state.activeSession.model) payload.model = state.activeSession.model;
+    if (state.activeSession.harness === "codex" && state.activeSession.effort) {
+      payload.effort = state.activeSession.effort;
     }
 
     try {
@@ -4416,9 +4612,9 @@
         text,
         image_ids: images.map((i) => i.id),
       };
-      if (activeSess && activeSess.harness === "codex") {
-        if (activeSess.model) sendPayload.model = activeSess.model;
-        if (activeSess.effort) sendPayload.effort = activeSess.effort;
+      if (activeSess && activeSess.model) sendPayload.model = activeSess.model;
+      if (activeSess && activeSess.harness === "codex" && activeSess.effort) {
+        sendPayload.effort = activeSess.effort;
       }
       const res = await apiFetch(`/api/sessions/${encodeURIComponent(targetId)}/send`, {
         method: "POST",
@@ -4509,8 +4705,12 @@
             if (state.activeSession) {
               if (ev.external_id) state.activeSession.external_id = ev.external_id;
               if (ev.title) state.activeSession.title = ev.title;
-              if (ev.model) state.activeSession.model = ev.model;
+              if (ev.model) {
+                state.activeSession.model = ev.model;
+                state.activeSession.model_label = ev.model_label || formatModelLabel(state.activeSession.harness, ev.model);
+              }
               if (ev.effort) state.activeSession.effort = ev.effort;
+              syncModelSwitchBaseline(state.activeSession);
               patchSessionInList(targetId, {
                 ...state.activeSession,
                 id: ev.session_id || state.activeSession.id,
@@ -5517,6 +5717,18 @@
       renderContextNotice();
     });
   }
+  if (el.btnDismissModelHint) {
+    el.btnDismissModelHint.addEventListener("click", () => {
+      state.modelSwitchHintDismissed = true;
+      renderModelSwitchHint();
+    });
+  }
+  if (el.chatModelSelect) {
+    el.chatModelSelect.addEventListener("change", () => {
+      if (!state.activeSession || state.activeSession.harness !== "agy") return;
+      handleModelOrEffortChange(el.chatModelSelect.value || "");
+    });
+  }
 
   el.btnMic.addEventListener("click", toggleDictation);
   el.btnCall.addEventListener("click", () => {
@@ -5942,6 +6154,8 @@
     groupDisplayItems,
     computeContextTokens,
     buildContextNotice,
+    formatModelLabel,
+    latestContextTokens,
   });
 
   applyDisplayPrefs();
