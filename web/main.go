@@ -562,13 +562,49 @@ func parseMessageWindowQuery(r *http.Request) (limit int, hasBefore bool, before
 	return limit, hasBefore, before, nil
 }
 
-func (s *server) loadSessionWindow(sess *Session, limit int, hasBefore bool, before int) (messageWindow, error) {
+// trimInProgressAgyTail strips trailing non-user transcript entries written
+// during an active mbx-web run (at or after activeRun.StartedAt) so polling
+// GET /api/sessions/{id} does not duplicate the in-progress active_run bubble.
+func trimInProgressAgyTail(win messageWindow, activeRun *ActiveRunSnapshot) messageWindow {
+	if activeRun == nil || activeRun.StartedAt.IsZero() || len(win.Messages) == 0 {
+		return win
+	}
+	cutoff := activeRun.StartedAt.Add(-2 * time.Second)
+	end := len(win.Messages)
+	for end > 0 {
+		m := win.Messages[end-1]
+		if m.Role == "user" {
+			break
+		}
+		if !m.CreatedAt.IsZero() && m.CreatedAt.Before(cutoff) {
+			break
+		}
+		end--
+	}
+	if end == len(win.Messages) {
+		return win
+	}
+	trimmed := len(win.Messages) - end
+	win.Messages = win.Messages[:end]
+	if win.Total >= trimmed {
+		win.Total -= trimmed
+	}
+	if win.End >= trimmed {
+		win.End -= trimmed
+	}
+	return win
+}
+
+func (s *server) loadSessionWindow(sess *Session, limit int, hasBefore bool, before int, activeRun *ActiveRunSnapshot) (messageWindow, error) {
 	localWin, err := s.sessions.readHistoryWindow(sess.ID, limit, hasBefore, before)
 	if err != nil {
 		return messageWindow{}, err
 	}
 	if sess.Harness == "agy" && sess.ExternalID != "" {
 		if agyWin, agyErr := readAgyTranscriptWindowFromBase(s.agyBaseDir(), sess.ExternalID, limit, hasBefore, before); agyErr == nil && agyWin.Total > localWin.Total {
+			if !hasBefore && activeRun != nil {
+				agyWin = trimInProgressAgyTail(agyWin, activeRun)
+			}
 			return agyWin, nil
 		}
 	}
@@ -667,7 +703,7 @@ func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		s.enrichManagedAgyTitle(sess, s.agyServiceTitles(r.Context()))
 		subagents := s.listSessionSubagents(r.Context(), sess, activeRun, pres)
 		sess.RunningSubagents = countRunningSubagents(subagents)
-		win, err := s.loadSessionWindow(sess, limit, hasBefore, before)
+		win, err := s.loadSessionWindow(sess, limit, hasBefore, before, activeRun)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to read history"})
 			return
@@ -689,7 +725,7 @@ func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 			s.enrichManagedAgyTitle(existing, svcTitles)
 			subagents := s.listSessionSubagents(r.Context(), existing, activeRun, pres)
 			existing.RunningSubagents = countRunningSubagents(subagents)
-			win, err := s.loadSessionWindow(existing, limit, hasBefore, before)
+			win, err := s.loadSessionWindow(existing, limit, hasBefore, before, activeRun)
 			if err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to read history"})
 				return
@@ -919,6 +955,7 @@ func (s *server) runSessionTurnAsync(runCtx context.Context, cancelRun context.C
 			doneEv       *StreamEvent
 			subPollStop  = make(chan struct{})
 			subPollDone  = make(chan struct{})
+			subPollWake  = make(chan struct{}, 1)
 		)
 
 		if sess.Harness == "agy" {
@@ -948,6 +985,8 @@ func (s *server) runSessionTurnAsync(runCtx context.Context, cancelRun context.C
 						return
 					case <-runCtx.Done():
 						return
+					case <-subPollWake:
+						pollOnce()
 					case <-ticker.C:
 						pollOnce()
 					}
@@ -975,6 +1014,13 @@ func (s *server) runSessionTurnAsync(runCtx context.Context, cancelRun context.C
 				}
 			case "delta", "thinking", "tool", "usage":
 				run.recordEvent(ev)
+				if sess.Harness == "agy" && ev.Type == "tool" && ev.Tool != nil &&
+					strings.Contains(strings.ToLower(ev.Tool.Name), "subagent") {
+					select {
+					case subPollWake <- struct{}{}:
+					default:
+					}
+				}
 			case "error":
 				lastErr = ev.Error
 			case "done":

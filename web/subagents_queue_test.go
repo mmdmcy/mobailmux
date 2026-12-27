@@ -497,3 +497,66 @@ func TestStaticAssetsIncludeSubagentsQueueAndDrafts(t *testing.T) {
 		}
 	}
 }
+
+func TestParseAgyLineToolErrorObjectAndSubagentInfo(t *testing.T) {
+	// Real agy stream-json emits tool_info.error as an object {type, message}.
+	errLine := `{"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":5,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"rm -rf /nope"},"error":{"type":"PERMISSION_DENIED","message":"blocked by policy"}}}}`
+	evs := parseAgyLine(errLine, false)
+	var toolEv *ToolEntry
+	for _, ev := range evs {
+		if ev.Type == "tool" && ev.Tool != nil {
+			toolEv = ev.Tool
+		}
+	}
+	if toolEv == nil {
+		t.Fatalf("expected tool event from object tool_info.error, got %+v", evs)
+	}
+	if toolEv.Status != "error" || !strings.Contains(toolEv.Output, "PERMISSION_DENIED: blocked by policy") {
+		t.Fatalf("unexpected tool error entry: %+v", toolEv)
+	}
+
+	// Real agy stream-json emits subagent_info.subagents on subagent-spawning steps.
+	subLine := `{"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":6,"state":"DONE","step_type":"tool","tool_name":"invoke_subagent","subagent_info":{"subagents":[{"type_name":"research","role":"Codebase Auditor","conversation_id":"sub-aaa-111","log_uri":"file:///tmp/a"},{"type_name":"self","role":"UI Tester","conversation_id":"sub-bbb-222","log_uri":"file:///tmp/b"}]}}}`
+	subEvs := parseAgyLine(subLine, false)
+	var subTool *ToolEntry
+	for _, ev := range subEvs {
+		if ev.Type == "tool" && ev.Tool != nil {
+			subTool = ev.Tool
+		}
+	}
+	if subTool == nil {
+		t.Fatalf("expected tool event from subagent_info, got %+v", subEvs)
+	}
+	launches := extractSubagentLaunchesFromTools([]ToolEntry{*subTool}, time.Now().UTC())
+	if len(launches) != 2 {
+		t.Fatalf("expected 2 extracted subagent launches, got %d (%+v)", len(launches), launches)
+	}
+	if launches[0].ID != "sub-aaa-111" || launches[0].Role != "Codebase Auditor" || launches[0].TypeName != "research" {
+		t.Fatalf("unexpected launch[0]: %+v", launches[0])
+	}
+	if launches[1].ID != "sub-bbb-222" || launches[1].Role != "UI Tester" || launches[1].TypeName != "self" {
+		t.Fatalf("unexpected launch[1]: %+v", launches[1])
+	}
+}
+
+func TestTrimInProgressAgyTailPreventsActiveDuplicates(t *testing.T) {
+	now := time.Now().UTC()
+	win := messageWindow{
+		Total: 5,
+		End:   5,
+		Messages: []Message{
+			{ID: "step-0", Role: "user", Text: "Old prompt", CreatedAt: now.Add(-5 * time.Minute)},
+			{ID: "step-1", Role: "assistant", Text: "Old reply", CreatedAt: now.Add(-4 * time.Minute)},
+			{ID: "step-2", Role: "user", Text: "Current prompt", CreatedAt: now.Add(-1 * time.Second)},
+			{ID: "step-3", Role: "assistant", Thinking: "Live step 1", CreatedAt: now},
+			{ID: "step-4", Role: "assistant", Thinking: "Live step 2", CreatedAt: now.Add(500 * time.Millisecond)},
+		},
+	}
+	trimmed := trimInProgressAgyTail(win, &ActiveRunSnapshot{StartedAt: now})
+	if len(trimmed.Messages) != 3 || trimmed.Total != 3 || trimmed.End != 3 {
+		t.Fatalf("expected 3 messages after trimming live tail, got len=%d total=%d end=%d", len(trimmed.Messages), trimmed.Total, trimmed.End)
+	}
+	if trimmed.Messages[2].Role != "user" || trimmed.Messages[2].Text != "Current prompt" {
+		t.Fatalf("expected last message to be active turn user input, got %+v", trimmed.Messages[2])
+	}
+}

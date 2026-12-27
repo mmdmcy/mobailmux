@@ -58,7 +58,7 @@ When all instances share an optional OpenID Connect (OIDC) provider, signing in 
 
 ### Sessions, subagents, and follow-up queueing
 
-- **Antigravity subagents**: `mbx-web` reads child subagent metadata from `conversation_summaries.db`, parent/child transcripts, and active tool runs, streams live `subagents` SSE events during active turns, and displays running/completed subagent status, elapsed duration, current activity, and expandable task/tool details in the chat panel alongside sidebar badges.
+- **Antigravity subagents**: `mbx-web` reads child subagent metadata from `step_update.subagent_info` (stream-json), `conversation_summaries.db`, parent/child transcripts, and active tool runs, streams live `subagents` SSE events during active turns, deduplicates in-progress transcript tail steps against `active_run` while polling, and displays running/completed subagent status, elapsed duration, current activity, and expandable task/tool details in the chat panel alongside sidebar badges.
 - **Follow-up message queue**: sending a message while a turn is active queues it server-side (`POST /api/sessions/{id}/queue`, `DELETE /api/sessions/{id}/queue/{qid}`, `POST /api/sessions/{id}/queue/drain`, up to 20 per session). Queued messages auto-drain in FIFO order on normal completion and pause when a turn is explicitly stopped.
 - **Per-session drafts and isolation**: composer text and pending image attachments are stored per session (text persisted in `localStorage`, cleared on delete or sign-out). Switching sessions detaches the browser SSE reader without stopping the server-side turn and clears the previous view immediately while the selected session loads.
 

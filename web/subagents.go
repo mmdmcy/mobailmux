@@ -138,19 +138,41 @@ func extractSubagentLaunchesFromTools(tools []ToolEntry, fallbackStart time.Time
 		if !strings.Contains(name, "invoke_subagent") {
 			continue
 		}
-		childID := extractSubagentConvID(t.Output)
-		if childID == "" {
+		role, typeName, model, prompt := parseInvokeSubagentArgs(t.Input)
+		// Output may contain one or multiple JSON objects with conversationId (from subagent_info or tool output).
+		matches := subagentConvIDRe.FindAllStringSubmatch(t.Output, -1)
+		if len(matches) == 0 {
 			continue
 		}
-		role, typeName, model, prompt := parseInvokeSubagentArgs(t.Input)
-		out = append(out, parentSubagentLaunch{
-			ID:        childID,
-			Role:      role,
-			TypeName:  typeName,
-			Model:     model,
-			Prompt:    truncateRaw(prompt, 400),
-			StartedAt: fallbackStart,
-		})
+		lines := strings.Split(t.Output, "\n")
+		for idx, m := range matches {
+			if len(m) != 2 || !safeIDRe.MatchString(m[1]) {
+				continue
+			}
+			cRole, cType := role, typeName
+			if idx < len(lines) {
+				var per struct {
+					Role     string `json:"role"`
+					TypeName string `json:"type_name"`
+				}
+				if json.Unmarshal([]byte(strings.TrimSpace(lines[idx])), &per) == nil {
+					if per.Role != "" {
+						cRole = per.Role
+					}
+					if per.TypeName != "" {
+						cType = per.TypeName
+					}
+				}
+			}
+			out = append(out, parentSubagentLaunch{
+				ID:        m[1],
+				Role:      cRole,
+				TypeName:  cType,
+				Model:     model,
+				Prompt:    truncateRaw(prompt, 400),
+				StartedAt: fallbackStart,
+			})
+		}
 	}
 	return out
 }

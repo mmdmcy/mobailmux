@@ -752,12 +752,45 @@ func executeTurn(ctx context.Context, run *ActiveRun, req RunRequest, onEvent fu
 	onEvent(StreamEvent{Type: "done"})
 }
 
+func parseAgyErrorField(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err == nil {
+		return strings.TrimSpace(s)
+	}
+	var obj struct {
+		Type    string `json:"type"`
+		Message string `json:"message"`
+		Error   string `json:"error"`
+	}
+	if err := json.Unmarshal(trimmed, &obj); err == nil {
+		msg := strings.TrimSpace(obj.Message)
+		if msg == "" {
+			msg = strings.TrimSpace(obj.Error)
+		}
+		typ := strings.TrimSpace(obj.Type)
+		if typ != "" && msg != "" {
+			return typ + ": " + msg
+		}
+		if msg != "" {
+			return msg
+		}
+		if typ != "" {
+			return typ
+		}
+	}
+	return strings.TrimSpace(string(trimmed))
+}
+
 // parseAgyLine parses verified `agy --output-format stream-json` NDJSON lines.
 func parseAgyLine(line string, sawDelta bool) []StreamEvent {
 	var env struct {
-		Event          string `json:"event"`
-		ConversationID string `json:"conversation_id"`
-		Error          string `json:"error"`
+		Event          string          `json:"event"`
+		ConversationID string          `json:"conversation_id"`
+		Error          json.RawMessage `json:"error"`
 		StepUpdate     struct {
 			ConversationID string          `json:"conversation_id"`
 			StepIndex      int             `json:"step_index"`
@@ -772,21 +805,30 @@ func parseAgyLine(line string, sawDelta bool) []StreamEvent {
 			Input          json.RawMessage `json:"input"`
 			Output         json.RawMessage `json:"output"`
 			Result         json.RawMessage `json:"result"`
-			Error          string          `json:"error"`
+			Error          json.RawMessage `json:"error"`
 			ToolInfo       *struct {
 				Name       string          `json:"name"`
 				Parameters json.RawMessage `json:"parameters"`
 				Output     json.RawMessage `json:"output"`
-				Error      string          `json:"error"`
+				Error      json.RawMessage `json:"error"`
 			} `json:"tool_info"`
+			SubagentInfo *struct {
+				Subagents []struct {
+					TypeName       string   `json:"type_name"`
+					Role           string   `json:"role"`
+					ConversationID string   `json:"conversation_id"`
+					LogURI         string   `json:"log_uri"`
+					WorkspaceURIs  []string `json:"workspace_uris"`
+				} `json:"subagents"`
+			} `json:"subagent_info"`
 			Usage *agyUsage `json:"usage"`
 		} `json:"step_update"`
 		Result struct {
-			ConversationID string    `json:"conversation_id"`
-			Status         string    `json:"status"`
-			Response       string    `json:"response"`
-			Error          string    `json:"error"`
-			Usage          *agyUsage `json:"usage"`
+			ConversationID string          `json:"conversation_id"`
+			Status         string          `json:"status"`
+			Response       string          `json:"response"`
+			Error          json.RawMessage `json:"error"`
+			Usage          *agyUsage       `json:"usage"`
 		} `json:"result"`
 	}
 	if err := json.Unmarshal([]byte(line), &env); err != nil {
@@ -818,7 +860,11 @@ func parseAgyLine(line string, sawDelta bool) []StreamEvent {
 		if toolName == "" && su.ToolInfo != nil {
 			toolName = su.ToolInfo.Name
 		}
-		isToolStep := toolName != "" || su.ToolInfo != nil || strings.Contains(su.StepType, "tool")
+		if toolName == "" && su.SubagentInfo != nil && len(su.SubagentInfo.Subagents) > 0 {
+			toolName = "invoke_subagent"
+		}
+		isToolStep := toolName != "" || su.ToolInfo != nil || (su.SubagentInfo != nil && len(su.SubagentInfo.Subagents) > 0) || strings.Contains(su.StepType, "tool")
+		suErr := parseAgyErrorField(su.Error)
 		if isToolStep {
 			if toolName == "" {
 				toolName = su.StepType
@@ -837,9 +883,53 @@ func parseAgyLine(line string, sawDelta bool) []StreamEvent {
 			if outStr == "" && su.ToolInfo != nil {
 				outStr = rawOrString(su.ToolInfo.Output)
 			}
-			toolErr := su.Error
+			// Antigravity headless stream-json emits subagent_info.subagents instead of tool_info
+			// on subagent-spawning steps. Synthesize structured Input/Output so both the tool card
+			// and live subagent discovery pick up role, type_name, and conversation_id immediately.
+			if su.SubagentInfo != nil && len(su.SubagentInfo.Subagents) > 0 {
+				first := su.SubagentInfo.Subagents[0]
+				if inStr == "" {
+					meta := map[string]string{}
+					if first.Role != "" {
+						meta["Role"] = first.Role
+					}
+					if first.TypeName != "" {
+						meta["TypeName"] = first.TypeName
+					}
+					if len(su.SubagentInfo.Subagents) > 1 {
+						roles := make([]string, 0, len(su.SubagentInfo.Subagents))
+						for _, sa := range su.SubagentInfo.Subagents {
+							lbl := strings.TrimSpace(sa.Role)
+							if lbl == "" {
+								lbl = strings.TrimSpace(sa.TypeName)
+							}
+							if lbl != "" {
+								roles = append(roles, lbl)
+							}
+						}
+						if len(roles) > 0 {
+							meta["summary"] = strings.Join(roles, ", ")
+						}
+					}
+					if b, err := json.Marshal(meta); err == nil && len(meta) > 0 {
+						inStr = string(b)
+					}
+				}
+				if outStr == "" {
+					var parts []string
+					for _, sa := range su.SubagentInfo.Subagents {
+						if sa.ConversationID != "" {
+							parts = append(parts, fmt.Sprintf(`{"conversationId":%q,"role":%q,"type_name":%q}`, sa.ConversationID, sa.Role, sa.TypeName))
+						}
+					}
+					if len(parts) > 0 {
+						outStr = strings.Join(parts, "\n")
+					}
+				}
+			}
+			toolErr := suErr
 			if toolErr == "" && su.ToolInfo != nil {
-				toolErr = su.ToolInfo.Error
+				toolErr = parseAgyErrorField(su.ToolInfo.Error)
 			}
 			status := strings.ToLower(su.State)
 			if toolErr != "" {
@@ -860,8 +950,8 @@ func parseAgyLine(line string, sawDelta bool) []StreamEvent {
 					Output: truncateRaw(outStr, 800),
 				},
 			})
-		} else if su.Error != "" {
-			out = append(out, StreamEvent{Type: "error", Error: su.Error})
+		} else if suErr != "" {
+			out = append(out, StreamEvent{Type: "error", Error: suErr})
 		}
 		if su.Usage != nil {
 			out = append(out, StreamEvent{Type: "usage", Usage: su.Usage.toUsage()})
@@ -878,14 +968,14 @@ func parseAgyLine(line string, sawDelta bool) []StreamEvent {
 			out = append(out, StreamEvent{Type: "usage", Usage: res.Usage.toUsage()})
 		}
 		if res.Status != "" && !strings.EqualFold(res.Status, "SUCCESS") {
-			msg := res.Error
+			msg := parseAgyErrorField(res.Error)
 			if msg == "" {
 				msg = "agy ended with status " + res.Status
 			}
 			out = append(out, StreamEvent{Type: "error", Error: msg})
 		}
 	case "error":
-		msg := env.Error
+		msg := parseAgyErrorField(env.Error)
 		if msg == "" {
 			msg = "agy returned an error"
 		}
