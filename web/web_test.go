@@ -988,7 +988,7 @@ func TestIsAgySessionLockedAndPresenceAPI(t *testing.T) {
 func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 	checks := map[string][]string{
 		"static/sw.js": {
-			"mbx-web-shell-v23",
+			"mbx-web-shell-v24",
 			"/auth/",
 			"Response.error()",
 		},
@@ -1010,6 +1010,7 @@ func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 			".terminal-pill",
 			".codex-controls",
 			".load-earlier-btn",
+			".messages-stage",
 		},
 		"static/index.html": {
 			"id=\"btn-mic\"",
@@ -1076,6 +1077,9 @@ func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 	}
 	if strings.Contains(string(cssRaw), "#header-device-select {\n    display: none") {
 		t.Errorf("static/style.css must not hide #header-device-select on small viewports")
+	}
+	if strings.Contains(string(cssRaw), ".latest-pill {\n  position: sticky;") {
+		t.Errorf("static/style.css .latest-pill must be position: absolute outside scroll flow to prevent scroll oscillation")
 	}
 }
 

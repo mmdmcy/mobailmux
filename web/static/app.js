@@ -1154,6 +1154,7 @@
   // --- Scrollback control (never yank user when scrolled up) ---
   let suppressScrollTrack = false;
   let lastObservedScrollTop = 0;
+  let lastObservedScrollHeight = 0;
 
   function isNearBottom(threshold = 48) {
     const w = el.messagesWrap;
@@ -1168,10 +1169,12 @@
     const w = el.messagesWrap;
     suppressScrollTrack = true;
     w.scrollTop = top;
-    lastObservedScrollTop = w.scrollTop;
+    lastObservedScrollTop = Math.min(Math.max(0, w.scrollTop), Math.max(0, w.scrollHeight - w.clientHeight));
+    lastObservedScrollHeight = w.scrollHeight;
     requestAnimationFrame(() => {
       suppressScrollTrack = false;
-      lastObservedScrollTop = w.scrollTop;
+      lastObservedScrollTop = Math.min(Math.max(0, w.scrollTop), Math.max(0, w.scrollHeight - w.clientHeight));
+      lastObservedScrollHeight = w.scrollHeight;
     });
   }
 
@@ -1187,11 +1190,13 @@
       } else {
         w.scrollTop = prevTop;
       }
-      lastObservedScrollTop = w.scrollTop;
+      lastObservedScrollTop = Math.min(Math.max(0, w.scrollTop), Math.max(0, w.scrollHeight - w.clientHeight));
+      lastObservedScrollHeight = w.scrollHeight;
     } finally {
       requestAnimationFrame(() => {
         suppressScrollTrack = false;
-        lastObservedScrollTop = w.scrollTop;
+        lastObservedScrollTop = Math.min(Math.max(0, w.scrollTop), Math.max(0, w.scrollHeight - w.clientHeight));
+        lastObservedScrollHeight = w.scrollHeight;
       });
     }
     updateLatestPill();
@@ -1209,14 +1214,18 @@
 
   el.messagesWrap.addEventListener("scroll", () => {
     if (suppressScrollTrack) return;
-    const curTop = el.messagesWrap.scrollTop;
-    if (curTop < lastObservedScrollTop - 2) {
-      // Any upward user scroll immediately pauses auto-follow so streaming never yanks back.
-      state.followBottom = false;
-    } else if (isNearBottom(24)) {
+    const w = el.messagesWrap;
+    const maxTop = Math.max(0, w.scrollHeight - w.clientHeight);
+    const curTop = Math.min(Math.max(0, w.scrollTop), maxTop);
+    const heightShrank = w.scrollHeight < lastObservedScrollHeight;
+    if (isNearBottom(24)) {
       state.followBottom = true;
+    } else if (!heightShrank && curTop < lastObservedScrollTop - 2) {
+      // Any genuine upward user scroll away from the bottom immediately pauses auto-follow.
+      state.followBottom = false;
     }
     lastObservedScrollTop = curTop;
+    lastObservedScrollHeight = w.scrollHeight;
     updateLatestPill();
   }, { passive: true });
 
@@ -1227,7 +1236,9 @@
     el.btnLatest.hidden = true;
     setTimeout(() => {
       suppressScrollTrack = false;
-      lastObservedScrollTop = el.messagesWrap.scrollTop;
+      const w = el.messagesWrap;
+      lastObservedScrollTop = Math.min(Math.max(0, w.scrollTop), Math.max(0, w.scrollHeight - w.clientHeight));
+      lastObservedScrollHeight = w.scrollHeight;
     }, 350);
   });
 

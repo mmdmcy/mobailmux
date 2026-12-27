@@ -12,7 +12,7 @@
   <link rel="icon" type="image/svg+xml" href="/icon.svg">
   <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
   <link rel="apple-touch-icon" sizes="180x180" href="/icon-180.png">
-  <link rel="stylesheet" href="/style.css?v=23">
+  <link rel="stylesheet" href="/style.css?v=24">
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -86,13 +86,15 @@
         </div>
       </header>
 
-      <section id="messages-wrap" class="messages-wrap" aria-live="polite">
-        <div id="messages" class="messages-inner"></div>
+      <div class="messages-stage">
+        <section id="messages-wrap" class="messages-wrap" aria-live="polite">
+          <div id="messages" class="messages-inner"></div>
+        </section>
         <button id="btn-latest" class="latest-pill" type="button" hidden>
           <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M6 13l6 6 6-6"/></svg>
           <span>Latest</span>
         </button>
-      </section>
+      </div>
 
       <section id="subagents-panel" class="subagents-panel" aria-label="Subagents" hidden>
         <div class="subagents-inner">
@@ -302,6 +304,6 @@
     <img id="lightbox-img" src="" alt="Attached preview">
   </div>
 
-  <script src="/app.js?v=23"></script>
+  <script src="/app.js?v=24"></script>
 </body>
 </html>
