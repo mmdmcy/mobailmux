@@ -683,3 +683,54 @@ echo '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}'
 		t.Fatalf("expected fallback text and done, got done=%v text=%q", sawDone, gotText)
 	}
 }
+
+func TestActiveRunInsertsParagraphBreakAcrossToolSteps(t *testing.T) {
+	run := newActiveRun(func() {})
+	run.recordEvent(StreamEvent{Type: "delta", Text: "Checking logs now."})
+	run.recordEvent(StreamEvent{Type: "tool", Tool: &ToolEntry{ID: "t1", Name: "run_command", Status: "running"}})
+	run.recordEvent(StreamEvent{Type: "tool", Tool: &ToolEntry{ID: "t1", Name: "run_command", Status: "done"}})
+	run.recordEvent(StreamEvent{Type: "delta", Text: "Logs look clean."})
+
+	snap := run.snapshot()
+	want := "Checking logs now.\n\nLogs look clean."
+	if snap.Text != want {
+		t.Fatalf("snap.Text = %q, want %q", snap.Text, want)
+	}
+}
+
+func TestListAgySubagentsSortsActiveFirst(t *testing.T) {
+	base := t.TempDir()
+	// Create a finished older subagent and a newer running subagent.
+	doneID := "sub-done-old"
+	runID := "sub-running-new"
+	doneDir := filepath.Join(base, "brain", doneID, ".system_generated", "logs")
+	runDir := filepath.Join(base, "brain", runID, ".system_generated", "logs")
+	if err := os.MkdirAll(doneDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	doneTr := `{"step_index":0,"type":"PLANNER_RESPONSE","created_at":"2026-12-27T10:00:00Z","content":"Old finished work"}` + "\n"
+	runTr := `{"step_index":0,"type":"PLANNER_RESPONSE","created_at":"2026-12-27T10:05:00Z","tool_calls":[{"name":"read_file","args":{"Path":"a.go"}}]}` + "\n"
+	if err := os.WriteFile(filepath.Join(doneDir, "transcript.jsonl"), []byte(doneTr), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, "transcript.jsonl"), []byte(runTr), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tools := []ToolEntry{
+		{Name: "invoke_subagent", Status: "done", Input: `{"Role":"Old Done"}`, Output: `{"conversationId":"` + doneID + `"}`},
+		{Name: "invoke_subagent", Status: "done", Input: `{"Role":"Active Running"}`, Output: `{"conversationId":"` + runID + `"}`},
+	}
+	subs := listAgySubagents(t.Context(), base, "", tools, time.Now().UTC(), nil)
+	if len(subs) != 2 {
+		t.Fatalf("expected 2 subagents, got %d", len(subs))
+	}
+	if subs[0].ID != runID || subs[0].Status != "running" {
+		t.Fatalf("expected running subagent first, got %+v", subs)
+	}
+	if subs[1].ID != doneID || subs[1].Status != "done" {
+		t.Fatalf("expected done subagent second, got %+v", subs)
+	}
+}

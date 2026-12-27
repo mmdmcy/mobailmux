@@ -72,9 +72,10 @@ type ActiveRun struct {
 	started     time.Time
 	phase       string
 	currentTool string
-	textBuf     strings.Builder
-	thinkBuf    strings.Builder
-	tools       []ToolEntry
+	textBuf        strings.Builder
+	thinkBuf       strings.Builder
+	needParaBreak  bool
+	tools          []ToolEntry
 	toolIdx     map[string]int
 	usage       *Usage
 	subagents   []SubagentInfo
@@ -272,18 +273,35 @@ func (r *ActiveRun) recordEvent(ev StreamEvent) {
 	switch ev.Type {
 	case "delta":
 		if ev.Text != "" {
+			if r.needParaBreak && r.textBuf.Len() > 0 {
+				cur := r.textBuf.String()
+				if !strings.HasSuffix(cur, "\n\n") {
+					if strings.HasSuffix(cur, "\n") {
+						r.textBuf.WriteByte('\n')
+					} else {
+						r.textBuf.WriteString("\n\n")
+					}
+				}
+				r.needParaBreak = false
+			}
 			r.textBuf.WriteString(ev.Text)
 			r.phase = "streaming"
 			r.currentTool = ""
 		}
 	case "thinking":
 		if ev.Text != "" {
+			if r.textBuf.Len() > 0 {
+				r.needParaBreak = true
+			}
 			r.thinkBuf.WriteString(ev.Text)
 			r.phase = "thinking"
 			r.currentTool = ""
 		}
 	case "tool":
 		if ev.Tool != nil {
+			if r.textBuf.Len() > 0 {
+				r.needParaBreak = true
+			}
 			t := *ev.Tool
 			if t.ID != "" {
 				if i, exists := r.toolIdx[t.ID]; exists {

@@ -1548,6 +1548,16 @@
     return det;
   }
 
+  function formatClockTime(iso) {
+    if (!iso) return "";
+    const t = Date.parse(iso);
+    if (!Number.isFinite(t)) return "";
+    const d = new Date(t);
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    return `${hh}:${mm}`;
+  }
+
   function buildMessageEl(msg, isStreamingLast = false, nextMsg = null, msgKey = "") {
     const wrap = document.createElement("article");
     wrap.className = `msg msg-${msg.role}`;
@@ -1588,6 +1598,13 @@
     }
 
     // Assistant message
+    const clockLabel = formatClockTime(msg.created_at);
+    if (clockLabel && (msg.text || (msg.tools && msg.tools.length > 0))) {
+      const stamp = document.createElement("div");
+      stamp.className = "msg-step-time";
+      stamp.textContent = clockLabel;
+      wrap.appendChild(stamp);
+    }
     const baseKey = msgKey || msg.id || (msg.live ? "live" : "");
     const hasDetails = Boolean(msg.thinking) || (msg.tools && msg.tools.length > 0);
     if (hasDetails) {
@@ -2005,10 +2022,17 @@
     return Array.isArray(subs) && subs.some((s) => s && isSubagentActiveStatus(s.status));
   }
 
+  function subagentSortRank(status) {
+    if (status === "running") return 0;
+    if (status === "waiting") return 1;
+    if (status === "error") return 2;
+    return 3;
+  }
+
   function normalizeSubagents(raw) {
     if (!Array.isArray(raw)) return [];
     const now = Date.now();
-    return raw.map((s) => {
+    const mapped = raw.map((s) => {
       const elapsedSec = typeof s.elapsed_sec === "number" && Number.isFinite(s.elapsed_sec)
         ? Math.max(0, Math.floor(s.elapsed_sec))
         : 0;
@@ -2021,6 +2045,16 @@
         _anchorMs: anchorMs,
       };
     });
+    mapped.sort((a, b) => {
+      const ra = subagentSortRank(a.status);
+      const rb = subagentSortRank(b.status);
+      if (ra !== rb) return ra - rb;
+      const ta = Date.parse(a.updated_at || a.started_at || "") || 0;
+      const tb = Date.parse(b.updated_at || b.started_at || "") || 0;
+      if (ta !== tb) return tb - ta;
+      return String(a.id || "").localeCompare(String(b.id || ""));
+    });
+    return mapped;
   }
 
   function stopSubagentTimer() {
@@ -3785,6 +3819,7 @@
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buf = "";
+      let needParaBreak = false;
 
       const handleEvent = (evType, rawData) => {
         if (!isStillCurrent()) {
@@ -3832,6 +3867,12 @@
             break;
           case "delta":
             if (ev.text) {
+              if (needParaBreak && assistantMsg.text) {
+                if (!assistantMsg.text.endsWith("\n\n")) {
+                  assistantMsg.text += assistantMsg.text.endsWith("\n") ? "\n" : "\n\n";
+                }
+                needParaBreak = false;
+              }
               assistantMsg.text += ev.text;
               updateLiveRun({ phase: "streaming", currentTool: "" });
             }
@@ -3839,6 +3880,7 @@
             break;
           case "thinking":
             if (ev.text) {
+              if (assistantMsg.text) needParaBreak = true;
               assistantMsg.thinking += ev.text;
               updateLiveRun({ phase: "thinking", currentTool: "" });
             }
@@ -3846,6 +3888,7 @@
             break;
           case "tool":
             if (ev.tool) {
+              if (assistantMsg.text) needParaBreak = true;
               const idx = ev.tool.id ? assistantMsg.tools.findIndex((t) => t.id === ev.tool.id) : -1;
               let merged = ev.tool;
               if (idx >= 0) {

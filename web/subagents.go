@@ -950,6 +950,36 @@ func listAgySubagents(ctx context.Context, base, parentExternalID string, active
 
 		out = append(out, info)
 	}
+
+	subagentRank := func(status string) int {
+		switch status {
+		case "running":
+			return 0
+		case "waiting":
+			return 1
+		case "error":
+			return 2
+		default:
+			return 3
+		}
+	}
+	subagentTime := func(s SubagentInfo) time.Time {
+		if !s.UpdatedAt.IsZero() {
+			return s.UpdatedAt
+		}
+		return s.StartedAt
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		ri, rj := subagentRank(out[i].Status), subagentRank(out[j].Status)
+		if ri != rj {
+			return ri < rj
+		}
+		ti, tj := subagentTime(out[i]), subagentTime(out[j])
+		if !ti.Equal(tj) {
+			return ti.After(tj)
+		}
+		return out[i].ID < out[j].ID
+	})
 	return out
 }
 

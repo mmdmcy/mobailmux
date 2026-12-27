@@ -635,8 +635,27 @@ body {
 .msg {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
   contain: layout style;
+}
+
+.msg-assistant + .msg-assistant {
+  margin-top: 4px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border-hair);
+}
+
+.msg-step-time {
+  display: none;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ink-subtle);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+}
+
+.msg-assistant + .msg-assistant > .msg-step-time {
+  display: block;
 }
 
 .msg-user {
