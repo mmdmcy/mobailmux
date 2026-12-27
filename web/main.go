@@ -1175,7 +1175,7 @@ func (s *server) runSessionTurnAsync(runCtx context.Context, cancelRun context.C
 		}
 
 		shutdownKilled := run.wasShutdownKilled()
-		cancelled := shutdownKilled || (doneEv != nil && doneEv.Cancelled)
+		cancelled := shutdownKilled || run.wasKilled() || (doneEv != nil && doneEv.Cancelled)
 		finalText, finalThinking, finalTools, finalUsage := run.finalize(cancelled)
 		stopReason := ""
 		if shutdownKilled {

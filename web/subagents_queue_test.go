@@ -213,7 +213,11 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 printf '{"event":"init","conversation_id":"agy-queue-conv-1"}\n'
-sleep 0.35
+if [ "$prompt" = "idle-immediate" ]; then
+  sleep 1.2
+else
+  sleep 0.35
+fi
 printf '{"event":"step_update","step_update":{"conversation_id":"agy-queue-conv-1","step_index":1,"state":"DONE","text_delta":"Echo: %s"}}\n' "$prompt"
 printf '{"event":"result","result":{"conversation_id":"agy-queue-conv-1","status":"SUCCESS","response":"Echo: %s"}}\n' "$prompt"
 `
