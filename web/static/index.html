@@ -12,7 +12,7 @@
   <link rel="icon" type="image/svg+xml" href="/icon.svg">
   <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
   <link rel="apple-touch-icon" sizes="180x180" href="/icon-180.png">
-  <link rel="stylesheet" href="/style.css?v=13">
+  <link rel="stylesheet" href="/style.css?v=14">
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -53,7 +53,10 @@
           </button>
           <div class="header-title-wrap">
             <h1 id="chat-title" class="chat-title">mbx-web</h1>
-            <p id="chat-subtitle" class="chat-subtitle"></p>
+            <div class="chat-subtitle-row">
+              <p id="chat-subtitle" class="chat-subtitle"></p>
+              <button id="btn-subtitle-subagents" class="subtitle-subagents-btn" type="button" hidden></button>
+            </div>
           </div>
         </div>
         <div class="header-actions">
@@ -80,14 +83,17 @@
 
       <section id="subagents-panel" class="subagents-panel" aria-label="Subagents" hidden>
         <div class="subagents-inner">
-          <button id="btn-subagents-toggle" class="subagents-header" type="button" aria-expanded="false">
-            <span class="subagents-header-left">
-              <span id="subagents-dot" class="subagents-dot" aria-hidden="true"></span>
-              <span class="subagents-title">Subagents</span>
-              <span id="subagents-summary" class="subagents-summary"></span>
-            </span>
-            <span id="subagents-chevron" class="subagents-chevron" aria-hidden="true">▾</span>
-          </button>
+          <div class="subagents-bar-row">
+            <button id="btn-subagents-toggle" class="subagents-header" type="button" aria-expanded="false">
+              <span class="subagents-header-left">
+                <span id="subagents-dot" class="subagents-dot" aria-hidden="true"></span>
+                <span class="subagents-title">Subagents</span>
+                <span id="subagents-summary" class="subagents-summary"></span>
+              </span>
+              <span id="subagents-chevron" class="subagents-chevron" aria-hidden="true">▾</span>
+            </button>
+            <button id="btn-subagents-dismiss" class="icon-btn subagents-dismiss-btn" type="button" title="Hide subagents bar" aria-label="Hide subagents bar" hidden>×</button>
+          </div>
           <div id="subagents-list" class="subagents-list" hidden></div>
         </div>
       </section>
@@ -234,6 +240,6 @@
     <img id="lightbox-img" src="" alt="Attached preview">
   </div>
 
-  <script src="/app.js?v=13"></script>
+  <script src="/app.js?v=14"></script>
 </body>
 </html>

@@ -117,6 +117,9 @@
     subagents: [],
     subagentsExpanded: false,
     subagentsUserToggled: false,
+    subagentsUserOpened: false,
+    subagentsDismissed: false,
+    subagentsSawRunningInView: false,
     subagentTimer: null,
     queuedMessages: [],
     followBottom: true,
@@ -163,6 +166,7 @@
     headerDeviceSelect: document.getElementById("header-device-select"),
     chatTitle: document.getElementById("chat-title"),
     chatSubtitle: document.getElementById("chat-subtitle"),
+    btnSubtitleSubagents: document.getElementById("btn-subtitle-subagents"),
     chatTerminalBadge: document.getElementById("chat-terminal-badge"),
     chatBadge: document.getElementById("chat-badge"),
     btnCall: document.getElementById("btn-call"),
@@ -172,6 +176,7 @@
     btnLatest: document.getElementById("btn-latest"),
     subagentsPanel: document.getElementById("subagents-panel"),
     btnSubagentsToggle: document.getElementById("btn-subagents-toggle"),
+    btnSubagentsDismiss: document.getElementById("btn-subagents-dismiss"),
     subagentsDot: document.getElementById("subagents-dot"),
     subagentsSummary: document.getElementById("subagents-summary"),
     subagentsChevron: document.getElementById("subagents-chevron"),
@@ -1741,13 +1746,54 @@
     });
   }
 
+  const SUBAGENT_RECENT_MS = 5 * 60 * 1000;
+
+  function latestUserMessageMs() {
+    const msgs = state.messages || [];
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      if (msgs[i] && msgs[i].role === "user" && msgs[i].created_at) {
+        const ms = Date.parse(msgs[i].created_at);
+        if (Number.isFinite(ms)) return ms;
+      }
+    }
+    return 0;
+  }
+
+  function isSubagentRecent(sub, lastUserMs) {
+    if (!sub) return false;
+    if (isSubagentActiveStatus(sub.status)) return true;
+    const rawTs = sub.updated_at || sub.started_at;
+    if (!rawTs) return false;
+    const tsMs = Date.parse(rawTs);
+    if (!Number.isFinite(tsMs)) return false;
+    if (Date.now() - tsMs > SUBAGENT_RECENT_MS) return false;
+    // If a newer user turn started well after this subagent finished, treat it as historical.
+    if (lastUserMs > 0 && lastUserMs > tsMs + 10000) return false;
+    return true;
+  }
+
+  function shouldShowSubagentsDock(subs) {
+    if (!Array.isArray(subs) || subs.length === 0) return false;
+    const hasRunning = hasActiveSubagents(subs);
+    if (hasRunning) return true;
+    if (state.subagentsUserOpened) return true;
+    if (state.subagentsDismissed) return false;
+    if (state.subagentsSawRunningInView) return true;
+    const lastUserMs = latestUserMessageMs();
+    return subs.some((s) => isSubagentRecent(s, lastUserMs));
+  }
+
   function setSubagents(raw) {
     const prevRunning = (state.subagents || []).filter((s) => isSubagentActiveStatus(s.status)).length;
     state.subagents = normalizeSubagents(raw);
     const nextRunning = state.subagents.filter((s) => isSubagentActiveStatus(s.status)).length;
-    if (!state.subagentsUserToggled && nextRunning > 0) {
-      // Auto-expand when subagents are running; keep open when they finish so results stay visible.
-      state.subagentsExpanded = true;
+    if (nextRunning > 0) {
+      state.subagentsSawRunningInView = true;
+      state.subagentsDismissed = false;
+      if (!state.subagentsUserToggled) {
+        // Auto-expand when subagents are running; keep open when they finish so results stay visible.
+        state.subagentsExpanded = true;
+      }
     }
     renderSubagents();
     if (prevRunning !== nextRunning) {
@@ -1766,12 +1812,48 @@
       el.subagentsList.textContent = "";
       el.subagentsList.hidden = true;
       el.btnSubagentsToggle.setAttribute("aria-expanded", "false");
+      if (el.btnSubagentsDismiss) el.btnSubagentsDismiss.hidden = true;
+      if (el.btnSubtitleSubagents) {
+        el.btnSubtitleSubagents.hidden = true;
+        el.btnSubtitleSubagents.textContent = "";
+        el.btnSubtitleSubagents.setAttribute("aria-expanded", "false");
+      }
+      return;
+    }
+
+    const runningCount = subs.filter((s) => isSubagentActiveStatus(s.status)).length;
+    const showDock = shouldShowSubagentsDock(subs);
+
+    // Keep a compact on-demand pill in the subtitle row whenever historical subagents are tucked away
+    // (or when the user explicitly opened them from the header pill).
+    if (el.btnSubtitleSubagents) {
+      const showPill = !showDock || (state.subagentsUserOpened && runningCount === 0);
+      el.btnSubtitleSubagents.hidden = !showPill;
+      if (showPill) {
+        el.btnSubtitleSubagents.textContent = subs.length === 1 ? "1 subagent" : `${subs.length} subagents`;
+        el.btnSubtitleSubagents.setAttribute("aria-expanded", showDock ? "true" : "false");
+        el.btnSubtitleSubagents.title = showDock ? "Hide past subagents" : "View past subagents";
+      }
+    }
+
+    if (!showDock) {
+      state.lastRenderedSubagentsKey = "";
+      stopSubagentTimer();
+      el.subagentsPanel.hidden = true;
+      el.subagentsPanel.classList.remove("has-running");
+      el.subagentsSummary.textContent = "";
+      el.subagentsList.textContent = "";
+      el.subagentsList.hidden = true;
+      el.btnSubagentsToggle.setAttribute("aria-expanded", "false");
+      if (el.btnSubagentsDismiss) el.btnSubagentsDismiss.hidden = true;
       return;
     }
 
     const subKey = JSON.stringify({
       id: state.activeId || "",
       expanded: Boolean(state.subagentsExpanded),
+      showDock: true,
+      dismissible: runningCount === 0,
       items: subs.map((s) => ({
         id: s.id,
         role: s.role,
@@ -1791,7 +1873,6 @@
     }
     state.lastRenderedSubagentsKey = subKey;
 
-    const runningCount = subs.filter((s) => isSubagentActiveStatus(s.status)).length;
     const errorCount = subs.filter((s) => s.status === "error").length;
     const doneCount = subs.length - runningCount - errorCount;
 
@@ -1805,6 +1886,9 @@
     el.subagentsPanel.classList.toggle("has-running", runningCount > 0);
     el.btnSubagentsToggle.setAttribute("aria-expanded", state.subagentsExpanded ? "true" : "false");
     el.subagentsList.hidden = !state.subagentsExpanded;
+    if (el.btnSubagentsDismiss) {
+      el.btnSubagentsDismiss.hidden = runningCount > 0;
+    }
 
     if (runningCount > 0) {
       if (!state.subagentTimer) {
@@ -1878,6 +1962,16 @@
         elapsedEl.textContent = formatElapsed(sub.elapsed_sec || 0);
       }
       right.appendChild(elapsedEl);
+
+      if (!isSubagentActiveStatus(sub.status) && sub.updated_at) {
+        const rel = formatRelative(sub.updated_at);
+        if (rel) {
+          const ageEl = document.createElement("span");
+          ageEl.className = "subagent-age";
+          ageEl.textContent = `· ${rel}`;
+          right.appendChild(ageEl);
+        }
+      }
 
       top.append(ident, right);
       card.appendChild(top);
@@ -2188,6 +2282,9 @@
     state.lastRenderedKey = "";
     state.lastRenderedSubagentsKey = "";
     state.subagentsUserToggled = false;
+    state.subagentsUserOpened = false;
+    state.subagentsDismissed = false;
+    state.subagentsSawRunningInView = false;
     state.subagentsExpanded = false;
     state.subagents = [];
     state.queuedMessages = [];
@@ -2281,11 +2378,6 @@
       state.nextBefore = typeof data.next_before === "number" ? data.next_before : 0;
 
       setQueuedMessages(data.queued_messages || []);
-      const subs = Array.isArray(data.subagents)
-        ? data.subagents
-        : (data.active_run && Array.isArray(data.active_run.subagents) ? data.active_run.subagents : []);
-      setSubagents(subs);
-
       if (data.active) {
         state.messages = buildMessagesWithActiveRun(data, false);
         setStreaming(true);
@@ -2295,6 +2387,10 @@
         setStatus("");
         setStreaming(false);
       }
+      const subs = Array.isArray(data.subagents)
+        ? data.subagents
+        : (data.active_run && Array.isArray(data.active_run.subagents) ? data.active_run.subagents : []);
+      setSubagents(subs);
 
       renderHeader();
       if (!keepScroll || idChanged) {
@@ -3102,6 +3198,11 @@
       created_at: new Date().toISOString(),
     };
     state.messages.push(assistantMsg);
+    if (!hasActiveSubagents(state.subagents)) {
+      state.subagentsSawRunningInView = false;
+      state.subagentsUserOpened = false;
+      renderSubagents(true);
+    }
     state.followBottom = true;
     const ac = new AbortController();
     let streamDetached = false;
@@ -4122,7 +4223,26 @@
     el.btnSubagentsToggle.addEventListener("click", () => {
       state.subagentsUserToggled = true;
       state.subagentsExpanded = !state.subagentsExpanded;
-      renderSubagents();
+      renderSubagents(true);
+    });
+  }
+  if (el.btnSubagentsDismiss) {
+    el.btnSubagentsDismiss.addEventListener("click", () => {
+      state.subagentsDismissed = true;
+      state.subagentsUserOpened = false;
+      state.subagentsSawRunningInView = false;
+      state.subagentsExpanded = false;
+      renderSubagents(true);
+    });
+  }
+  if (el.btnSubtitleSubagents) {
+    el.btnSubtitleSubagents.addEventListener("click", () => {
+      const opening = el.subagentsPanel.hidden;
+      state.subagentsUserOpened = opening;
+      state.subagentsDismissed = !opening;
+      state.subagentsExpanded = opening;
+      state.subagentsUserToggled = true;
+      renderSubagents(true);
     });
   }
 

@@ -1970,6 +1970,43 @@ a:focus-visible {
 }
 
 /* --- Subagents panel --- */
+.chat-subtitle-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.subtitle-subagents-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--bg-surface);
+  color: var(--ink-muted);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 1.2;
+  padding: 2px 8px;
+  min-height: 22px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.subtitle-subagents-btn:hover {
+  color: var(--ink-primary);
+  border-color: var(--accent-amber);
+}
+
+.subtitle-subagents-btn[aria-expanded="true"] {
+  color: var(--ink-primary);
+  border-color: var(--accent-amber);
+  background: rgba(217, 155, 67, 0.14);
+}
+
 .subagents-panel {
   border-top: 1px solid var(--border-hair);
   background: var(--bg-rail);
@@ -1985,12 +2022,20 @@ a:focus-visible {
   gap: 6px;
 }
 
+.subagents-bar-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
 .subagents-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  width: 100%;
+  flex: 1 1 auto;
+  min-width: 0;
   min-height: 34px;
   padding: 6px 10px;
   border: 1px solid var(--border-hair);
@@ -2001,6 +2046,20 @@ a:focus-visible {
   font-size: 12.5px;
   cursor: pointer;
   text-align: left;
+}
+
+.subagents-dismiss-btn {
+  width: 32px;
+  height: 32px;
+  font-size: 17px;
+  line-height: 1;
+  border: 1px solid var(--border-hair);
+  background: var(--bg-surface);
+}
+
+.subagent-age {
+  color: var(--ink-subtle);
+  font-size: 11px;
 }
 
 .subagents-header:hover {
