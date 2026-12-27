@@ -2464,7 +2464,8 @@ a:focus-visible {
 }
 
 @media (max-width: 520px) {
-  #header-host-badge {
+  #header-host-badge,
+  #header-device-select {
     display: none !important;
   }
 

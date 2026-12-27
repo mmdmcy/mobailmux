@@ -889,9 +889,9 @@
     return "";
   }
 
-  function appendInline(parent, text) {
-    // Handles inline code, links, bold, italic, strikethrough safely.
-    const re = /(`[^`\n]+`)|(\[([^\]\n]+)\]\(([^)\s]+)\))|(\*\*([^*\n]+)\*\*)|(~~([^~\n]+)~~)|(\*([^*\n]+)\*)/g;
+  function appendInline(parent, text, depth = 0) {
+    // Handles inline code, links, bold, italic, strikethrough safely (no innerHTML).
+    const re = /(`[^`\n]+`)|(\[([^\]\n]+)\]\(([^)\s]+)\))|(\*\*((?:[^*\n]|\*(?!\*))+)\*\*)|(~~([^~\n]+)~~)|(\*([^*\n]+)\*)/g;
     let last = 0;
     let m;
     while ((m = re.exec(text)) !== null) {
@@ -903,28 +903,43 @@
         code.textContent = m[1].slice(1, -1);
         parent.appendChild(code);
       } else if (m[2]) {
-        const href = safeURL(m[4]);
+        const rawUrl = m[4];
+        const href = safeURL(rawUrl);
         if (href) {
           const a = document.createElement("a");
           a.href = href;
           a.target = "_blank";
           a.rel = "noopener noreferrer";
-          a.textContent = m[3];
+          if (depth < 3) appendInline(a, m[3], depth + 1);
+          else a.textContent = m[3];
           parent.appendChild(a);
+        } else if (/^file:\/\//i.test(rawUrl)) {
+          const ref = document.createElement("code");
+          ref.className = "file-link-ref";
+          ref.textContent = m[3];
+          try {
+            ref.title = decodeURIComponent(rawUrl.replace(/^file:\/\//i, ""));
+          } catch {
+            ref.title = rawUrl;
+          }
+          parent.appendChild(ref);
         } else {
           parent.appendChild(document.createTextNode(m[2]));
         }
       } else if (m[5]) {
         const strong = document.createElement("strong");
-        strong.textContent = m[6];
+        if (depth < 3) appendInline(strong, m[6], depth + 1);
+        else strong.textContent = m[6];
         parent.appendChild(strong);
       } else if (m[7]) {
         const del = document.createElement("del");
-        del.textContent = m[8];
+        if (depth < 3) appendInline(del, m[8], depth + 1);
+        else del.textContent = m[8];
         parent.appendChild(del);
       } else if (m[9]) {
         const em = document.createElement("em");
-        em.textContent = m[10];
+        if (depth < 3) appendInline(em, m[10], depth + 1);
+        else em.textContent = m[10];
         parent.appendChild(em);
       }
       last = re.lastIndex;
