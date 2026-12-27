@@ -686,6 +686,67 @@
     });
   }
 
+  function isTableSeparatorLine(line) {
+    return /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(line) && line.includes("-");
+  }
+
+  function isTableStart(lines, idx) {
+    if (idx + 1 >= lines.length) return false;
+    const head = lines[idx];
+    const sep = lines[idx + 1];
+    if (!head || !sep) return false;
+    if (!head.includes("|")) return false;
+    if (!sep.includes("|") && !head.trim().startsWith("|")) return false;
+    return isTableSeparatorLine(sep);
+  }
+
+  function parseTableAlignments(sepLine) {
+    return splitTableRow(sepLine).map((cell) => {
+      const c = cell.trim();
+      const left = c.startsWith(":");
+      const right = c.endsWith(":");
+      if (left && right) return "center";
+      if (right) return "right";
+      if (left) return "left";
+      return "";
+    });
+  }
+
+  async function copyPlainText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    ta.remove();
+  }
+
+  function appendListItemContent(li, rawText) {
+    const task = rawText.match(/^\[([ xX])\]\s+(.*)$/);
+    if (task) {
+      li.classList.add("md-task-item");
+      const box = document.createElement("span");
+      const checked = task[1].toLowerCase() === "x";
+      box.className = "md-task-box" + (checked ? " checked" : "");
+      box.setAttribute("aria-hidden", "true");
+      box.textContent = checked ? "✓" : "";
+      li.appendChild(box);
+      const span = document.createElement("span");
+      span.className = "md-task-text";
+      appendInline(span, task[2]);
+      li.appendChild(span);
+      return;
+    }
+    appendInline(li, rawText);
+  }
+
   // --- Safe DOM Markdown renderer (zero innerHTML with untrusted data) ---
   function renderMarkdown(text) {
     const frag = document.createDocumentFragment();
@@ -736,22 +797,28 @@
       }
 
       // Table
-      if (line.includes("|") && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(lines[i + 1])) {
-        const headerCells = splitTableRow(line);
+      if (isTableStart(lines, i)) {
+        const headerCells = splitTableRow(lines[i]);
+        const aligns = parseTableAlignments(lines[i + 1]);
         i += 2;
         const rows = [];
         while (i < lines.length && lines[i].includes("|") && lines[i].trim() !== "") {
           rows.push(splitTableRow(lines[i]));
           i++;
         }
+        const colCount = Math.max(headerCells.length, ...rows.map((r) => r.length));
         const wrap = document.createElement("div");
         wrap.className = "md-table-wrap";
+        wrap.setAttribute("tabindex", "0");
+        wrap.setAttribute("role", "region");
+        wrap.setAttribute("aria-label", "Scrollable table");
         const table = document.createElement("table");
         const thead = document.createElement("thead");
         const htr = document.createElement("tr");
-        for (const cell of headerCells) {
+        for (let c = 0; c < colCount; c++) {
           const th = document.createElement("th");
-          appendInline(th, cell);
+          if (aligns[c]) th.style.textAlign = aligns[c];
+          appendInline(th, headerCells[c] || "");
           htr.appendChild(th);
         }
         thead.appendChild(htr);
@@ -760,9 +827,10 @@
           const tbody = document.createElement("tbody");
           for (const row of rows) {
             const tr = document.createElement("tr");
-            for (const cell of row) {
+            for (let c = 0; c < colCount; c++) {
               const td = document.createElement("td");
-              appendInline(td, cell);
+              if (aligns[c]) td.style.textAlign = aligns[c];
+              appendInline(td, row[c] || "");
               tr.appendChild(td);
             }
             tbody.appendChild(tr);
@@ -787,12 +855,16 @@
         continue;
       }
 
-      // Unordered list
+      // Unordered list (preserving nested indentation levels)
       if (/^\s*[-*+]\s+/.test(line)) {
+        const baseIndent = (line.match(/^(\s*)/) || ["", ""])[1].length;
         const ul = document.createElement("ul");
         while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+          const indent = (lines[i].match(/^(\s*)/) || ["", ""])[1].length;
           const li = document.createElement("li");
-          appendInline(li, lines[i].replace(/^\s*[-*+]\s+/, ""));
+          const level = Math.min(3, Math.max(0, Math.floor((indent - baseIndent) / 2)));
+          if (level > 0) li.classList.add(`md-indent-${level}`);
+          appendListItemContent(li, lines[i].replace(/^\s*[-*+]\s+/, ""));
           ul.appendChild(li);
           i++;
         }
@@ -800,12 +872,16 @@
         continue;
       }
 
-      // Ordered list
+      // Ordered list (preserving nested indentation levels)
       if (/^\s*\d+\.\s+/.test(line)) {
+        const baseIndent = (line.match(/^(\s*)/) || ["", ""])[1].length;
         const ol = document.createElement("ol");
         while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+          const indent = (lines[i].match(/^(\s*)/) || ["", ""])[1].length;
           const li = document.createElement("li");
-          appendInline(li, lines[i].replace(/^\s*\d+\.\s+/, ""));
+          const level = Math.min(3, Math.max(0, Math.floor((indent - baseIndent) / 2)));
+          if (level > 0) li.classList.add(`md-indent-${level}`);
+          appendListItemContent(li, lines[i].replace(/^\s*\d+\.\s+/, ""));
           ol.appendChild(li);
           i++;
         }
@@ -820,6 +896,8 @@
         lines[i].trim() !== "" &&
         !/^```/.test(lines[i]) &&
         !/^#{1,6}\s+/.test(lines[i]) &&
+        !/^(\*\s*){3,}$|^(-{3,})$|^(_\s*){3,}$/.test(lines[i].trim()) &&
+        !isTableStart(lines, i) &&
         !/^>\s?/.test(lines[i]) &&
         !/^\s*[-*+]\s+/.test(lines[i]) &&
         !/^\s*\d+\.\s+/.test(lines[i])
@@ -841,8 +919,22 @@
   function splitTableRow(row) {
     let trimmed = row.trim();
     if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
-    if (trimmed.endsWith("|")) trimmed = trimmed.slice(0, -1);
-    return trimmed.split("|").map((c) => c.trim());
+    if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) trimmed = trimmed.slice(0, -1);
+    const cells = [];
+    let cur = "";
+    for (let i = 0; i < trimmed.length; i++) {
+      if (trimmed[i] === "\\" && i + 1 < trimmed.length && trimmed[i + 1] === "|") {
+        cur += "|";
+        i++;
+      } else if (trimmed[i] === "|") {
+        cells.push(cur.trim());
+        cur = "";
+      } else {
+        cur += trimmed[i];
+      }
+    }
+    cells.push(cur.trim());
+    return cells;
   }
 
   function buildCodeBlock(code, lang) {
@@ -862,7 +954,7 @@
     copyBtn.textContent = "Copy";
     copyBtn.addEventListener("click", async () => {
       try {
-        await navigator.clipboard.writeText(code);
+        await copyPlainText(code);
         copyBtn.textContent = "Copied";
         setTimeout(() => { copyBtn.textContent = "Copy"; }, 1400);
       } catch {
@@ -1395,7 +1487,35 @@
     wrap.appendChild(body);
 
     const usageText = formatUsage(msg.usage);
-    if (usageText) {
+    if (!isStreamingLast && (usageText || msg.text)) {
+      const footer = document.createElement("div");
+      footer.className = "msg-footer";
+      if (usageText) {
+        const meta = document.createElement("div");
+        meta.className = "msg-meta";
+        meta.textContent = usageText;
+        footer.appendChild(meta);
+      }
+      if (msg.text) {
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "msg-copy-btn";
+        copyBtn.textContent = "Copy";
+        copyBtn.setAttribute("aria-label", "Copy message");
+        copyBtn.addEventListener("click", async () => {
+          try {
+            await copyPlainText(msg.text);
+            copyBtn.textContent = "Copied";
+            setTimeout(() => { copyBtn.textContent = "Copy"; }, 1400);
+          } catch {
+            copyBtn.textContent = "Failed";
+            setTimeout(() => { copyBtn.textContent = "Copy"; }, 1400);
+          }
+        });
+        footer.appendChild(copyBtn);
+      }
+      wrap.appendChild(footer);
+    } else if (usageText) {
       const meta = document.createElement("div");
       meta.className = "msg-meta";
       meta.textContent = usageText;

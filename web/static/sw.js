@@ -1,4 +1,4 @@
-const SHELL_CACHE = "mbx-web-shell-v14";
+const SHELL_CACHE = "mbx-web-shell-v15";
 const SHELL_ASSETS = [
   "/style.css",
   "/app.js",
