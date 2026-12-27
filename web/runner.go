@@ -239,13 +239,21 @@ func (m *RunManager) runningSubagentCount(sessionID string) int {
 }
 
 func (m *RunManager) snapshot(sessionID string) *ActiveRunSnapshot {
+	return m.snapshotMode(sessionID, false)
+}
+
+func (m *RunManager) snapshotLite(sessionID string) *ActiveRunSnapshot {
+	return m.snapshotMode(sessionID, true)
+}
+
+func (m *RunManager) snapshotMode(sessionID string, lite bool) *ActiveRunSnapshot {
 	m.mu.Lock()
 	run, ok := m.runs[sessionID]
 	m.mu.Unlock()
 	if !ok {
 		return nil
 	}
-	return run.snapshot()
+	return run.snapshotMode(lite)
 }
 
 func isTerminalToolStatus(status string) bool {
@@ -349,6 +357,10 @@ func (r *ActiveRun) toolsSnapshot() ([]ToolEntry, time.Time) {
 }
 
 func (r *ActiveRun) snapshot() *ActiveRunSnapshot {
+	return r.snapshotMode(false)
+}
+
+func (r *ActiveRun) snapshotMode(lite bool) *ActiveRunSnapshot {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	elapsed := int(time.Since(r.started).Seconds())
@@ -356,7 +368,7 @@ func (r *ActiveRun) snapshot() *ActiveRunSnapshot {
 		elapsed = 0
 	}
 	var toolsCopy []ToolEntry
-	if len(r.tools) > 0 {
+	if !lite && len(r.tools) > 0 {
 		toolsCopy = make([]ToolEntry, len(r.tools))
 		copy(toolsCopy, r.tools)
 	}
@@ -374,13 +386,18 @@ func (r *ActiveRun) snapshot() *ActiveRunSnapshot {
 	if phase == "" {
 		phase = "starting"
 	}
+	var text, thinking string
+	if !lite {
+		text = r.textBuf.String()
+		thinking = r.thinkBuf.String()
+	}
 	return &ActiveRunSnapshot{
 		StartedAt:   r.started,
 		ElapsedSec:  elapsed,
 		Phase:       phase,
 		CurrentTool: r.currentTool,
-		Text:        r.textBuf.String(),
-		Thinking:    r.thinkBuf.String(),
+		Text:        text,
+		Thinking:    thinking,
 		Tools:       toolsCopy,
 		Usage:       usageCopy,
 		Subagents:   subsCopy,

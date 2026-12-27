@@ -52,9 +52,10 @@ type server struct {
 	agyModels   []modelOption
 	agyModelsAt time.Time
 
-	svcTitleMu     sync.Mutex
-	agySvcTitles   map[string]agyServiceMeta
-	agySvcTitlesAt time.Time
+	svcTitleMu         sync.Mutex
+	agySvcTitles       map[string]agyServiceMeta
+	agySvcTitlesAt     time.Time
+	agySvcTitlesLoaded bool
 }
 
 func (s *server) agyBaseDir() string {
@@ -75,7 +76,7 @@ func (s *server) agyServiceTitles(ctx context.Context) map[string]agyServiceMeta
 		return nil
 	}
 	s.svcTitleMu.Lock()
-	if time.Since(s.agySvcTitlesAt) < 5*time.Second && s.agySvcTitles != nil {
+	if s.agySvcTitlesLoaded && time.Since(s.agySvcTitlesAt) < 5*time.Second {
 		out := s.agySvcTitles
 		s.svcTitleMu.Unlock()
 		return out
@@ -83,12 +84,11 @@ func (s *server) agyServiceTitles(ctx context.Context) map[string]agyServiceMeta
 	s.svcTitleMu.Unlock()
 
 	fetched := fetchAgyServiceTitles(ctx, addr, token)
-	if len(fetched) > 0 {
-		s.svcTitleMu.Lock()
-		s.agySvcTitles = fetched
-		s.agySvcTitlesAt = time.Now()
-		s.svcTitleMu.Unlock()
-	}
+	s.svcTitleMu.Lock()
+	s.agySvcTitles = fetched
+	s.agySvcTitlesAt = time.Now()
+	s.agySvcTitlesLoaded = true
+	s.svcTitleMu.Unlock()
 	return fetched
 }
 
@@ -110,18 +110,29 @@ type presenceSnapshot struct {
 	parentIDs map[string]bool
 }
 
-func (s *server) currentPresence(ctx context.Context) presenceSnapshot {
+func (s *server) currentProcLocks() map[string]bool {
 	ignore := s.runs.activePIDs()
 	if ignore == nil {
 		ignore = map[int]bool{os.Getpid(): true}
 	} else {
 		ignore[os.Getpid()] = true
 	}
-	locks := readProcLocks(ignore)
+	return readProcLocks(ignore)
+}
+
+func (s *server) currentPresence(ctx context.Context) presenceSnapshot {
+	locks := s.currentProcLocks()
 	return presenceSnapshot{
 		procLocks: locks,
 		parentIDs: lockedAgyParentIDs(ctx, s.agyBaseDir(), locks),
 	}
+}
+
+func (s *server) sessionPresence(ctx context.Context, sess *Session) presenceSnapshot {
+	if sess != nil && sess.Harness == "agy" && sess.ExternalID != "" && !sess.Active {
+		return s.currentPresence(ctx)
+	}
+	return presenceSnapshot{procLocks: s.currentProcLocks()}
 }
 
 func (s *server) markSessionPresence(sess *Session, pres presenceSnapshot) {
@@ -332,6 +343,7 @@ func (s *server) handler() http.Handler {
 	if err != nil {
 		panic(err)
 	}
+	staticAssets := getStaticAssets(sub)
 	fileServer := http.FileServer(http.FS(sub))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
@@ -344,16 +356,44 @@ func (s *server) handler() http.Handler {
 			http.Redirect(w, r, "/auth/oidc/start", http.StatusSeeOther)
 			return
 		}
-		if p == "/" || p == "/index.html" || p == "/app.js" || p == "/style.css" || p == "/sw.js" {
+		if (p == "/app.js" || p == "/style.css") && r.URL.Query().Get("v") != "" {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else if p == "/" || p == "/index.html" || p == "/app.js" || p == "/style.css" || p == "/sw.js" {
 			w.Header().Set("Cache-Control", "no-cache")
+		} else if strings.HasPrefix(p, "/icon") {
+			w.Header().Set("Cache-Control", "public, max-age=86400")
 		}
 		if p == "/manifest.webmanifest" {
 			w.Header().Set("Content-Type", "application/manifest+json")
 		}
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			rel := strings.TrimPrefix(p, "/")
+			if rel == "" {
+				rel = "index.html"
+			}
+			if meta, ok := staticAssets[rel]; ok {
+				w.Header().Set("ETag", meta.etag)
+				if etagMatches(r.Header.Get("If-None-Match"), meta.etag) {
+					w.WriteHeader(http.StatusNotModified)
+					return
+				}
+				if r.Method == http.MethodGet && len(meta.gzipBody) > 0 && acceptsGzip(r) {
+					if meta.contentType != "" {
+						w.Header().Set("Content-Type", meta.contentType)
+					}
+					w.Header().Set("Content-Encoding", "gzip")
+					w.Header().Add("Vary", "Accept-Encoding")
+					w.Header().Set("Content-Length", strconv.Itoa(len(meta.gzipBody)))
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write(meta.gzipBody)
+					return
+				}
+			}
+		}
 		fileServer.ServeHTTP(w, r)
 	})
 
-	return securityHeaders(mux)
+	return securityHeaders(gzipMiddleware(mux))
 }
 
 func (s *server) resolveBinary(name string) (string, bool) {
@@ -620,17 +660,7 @@ func (s *server) listSessionSubagents(ctx context.Context, sess *Session, active
 		activeStart time.Time
 	)
 	if sess.Source == "managed" || sess.Source == "" {
-		if hist, err := s.sessions.readHistory(sess.ID); err == nil {
-			for _, m := range hist {
-				if m.Role == "assistant" && len(m.Tools) > 0 {
-					for _, t := range m.Tools {
-						if strings.Contains(strings.ToLower(t.Name), "invoke_subagent") {
-							tools = append(tools, t)
-						}
-					}
-				}
-			}
-		}
+		tools = append(tools, s.sessions.readSubagentTools(sess.ID)...)
 	}
 	if activeRun != nil {
 		tools = append(tools, activeRun.Tools...)
@@ -693,12 +723,18 @@ func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	lite := r.URL.Query().Get("lite") == "1"
 	if sess, ok := s.sessions.get(id); ok {
-		activeRun := s.runs.snapshot(sess.ID)
+		var activeRun *ActiveRunSnapshot
+		if lite {
+			activeRun = s.runs.snapshotLite(sess.ID)
+		} else {
+			activeRun = s.runs.snapshot(sess.ID)
+		}
 		sess.Active = activeRun != nil
 		queued := s.runs.listQueue(sess.ID)
 		sess.QueuedCount = len(queued)
-		pres := s.currentPresence(r.Context())
+		pres := s.sessionPresence(r.Context(), sess)
 		s.markSessionPresence(sess, pres)
 		s.enrichManagedAgyTitle(sess, s.agyServiceTitles(r.Context()))
 		subagents := s.listSessionSubagents(r.Context(), sess, activeRun, pres)
@@ -716,11 +752,16 @@ func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		extID := strings.TrimPrefix(id, agySessionPrefix)
 		svcTitles := s.agyServiceTitles(r.Context())
 		if existing, ok := s.sessions.findByExternalID("agy", extID); ok {
-			activeRun := s.runs.snapshot(existing.ID)
+			var activeRun *ActiveRunSnapshot
+			if lite {
+				activeRun = s.runs.snapshotLite(existing.ID)
+			} else {
+				activeRun = s.runs.snapshot(existing.ID)
+			}
 			existing.Active = activeRun != nil
 			queued := s.runs.listQueue(existing.ID)
 			existing.QueuedCount = len(queued)
-			pres := s.currentPresence(r.Context())
+			pres := s.sessionPresence(r.Context(), existing)
 			s.markSessionPresence(existing, pres)
 			s.enrichManagedAgyTitle(existing, svcTitles)
 			subagents := s.listSessionSubagents(r.Context(), existing, activeRun, pres)
@@ -971,8 +1012,8 @@ func (s *server) runSessionTurnAsync(runCtx context.Context, cancelRun context.C
 					if extID == "" && len(tools) == 0 {
 						return
 					}
-					pres := s.currentPresence(runCtx)
-					subs := listAgySubagents(runCtx, s.agyBaseDir(), extID, tools, startedAt, pres.procLocks)
+					locks := s.currentProcLocks()
+					subs := listAgySubagents(runCtx, s.agyBaseDir(), extID, tools, startedAt, locks)
 					if len(subs) > 0 {
 						if run.setSubagents(subs) {
 							run.emit(StreamEvent{Type: "subagents", Subagents: subs})

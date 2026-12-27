@@ -1,0 +1,453 @@
+package main
+
+import (
+	"compress/gzip"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestGzipMiddlewareAndStaticETag(t *testing.T) {
+	srv, _, tok, _, _ := newTestServer(t, "agy", "codex")
+	h := srv.handler()
+
+	// 1. Versioned static asset gets gzip + ETag + immutable Cache-Control.
+	req := httptest.NewRequest(http.MethodGet, "/app.js?v=16", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /app.js?v=16 status = %d, want 200", rec.Code)
+	}
+	if got := rec.Header().Get("Content-Encoding"); got != "gzip" {
+		t.Fatalf("Content-Encoding = %q, want gzip", got)
+	}
+	if got := rec.Header().Get("Cache-Control"); !strings.Contains(got, "immutable") {
+		t.Fatalf("Cache-Control = %q, want immutable", got)
+	}
+	etag := rec.Header().Get("ETag")
+	if etag == "" {
+		t.Fatal("missing ETag header on /app.js?v=16")
+	}
+	gzSize := rec.Body.Len()
+	gr, err := gzip.NewReader(rec.Body)
+	if err != nil {
+		t.Fatalf("gzip.NewReader failed: %v", err)
+	}
+	raw, err := io.ReadAll(gr)
+	_ = gr.Close()
+	if err != nil {
+		t.Fatalf("gunzip /app.js failed: %v", err)
+	}
+	if len(raw) < 100000 || gzSize >= len(raw)/2 {
+		t.Fatalf("unexpected compression ratio: raw=%dB gzip=%dB", len(raw), gzSize)
+	}
+
+	// 2. Conditional GET with matching ETag returns 304 Not Modified and empty body.
+	req304 := httptest.NewRequest(http.MethodGet, "/app.js?v=16", nil)
+	req304.Header.Set("If-None-Match", etag)
+	req304.Header.Set("Accept-Encoding", "gzip")
+	rec304 := httptest.NewRecorder()
+	h.ServeHTTP(rec304, req304)
+	if rec304.Code != http.StatusNotModified {
+		t.Fatalf("If-None-Match status = %d, want 304", rec304.Code)
+	}
+	if rec304.Body.Len() != 0 {
+		t.Fatalf("304 body len = %d, want 0", rec304.Body.Len())
+	}
+	if got := rec304.Header().Get("Content-Encoding"); got != "" {
+		t.Fatalf("304 should not set Content-Encoding, got %q", got)
+	}
+
+	// 3. Unversioned /sw.js keeps no-cache and still supports ETag.
+	reqSW := httptest.NewRequest(http.MethodGet, "/sw.js", nil)
+	recSW := httptest.NewRecorder()
+	h.ServeHTTP(recSW, reqSW)
+	if got := recSW.Header().Get("Cache-Control"); got != "no-cache" {
+		t.Fatalf("/sw.js Cache-Control = %q, want no-cache", got)
+	}
+	if recSW.Header().Get("ETag") == "" {
+		t.Fatal("missing ETag on /sw.js")
+	}
+
+	// 4. PNG icons bypass gzip.
+	reqPNG := httptest.NewRequest(http.MethodGet, "/icon-192.png", nil)
+	reqPNG.Header.Set("Accept-Encoding", "gzip")
+	recPNG := httptest.NewRecorder()
+	h.ServeHTTP(recPNG, reqPNG)
+	if recPNG.Code != http.StatusOK {
+		t.Fatalf("GET /icon-192.png status = %d, want 200", recPNG.Code)
+	}
+	if got := recPNG.Header().Get("Content-Encoding"); got != "" {
+		t.Fatalf("PNG should bypass gzip, got Content-Encoding=%q", got)
+	}
+
+	// 5. JSON API compresses cleanly and respects gzip;q=0 opt-out.
+	reqAPI := httptest.NewRequest(http.MethodGet, "/api/meta", nil)
+	reqAPI.Header.Set("Authorization", "Bearer "+tok)
+	reqAPI.Header.Set("Accept-Encoding", "gzip")
+	recAPI := httptest.NewRecorder()
+	h.ServeHTTP(recAPI, reqAPI)
+	if recAPI.Code != http.StatusOK || recAPI.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("/api/meta gzip failed: code=%d enc=%q", recAPI.Code, recAPI.Header().Get("Content-Encoding"))
+	}
+	gr2, err := gzip.NewReader(recAPI.Body)
+	if err != nil {
+		t.Fatalf("gunzip /api/meta failed: %v", err)
+	}
+	var meta map[string]any
+	if err := json.NewDecoder(gr2).Decode(&meta); err != nil {
+		t.Fatalf("decode gunzipped /api/meta: %v", err)
+	}
+	_ = gr2.Close()
+
+	reqQ0 := httptest.NewRequest(http.MethodGet, "/api/meta", nil)
+	reqQ0.Header.Set("Authorization", "Bearer "+tok)
+	reqQ0.Header.Set("Accept-Encoding", "gzip;q=0")
+	recQ0 := httptest.NewRecorder()
+	h.ServeHTTP(recQ0, reqQ0)
+	if recQ0.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("gzip;q=0 should disable gzip, got %q", recQ0.Header().Get("Content-Encoding"))
+	}
+}
+
+func TestSessionStoreIncrementalHistoryIndex(t *testing.T) {
+	dir := t.TempDir()
+	root := t.TempDir()
+	store, err := newSessionStore(dir, []string{root})
+	if err != nil {
+		t.Fatalf("newSessionStore: %v", err)
+	}
+	sess, err := store.create("agy", root, "", "", "Index test", "")
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+
+	for i := 0; i < 30; i++ {
+		msg := Message{Role: "user", Text: "prompt"}
+		if i == 10 {
+			msg = Message{
+				Role: "assistant",
+				Text: "launching subagent 1",
+				Tools: []ToolEntry{{
+					Name:   "invoke_subagent",
+					Status: "done",
+					Input:  `{"Role":"Researcher"}`,
+					Output: `{"conversationId":"child-1"}`,
+				}},
+			}
+		}
+		if err := store.appendMessage(sess.ID, msg); err != nil {
+			t.Fatalf("appendMessage %d: %v", i, err)
+		}
+	}
+
+	win1, err := store.readHistoryWindow(sess.ID, 10, false, 0)
+	if err != nil {
+		t.Fatalf("readHistoryWindow 1: %v", err)
+	}
+	if win1.Total != 30 || len(win1.Messages) != 10 {
+		t.Fatalf("win1 total=%d len=%d, want 30/10", win1.Total, len(win1.Messages))
+	}
+	tools1 := store.readSubagentTools(sess.ID)
+	if len(tools1) != 1 || !strings.Contains(tools1[0].Output, "child-1") {
+		t.Fatalf("tools1 = %+v, want 1 child-1 tool", tools1)
+	}
+
+	// Append more messages including a second subagent tool call (tests incremental tail scan).
+	if err := store.appendMessage(sess.ID, Message{
+		Role: "assistant",
+		Text: "launching subagent 2",
+		Tools: []ToolEntry{{
+			Name:   "invoke_subagent",
+			Status: "done",
+			Input:  `{"Role":"Verifier"}`,
+			Output: `{"conversationId":"child-2"}`,
+		}},
+	}); err != nil {
+		t.Fatalf("appendMessage 31: %v", err)
+	}
+
+	win2, err := store.readHistoryWindow(sess.ID, 5, false, 0)
+	if err != nil {
+		t.Fatalf("readHistoryWindow 2: %v", err)
+	}
+	if win2.Total != 31 || len(win2.Messages) != 5 {
+		t.Fatalf("win2 total=%d len=%d, want 31/5", win2.Total, len(win2.Messages))
+	}
+	tools2 := store.readSubagentTools(sess.ID)
+	if len(tools2) != 2 || !strings.Contains(tools2[1].Output, "child-2") {
+		t.Fatalf("tools2 = %+v, want 2 tools ending with child-2", tools2)
+	}
+
+	if err := store.delete(sess.ID); err != nil {
+		t.Fatalf("delete session: %v", err)
+	}
+	if got := store.readSubagentTools(sess.ID); len(got) != 0 {
+		t.Fatalf("deleted session still returned tools: %+v", got)
+	}
+}
+
+func TestIncrementalChildTranscriptSummary(t *testing.T) {
+	base := t.TempDir()
+	childID := "child-inc-test-1"
+	logDir := filepath.Join(base, "brain", childID, ".system_generated", "logs")
+	if err := os.MkdirAll(logDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	path := filepath.Join(logDir, "transcript.jsonl")
+
+	line1 := `{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-27T09:00:00Z","content":"check files"}` + "\n"
+	line2 := `{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-27T09:00:02Z","model":"gemini-test","tool_calls":[{"name":"read_file","args":{"Path":"a.go"}}]}` + "\n"
+	if err := os.WriteFile(path, []byte(line1+line2), 0o600); err != nil {
+		t.Fatalf("write initial transcript: %v", err)
+	}
+
+	sum1, ok := readChildTranscriptSummary(base, childID)
+	if !ok {
+		t.Fatal("readChildTranscriptSummary initial returned false")
+	}
+	if sum1.StepCount != 2 || !sum1.PendingTool || len(sum1.Tools) != 1 || sum1.Tools[0].Status != "running" {
+		t.Fatalf("sum1 unexpected: %+v", sum1)
+	}
+
+	// Append tool result + final planner response (tests incremental seek+parse).
+	line3 := `{"step_index":2,"type":"GENERIC","created_at":"2026-12-27T09:00:04Z","content":"file contents ok"}` + "\n"
+	line4 := `{"step_index":3,"type":"PLANNER_RESPONSE","created_at":"2026-12-27T09:00:06Z","content":"All checks passed."}` + "\n"
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatalf("open append: %v", err)
+	}
+	if _, err := f.WriteString(line3 + line4); err != nil {
+		_ = f.Close()
+		t.Fatalf("append transcript: %v", err)
+	}
+	_ = f.Close()
+
+	sum2, ok := readChildTranscriptSummary(base, childID)
+	if !ok {
+		t.Fatal("readChildTranscriptSummary incremental returned false")
+	}
+	if sum2.StepCount != 4 || sum2.PendingTool || sum2.LatestOutput != "All checks passed." || len(sum2.Tools) != 1 || sum2.Tools[0].Status != "done" {
+		t.Fatalf("sum2 unexpected: %+v", sum2)
+	}
+}
+
+func TestSQLiteDBStatKeyTracksWAL(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "conversation_summaries.db")
+	if err := os.WriteFile(dbPath, []byte("db"), 0o600); err != nil {
+		t.Fatalf("write db: %v", err)
+	}
+	k1, ok := sqliteDBStatKey(dbPath)
+	if !ok || k1 == "" {
+		t.Fatal("expected valid stat key")
+	}
+	walPath := dbPath + "-wal"
+	if err := os.WriteFile(walPath, []byte("wal-frame-1"), 0o600); err != nil {
+		t.Fatalf("write wal: %v", err)
+	}
+	k2, ok := sqliteDBStatKey(dbPath)
+	if !ok || k2 == k1 {
+		t.Fatalf("expected stat key to change on WAL write: k1=%q k2=%q", k1, k2)
+	}
+}
+
+func TestGetSessionLiteModeOmitsLargeBuffers(t *testing.T) {
+	srv, _, tok, _, _ := newTestServer(t, "agy", "codex")
+	h := srv.handler()
+
+	sess, err := srv.sessions.create("agy", srv.sessions.roots()[0], "", "", "Lite test", "")
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	run, err := srv.runs.start(sess.ID, func() {})
+	if err != nil {
+		t.Fatalf("start run: %v", err)
+	}
+	defer srv.runs.finish(sess.ID, run)
+
+	run.recordEvent(StreamEvent{Type: "thinking", Text: strings.Repeat("thought ", 500)})
+	run.recordEvent(StreamEvent{Type: "delta", Text: strings.Repeat("answer ", 500)})
+
+	// Full snapshot includes text & thinking.
+	reqFull := httptest.NewRequest(http.MethodGet, "/api/sessions/"+sess.ID+"?limit=1", nil)
+	reqFull.Header.Set("Authorization", "Bearer "+tok)
+	recFull := httptest.NewRecorder()
+	h.ServeHTTP(recFull, reqFull)
+	var fullResp struct {
+		Active    bool               `json:"active"`
+		ActiveRun *ActiveRunSnapshot `json:"active_run"`
+	}
+	if err := json.Unmarshal(recFull.Body.Bytes(), &fullResp); err != nil {
+		t.Fatalf("decode full: %v", err)
+	}
+	if !fullResp.Active || fullResp.ActiveRun == nil || len(fullResp.ActiveRun.Text) < 1000 {
+		t.Fatalf("full snapshot missing text: %+v", fullResp)
+	}
+
+	// Lite snapshot omits text & thinking while preserving phase/active state.
+	reqLite := httptest.NewRequest(http.MethodGet, "/api/sessions/"+sess.ID+"?limit=1&lite=1", nil)
+	reqLite.Header.Set("Authorization", "Bearer "+tok)
+	recLite := httptest.NewRecorder()
+	h.ServeHTTP(recLite, reqLite)
+	var liteResp struct {
+		Active    bool               `json:"active"`
+		ActiveRun *ActiveRunSnapshot `json:"active_run"`
+	}
+	if err := json.Unmarshal(recLite.Body.Bytes(), &liteResp); err != nil {
+		t.Fatalf("decode lite: %v", err)
+	}
+	if !liteResp.Active || liteResp.ActiveRun == nil || liteResp.ActiveRun.Phase != "streaming" {
+		t.Fatalf("lite snapshot missing status: %+v", liteResp)
+	}
+	if liteResp.ActiveRun.Text != "" || liteResp.ActiveRun.Thinking != "" {
+		t.Fatalf("lite snapshot should omit text/thinking, got len=%d/%d", len(liteResp.ActiveRun.Text), len(liteResp.ActiveRun.Thinking))
+	}
+}
+
+func TestOIDCDiscoveryCaching(t *testing.T) {
+	var discoveryHits atomic.Int32
+	var jwksHits atomic.Int32
+	var issuer string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			discoveryHits.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"issuer":                                issuer,
+				"authorization_endpoint":                issuer + "/authorize",
+				"token_endpoint":                        issuer + "/token",
+				"jwks_uri":                              issuer + "/jwks",
+				"response_types_supported":              []string{"code"},
+				"subject_types_supported":               []string{"public"},
+				"id_token_signing_alg_values_supported": []string{"EdDSA"},
+			})
+		case "/jwks":
+			jwksHits.Add(1)
+			_, _ = w.Write([]byte(`{"keys":[]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+	issuer = ts.URL
+
+	mgr := newOIDCManager(&OIDCConfig{
+		Issuer:       issuer,
+		ClientID:     "mbx-test",
+		ClientSecret: "secret",
+		RedirectURL:  "http://127.0.0.1:7348/auth/oidc/callback",
+	}, []byte("0123456789abcdef0123456789abcdef"))
+
+	if _, err := mgr.discover(); err != nil {
+		t.Fatalf("discover 1: %v", err)
+	}
+	if _, err := mgr.discover(); err != nil {
+		t.Fatalf("discover 2: %v", err)
+	}
+	if discoveryHits.Load() != 1 || jwksHits.Load() != 1 {
+		t.Fatalf("expected 1 cached discovery/jwks hit, got %d/%d", discoveryHits.Load(), jwksHits.Load())
+	}
+	if _, err := mgr.discoverCached(true); err != nil {
+		t.Fatalf("discover force refresh: %v", err)
+	}
+	if discoveryHits.Load() != 2 || jwksHits.Load() != 2 {
+		t.Fatalf("expected 2 hits after forced refresh, got %d/%d", discoveryHits.Load(), jwksHits.Load())
+	}
+}
+
+func BenchmarkReadHistoryWindowCached(b *testing.B) {
+	dir := b.TempDir()
+	root := b.TempDir()
+	store, err := newSessionStore(dir, []string{root})
+	if err != nil {
+		b.Fatalf("newSessionStore: %v", err)
+	}
+	sess, err := store.create("agy", root, "", "", "Bench", "")
+	if err != nil {
+		b.Fatalf("create: %v", err)
+	}
+	payload := strings.Repeat("markdown paragraph with code and tables ", 20)
+	for i := 0; i < 150; i++ {
+		_ = store.appendMessage(sess.ID, Message{
+			Role:      "assistant",
+			Text:      payload,
+			CreatedAt: time.Now().UTC(),
+		})
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := store.readHistoryWindow(sess.ID, 40, false, 0); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkReadSubagentToolsCached(b *testing.B) {
+	dir := b.TempDir()
+	root := b.TempDir()
+	store, err := newSessionStore(dir, []string{root})
+	if err != nil {
+		b.Fatalf("newSessionStore: %v", err)
+	}
+	sess, err := store.create("agy", root, "", "", "Bench", "")
+	if err != nil {
+		b.Fatalf("create: %v", err)
+	}
+	payload := strings.Repeat("assistant message content ", 30)
+	for i := 0; i < 150; i++ {
+		msg := Message{Role: "assistant", Text: payload}
+		if i == 75 {
+			msg.Tools = []ToolEntry{{Name: "invoke_subagent", Status: "done", Output: `{"conversationId":"sub-1"}`}}
+		}
+		_ = store.appendMessage(sess.ID, msg)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if got := store.readSubagentTools(sess.ID); len(got) != 1 {
+			b.Fatalf("got %d tools", len(got))
+		}
+	}
+}
+
+func BenchmarkGzipAppJS(b *testing.B) {
+	tmp := b.TempDir()
+	auth, err := newTokenAuth("benchmark-token-0123456789abcdef")
+	if err != nil {
+		b.Fatal(err)
+	}
+	sessions, err := newSessionStore(tmp, []string{tmp})
+	if err != nil {
+		b.Fatal(err)
+	}
+	uploads, err := newUploadStore(tmp)
+	if err != nil {
+		b.Fatal(err)
+	}
+	srv := &server{
+		auth:     auth,
+		sessions: sessions,
+		uploads:  uploads,
+		runs:     newRunManager(),
+	}
+	h := srv.handler()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/app.js?v=16", nil)
+		req.Header.Set("Accept-Encoding", "gzip")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			b.Fatalf("status=%d", rec.Code)
+		}
+	}
+}

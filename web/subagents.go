@@ -63,9 +63,13 @@ type childTranscriptSummary struct {
 }
 
 type childSummaryCacheEntry struct {
-	size    int64
-	modNano int64
-	summary childTranscriptSummary
+	size          int64
+	modNano       int64
+	summary       childTranscriptSummary
+	allTools      []ToolEntry
+	pendingStart  int
+	lastThinking  string
+	lastToolLabel string
 }
 
 var (
@@ -74,6 +78,12 @@ var (
 
 	childSummaryCacheMu sync.Mutex
 	childSummaryCache   = make(map[string]childSummaryCacheEntry)
+
+	subagentSQLiteCacheMu sync.Mutex
+	subagentSQLiteCache   = make(map[string][]dbSubagentRow)
+
+	runningSubagentsCountCacheMu sync.Mutex
+	runningSubagentsCountCache   = make(map[string]map[string]int)
 
 	subagentConvIDRe = regexp.MustCompile(`"conversationId"\s*:\s*"([a-zA-Z0-9._-]+)"`)
 )
@@ -317,9 +327,18 @@ func queryAgySubagentsSQLite(ctx context.Context, base, parentExternalID string)
 		return nil
 	}
 	dbPath := filepath.Join(base, "conversation_summaries.db")
-	if _, err := os.Stat(dbPath); err != nil {
+	dbKey, ok := sqliteDBStatKey(dbPath)
+	if !ok {
 		return nil
 	}
+	cacheKey := dbKey + "|" + parentExternalID
+	subagentSQLiteCacheMu.Lock()
+	if cached, hit := subagentSQLiteCache[cacheKey]; hit {
+		subagentSQLiteCacheMu.Unlock()
+		return append([]dbSubagentRow(nil), cached...)
+	}
+	subagentSQLiteCacheMu.Unlock()
+
 	sqliteBin, err := exec.LookPath("sqlite3")
 	if err != nil {
 		return nil
@@ -341,13 +360,21 @@ func queryAgySubagentsSQLite(ctx context.Context, base, parentExternalID string)
 
 	cmd := exec.CommandContext(qctx, sqliteBin, "-readonly", "-cmd", ".timeout 1000", "-json", dbPath, query)
 	out, err := cmd.Output()
-	if err != nil || len(strings.TrimSpace(string(out))) == 0 {
+	if err != nil {
 		return nil
 	}
 	var rows []dbSubagentRow
-	if err := json.Unmarshal(out, &rows); err != nil {
-		return nil
+	if len(strings.TrimSpace(string(out))) > 0 {
+		if err := json.Unmarshal(out, &rows); err != nil {
+			return nil
+		}
 	}
+	subagentSQLiteCacheMu.Lock()
+	if len(subagentSQLiteCache) >= 64 {
+		subagentSQLiteCache = make(map[string][]dbSubagentRow)
+	}
+	subagentSQLiteCache[cacheKey] = append([]dbSubagentRow(nil), rows...)
+	subagentSQLiteCacheMu.Unlock()
 	return rows
 }
 
@@ -358,9 +385,24 @@ func countRunningAgySubagentsByParent(ctx context.Context, base string, procLock
 		return nil
 	}
 	dbPath := filepath.Join(base, "conversation_summaries.db")
-	if _, err := os.Stat(dbPath); err != nil {
+	dbKey, ok := sqliteDBStatKey(dbPath)
+	if !ok {
 		return nil
 	}
+	runningSubagentsCountCacheMu.Lock()
+	if cached, hit := runningSubagentsCountCache[dbKey]; hit {
+		runningSubagentsCountCacheMu.Unlock()
+		if len(cached) == 0 {
+			return nil
+		}
+		cp := make(map[string]int, len(cached))
+		for k, v := range cached {
+			cp[k] = v
+		}
+		return cp
+	}
+	runningSubagentsCountCacheMu.Unlock()
+
 	sqliteBin, err := exec.LookPath("sqlite3")
 	if err != nil {
 		return nil
@@ -379,41 +421,53 @@ func countRunningAgySubagentsByParent(ctx context.Context, base string, procLock
 
 	cmd := exec.CommandContext(qctx, sqliteBin, "-readonly", "-cmd", ".timeout 1000", "-json", dbPath, query)
 	out, err := cmd.Output()
-	if err != nil || len(strings.TrimSpace(string(out))) == 0 {
-		return nil
-	}
-	var rows []struct {
-		ConversationID  string `json:"conversation_id"`
-		ParentID        string `json:"parent_id"`
-		SpawnerID       string `json:"spawner_id"`
-		Status          string `json:"status"`
-		NotFullyIdle    int    `json:"not_fully_idle"`
-		Killed          int    `json:"killed"`
-		HasWaitingSteps int    `json:"has_waiting_steps"`
-	}
-	if err := json.Unmarshal(out, &rows); err != nil {
+	if err != nil {
 		return nil
 	}
 	counts := make(map[string]int)
-	seen := make(map[string]bool)
-	for _, r := range rows {
-		if r.Killed != 0 || strings.Contains(strings.ToUpper(r.Status), "CANCEL") {
-			continue
+	if len(strings.TrimSpace(string(out))) > 0 {
+		var rows []struct {
+			ConversationID  string `json:"conversation_id"`
+			ParentID        string `json:"parent_id"`
+			SpawnerID       string `json:"spawner_id"`
+			Status          string `json:"status"`
+			NotFullyIdle    int    `json:"not_fully_idle"`
+			Killed          int    `json:"killed"`
+			HasWaitingSteps int    `json:"has_waiting_steps"`
 		}
-		parent := r.ParentID
-		if parent == "" {
-			parent = r.SpawnerID
+		if err := json.Unmarshal(out, &rows); err != nil {
+			return nil
 		}
-		if parent == "" || !safeIDRe.MatchString(parent) {
-			continue
+		seen := make(map[string]bool)
+		for _, r := range rows {
+			if r.Killed != 0 || strings.Contains(strings.ToUpper(r.Status), "CANCEL") {
+				continue
+			}
+			parent := r.ParentID
+			if parent == "" {
+				parent = r.SpawnerID
+			}
+			if parent == "" || !safeIDRe.MatchString(parent) {
+				continue
+			}
+			key := parent + ":" + r.ConversationID
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			counts[parent]++
 		}
-		key := parent + ":" + r.ConversationID
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		counts[parent]++
 	}
+	runningSubagentsCountCacheMu.Lock()
+	if len(runningSubagentsCountCache) >= 16 {
+		runningSubagentsCountCache = make(map[string]map[string]int)
+	}
+	stored := make(map[string]int, len(counts))
+	for k, v := range counts {
+		stored[k] = v
+	}
+	runningSubagentsCountCache[dbKey] = stored
+	runningSubagentsCountCacheMu.Unlock()
 	if len(counts) == 0 {
 		return nil
 	}
@@ -452,14 +506,22 @@ func readChildTranscriptSummary(base, childID string) (childTranscriptSummary, b
 	size := info.Size()
 	modNano := info.ModTime().UnixNano()
 
+	var baseCached *childSummaryCacheEntry
 	childSummaryCacheMu.Lock()
-	if cached, ok := childSummaryCache[path]; ok && cached.size == size && cached.modNano == modNano {
-		sum := cached.summary
-		if len(sum.Tools) > 0 {
-			sum.Tools = append([]ToolEntry(nil), sum.Tools...)
+	if cached, ok := childSummaryCache[path]; ok {
+		if cached.size == size && cached.modNano == modNano {
+			sum := cached.summary
+			if len(sum.Tools) > 0 {
+				sum.Tools = append([]ToolEntry(nil), sum.Tools...)
+			}
+			childSummaryCacheMu.Unlock()
+			return sum, true
 		}
-		childSummaryCacheMu.Unlock()
-		return sum, true
+		if size > cached.size && modNano >= cached.modNano {
+			cp := cached
+			cp.allTools = append([]ToolEntry(nil), cached.allTools...)
+			baseCached = &cp
+		}
 	}
 	childSummaryCacheMu.Unlock()
 
@@ -475,96 +537,128 @@ func readChildTranscriptSummary(base, childID string) (childTranscriptSummary, b
 		pendingStart  int
 		lastThinking  string
 		lastToolLabel string
+		offset        int64
 	)
+	if baseCached != nil {
+		if _, serr := f.Seek(baseCached.size, io.SeekStart); serr == nil {
+			sum = baseCached.summary
+			sum.CurrentActivity = ""
+			sum.Tools = nil
+			allTools = baseCached.allTools
+			pendingStart = baseCached.pendingStart
+			lastThinking = baseCached.lastThinking
+			lastToolLabel = baseCached.lastToolLabel
+			offset = baseCached.size
+		}
+	}
 
 	reader := bufio.NewReaderSize(f, 64*1024)
 	for {
 		raw, readErr := reader.ReadBytes('\n')
+		offset += int64(len(raw))
 		line := bytes.TrimSpace(raw)
 		if len(line) > 0 {
 			typ := extractTopLevelJSONString(line, "type")
-			var rec struct {
-				StepIndex int    `json:"step_index"`
-				Type      string `json:"type"`
-				CreatedAt string `json:"created_at"`
-				Model     string `json:"model"`
-				Content   string `json:"content"`
-				Thinking  string `json:"thinking"`
-				Error     string `json:"error"`
-				ToolCalls []struct {
-					Name string          `json:"name"`
-					Args json.RawMessage `json:"args"`
-				} `json:"tool_calls"`
-			}
-			if json.Unmarshal(line, &rec) == nil {
-				ts := parseAgyTime(rec.CreatedAt)
-				if !ts.IsZero() {
-					if sum.StartedAt.IsZero() {
-						sum.StartedAt = ts
-					}
-					sum.UpdatedAt = ts
+			switch typ {
+			case "PLANNER_RESPONSE", "GENERIC", "ERROR_MESSAGE":
+				var rec struct {
+					StepIndex int    `json:"step_index"`
+					CreatedAt string `json:"created_at"`
+					Model     string `json:"model"`
+					Content   string `json:"content"`
+					Thinking  string `json:"thinking"`
+					Error     string `json:"error"`
+					ToolCalls []struct {
+						Name string          `json:"name"`
+						Args json.RawMessage `json:"args"`
+					} `json:"tool_calls"`
 				}
-				if rec.StepIndex+1 > sum.StepCount {
-					sum.StepCount = rec.StepIndex + 1
-				}
-				sum.LastRecordType = typ
-				switch typ {
-				case "PLANNER_RESPONSE":
-					if rec.Model != "" {
-						sum.Model = rec.Model
+				if json.Unmarshal(line, &rec) == nil {
+					ts := parseAgyTime(rec.CreatedAt)
+					if !ts.IsZero() {
+						if sum.StartedAt.IsZero() {
+							sum.StartedAt = ts
+						}
+						sum.UpdatedAt = ts
 					}
-					if strings.TrimSpace(rec.Thinking) != "" {
-						lastThinking = firstLineTitle(rec.Thinking, 120)
+					if rec.StepIndex+1 > sum.StepCount {
+						sum.StepCount = rec.StepIndex + 1
 					}
-					if strings.TrimSpace(rec.Content) != "" {
-						sum.LatestOutput = truncateRaw(rec.Content, 800)
-					}
-					pendingStart = len(allTools)
-					for _, tc := range rec.ToolCalls {
-						inStr := formatSubagentToolInput(tc.Args)
-						if strings.EqualFold(tc.Name, "send_message") {
-							var args map[string]json.RawMessage
-							if json.Unmarshal(tc.Args, &args) == nil {
-								if msg := unquoteAgyArg(args["Message"]); msg != "" {
-									sum.LatestOutput = truncateRaw(msg, 800)
+					sum.LastRecordType = typ
+					switch typ {
+					case "PLANNER_RESPONSE":
+						if rec.Model != "" {
+							sum.Model = rec.Model
+						}
+						if strings.TrimSpace(rec.Thinking) != "" {
+							lastThinking = firstLineTitle(rec.Thinking, 120)
+						}
+						if strings.TrimSpace(rec.Content) != "" {
+							sum.LatestOutput = truncateRaw(rec.Content, 800)
+						}
+						pendingStart = len(allTools)
+						for _, tc := range rec.ToolCalls {
+							inStr := formatSubagentToolInput(tc.Args)
+							if strings.EqualFold(tc.Name, "send_message") {
+								var args map[string]json.RawMessage
+								if json.Unmarshal(tc.Args, &args) == nil {
+									if msg := unquoteAgyArg(args["Message"]); msg != "" {
+										sum.LatestOutput = truncateRaw(msg, 800)
+									}
+								}
+							}
+							allTools = append(allTools, ToolEntry{
+								Name:   tc.Name,
+								Status: "running",
+								Input:  inStr,
+							})
+							lastToolLabel = formatToolDisplay(tc.Name, inStr)
+						}
+						sum.PendingTool = len(rec.ToolCalls) > 0
+						if len(rec.ToolCalls) == 0 {
+							// Mark any earlier tools done.
+							for i := range allTools {
+								if !isTerminalToolStatus(allTools[i].Status) {
+									allTools[i].Status = "done"
 								}
 							}
 						}
-						allTools = append(allTools, ToolEntry{
-							Name:   tc.Name,
-							Status: "running",
-							Input:  inStr,
-						})
-						lastToolLabel = formatToolDisplay(tc.Name, inStr)
-					}
-					sum.PendingTool = len(rec.ToolCalls) > 0
-					if len(rec.ToolCalls) == 0 {
-						// Mark any earlier tools done.
-						for i := range allTools {
-							if !isTerminalToolStatus(allTools[i].Status) {
-								allTools[i].Status = "done"
-							}
+					case "GENERIC":
+						if pendingStart < len(allTools) {
+							allTools[pendingStart].Status = "done"
+							allTools[pendingStart].Output = truncateRaw(rec.Content, 300)
+							pendingStart++
+							sum.PendingTool = pendingStart < len(allTools)
 						}
+					case "ERROR_MESSAGE":
+						if strings.TrimSpace(rec.Error) != "" {
+							sum.Error = truncateRaw(rec.Error, 400)
+						}
+						sum.PendingTool = false
 					}
-				case "GENERIC":
-					if pendingStart < len(allTools) {
-						allTools[pendingStart].Status = "done"
-						allTools[pendingStart].Output = truncateRaw(rec.Content, 300)
-						pendingStart++
-						sum.PendingTool = pendingStart < len(allTools)
+				}
+			default:
+				// Lightweight parse for non-planner/generic lines (avoids allocating huge content fields).
+				var meta struct {
+					StepIndex int    `json:"step_index"`
+					CreatedAt string `json:"created_at"`
+				}
+				if json.Unmarshal(line, &meta) == nil {
+					ts := parseAgyTime(meta.CreatedAt)
+					if !ts.IsZero() {
+						if sum.StartedAt.IsZero() {
+							sum.StartedAt = ts
+						}
+						sum.UpdatedAt = ts
 					}
-				case "ERROR_MESSAGE":
-					if strings.TrimSpace(rec.Error) != "" {
-						sum.Error = truncateRaw(rec.Error, 400)
+					if meta.StepIndex+1 > sum.StepCount {
+						sum.StepCount = meta.StepIndex + 1
 					}
-					sum.PendingTool = false
+					sum.LastRecordType = typ
 				}
 			}
 		}
 		if readErr != nil {
-			if readErr == io.EOF {
-				break
-			}
 			break
 		}
 	}
@@ -600,13 +694,27 @@ func readChildTranscriptSummary(base, childID string) (childTranscriptSummary, b
 	}
 
 	childSummaryCacheMu.Lock()
-	if len(childSummaryCache) >= 128 {
-		childSummaryCache = make(map[string]childSummaryCacheEntry)
+	if len(childSummaryCache) >= 256 {
+		dropped := 0
+		for k := range childSummaryCache {
+			if k == path {
+				continue
+			}
+			delete(childSummaryCache, k)
+			dropped++
+			if dropped >= 128 {
+				break
+			}
+		}
 	}
 	childSummaryCache[path] = childSummaryCacheEntry{
-		size:    size,
-		modNano: modNano,
-		summary: sum,
+		size:          offset,
+		modNano:       modNano,
+		summary:       sum,
+		allTools:      append([]ToolEntry(nil), allTools...),
+		pendingStart:  pendingStart,
+		lastThinking:  lastThinking,
+		lastToolLabel: lastToolLabel,
 	}
 	childSummaryCacheMu.Unlock()
 	if len(sum.Tools) > 0 {

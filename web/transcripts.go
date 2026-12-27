@@ -87,13 +87,53 @@ type promptCacheEntry struct {
 	prompt  string
 }
 
+type annotationTitleCacheEntry struct {
+	size    int64
+	modNano int64
+	title   string
+}
+
 var (
 	transcriptCacheMu sync.Mutex
 	transcriptCache   []transcriptIndexEntry
 
 	firstPromptCacheMu sync.Mutex
 	firstPromptCache   = make(map[string]promptCacheEntry)
+
+	annotationTitleCacheMu sync.Mutex
+	annotationTitleCache   = make(map[string]annotationTitleCacheEntry)
+
+	sqliteSummariesCacheMu sync.Mutex
+	sqliteSummariesCache   = make(map[string][]agySummaryRow)
+
+	lockedParentsCacheMu sync.Mutex
+	lockedParentsCache   = make(map[string]map[string]bool)
+
+	agyServiceHTTPClient = &http.Client{
+		Timeout: 1500 * time.Millisecond,
+		Transport: &http.Transport{
+			MaxIdleConns:        4,
+			MaxIdleConnsPerHost: 4,
+			IdleConnTimeout:     60 * time.Second,
+		},
+	}
 )
+
+// sqliteDBStatKey returns a cache key reflecting both the SQLite database file
+// and its companion WAL file (if present) so cached query results invalidate
+// immediately on any write without spawning sqlite3 on unchanged data.
+func sqliteDBStatKey(dbPath string) (string, bool) {
+	info, err := os.Stat(dbPath)
+	if err != nil {
+		return "", false
+	}
+	var walSize, walMod int64
+	if walInfo, werr := os.Stat(dbPath + "-wal"); werr == nil {
+		walSize = walInfo.Size()
+		walMod = walInfo.ModTime().UnixNano()
+	}
+	return fmt.Sprintf("%s|%d|%d|%d|%d", dbPath, info.Size(), info.ModTime().UnixNano(), walSize, walMod), true
+}
 
 var genericAgyTitleRe = regexp.MustCompile(`(?i)^conversation[\s_-]+[0-9a-f-]+$`)
 
@@ -153,8 +193,7 @@ func fetchAgyServiceTitles(ctx context.Context, addr, csrfToken string) map[stri
 	req.Header.Set("Connect-Protocol-Version", "1")
 	req.Header.Set("x-antigravity-csrf-token", csrfToken)
 
-	client := &http.Client{Timeout: 1500 * time.Millisecond}
-	res, err := client.Do(req)
+	res, err := agyServiceHTTPClient.Do(req)
 	if err != nil {
 		return nil
 	}
@@ -206,6 +245,20 @@ func readAgyAnnotationTitle(base, conversationID string) string {
 	if !pathWithin(path, annDir) {
 		return ""
 	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return ""
+	}
+	size := info.Size()
+	modNano := info.ModTime().UnixNano()
+
+	annotationTitleCacheMu.Lock()
+	if cached, ok := annotationTitleCache[path]; ok && cached.size == size && cached.modNano == modNano {
+		annotationTitleCacheMu.Unlock()
+		return cached.title
+	}
+	annotationTitleCacheMu.Unlock()
+
 	f, err := os.Open(path)
 	if err != nil {
 		return ""
@@ -215,7 +268,29 @@ func readAgyAnnotationTitle(base, conversationID string) string {
 	if err != nil {
 		return ""
 	}
-	return parsePbtxtTitle(string(raw))
+	title := parsePbtxtTitle(string(raw))
+
+	annotationTitleCacheMu.Lock()
+	if len(annotationTitleCache) >= 512 {
+		dropped := 0
+		for k := range annotationTitleCache {
+			if k == path {
+				continue
+			}
+			delete(annotationTitleCache, k)
+			dropped++
+			if dropped >= 256 {
+				break
+			}
+		}
+	}
+	annotationTitleCache[path] = annotationTitleCacheEntry{
+		size:    size,
+		modNano: modNano,
+		title:   title,
+	}
+	annotationTitleCacheMu.Unlock()
+	return title
 }
 
 func parsePbtxtTitle(raw string) string {
@@ -401,10 +476,27 @@ func lockedAgyParentIDs(ctx context.Context, base string, procLocks map[string]b
 	if len(lockedIDs) == 0 {
 		return nil
 	}
+	sort.Strings(lockedIDs)
 	dbPath := filepath.Join(base, "conversation_summaries.db")
-	if _, err := os.Stat(dbPath); err != nil {
+	dbKey, ok := sqliteDBStatKey(dbPath)
+	if !ok {
 		return nil
 	}
+	cacheKey := dbKey + "|" + strings.Join(lockedIDs, ",")
+	lockedParentsCacheMu.Lock()
+	if cached, hit := lockedParentsCache[cacheKey]; hit {
+		lockedParentsCacheMu.Unlock()
+		if len(cached) == 0 {
+			return nil
+		}
+		cp := make(map[string]bool, len(cached))
+		for k, v := range cached {
+			cp[k] = v
+		}
+		return cp
+	}
+	lockedParentsCacheMu.Unlock()
+
 	sqliteBin, err := exec.LookPath("sqlite3")
 	if err != nil {
 		return nil
@@ -420,25 +512,37 @@ func lockedAgyParentIDs(ctx context.Context, base string, procLocks map[string]b
 		"FROM conversation_summaries WHERE conversation_id IN (" + strings.Join(quoted, ",") + ");"
 	cmd := exec.CommandContext(qctx, sqliteBin, "-readonly", "-cmd", ".timeout 1000", "-json", dbPath, query)
 	out, err := cmd.Output()
-	if err != nil || len(strings.TrimSpace(string(out))) == 0 {
-		return nil
-	}
-	var rows []struct {
-		ParentID  string `json:"parent_id"`
-		SpawnerID string `json:"spawner_id"`
-	}
-	if err := json.Unmarshal(out, &rows); err != nil {
+	if err != nil {
 		return nil
 	}
 	parents := make(map[string]bool)
-	for _, r := range rows {
-		if safeIDRe.MatchString(r.ParentID) {
-			parents[r.ParentID] = true
+	if len(strings.TrimSpace(string(out))) > 0 {
+		var rows []struct {
+			ParentID  string `json:"parent_id"`
+			SpawnerID string `json:"spawner_id"`
 		}
-		if safeIDRe.MatchString(r.SpawnerID) {
-			parents[r.SpawnerID] = true
+		if err := json.Unmarshal(out, &rows); err != nil {
+			return nil
+		}
+		for _, r := range rows {
+			if safeIDRe.MatchString(r.ParentID) {
+				parents[r.ParentID] = true
+			}
+			if safeIDRe.MatchString(r.SpawnerID) {
+				parents[r.SpawnerID] = true
+			}
 		}
 	}
+	lockedParentsCacheMu.Lock()
+	if len(lockedParentsCache) >= 32 {
+		lockedParentsCache = make(map[string]map[string]bool)
+	}
+	stored := make(map[string]bool, len(parents))
+	for k, v := range parents {
+		stored[k] = v
+	}
+	lockedParentsCache[cacheKey] = stored
+	lockedParentsCacheMu.Unlock()
 	if len(parents) == 0 {
 		return nil
 	}
@@ -538,9 +642,18 @@ type agySummaryRow struct {
 
 func queryAgySummariesSQLite(ctx context.Context, base string, limit int) ([]agySummaryRow, bool) {
 	dbPath := filepath.Join(base, "conversation_summaries.db")
-	if _, err := os.Stat(dbPath); err != nil {
+	dbKey, ok := sqliteDBStatKey(dbPath)
+	if !ok {
 		return nil, false
 	}
+	cacheKey := dbKey + "|" + itoa(limit)
+	sqliteSummariesCacheMu.Lock()
+	if cached, hit := sqliteSummariesCache[cacheKey]; hit {
+		sqliteSummariesCacheMu.Unlock()
+		return append([]agySummaryRow(nil), cached...), true
+	}
+	sqliteSummariesCacheMu.Unlock()
+
 	sqliteBin, err := exec.LookPath("sqlite3")
 	if err != nil {
 		return nil, false
@@ -568,6 +681,12 @@ func queryAgySummariesSQLite(ctx context.Context, base string, limit int) ([]agy
 	if err := json.Unmarshal(out, &rows); err != nil {
 		return nil, false
 	}
+	sqliteSummariesCacheMu.Lock()
+	if len(sqliteSummariesCache) >= 16 {
+		sqliteSummariesCache = make(map[string][]agySummaryRow)
+	}
+	sqliteSummariesCache[cacheKey] = append([]agySummaryRow(nil), rows...)
+	sqliteSummariesCacheMu.Unlock()
 	return rows, true
 }
 
@@ -647,33 +766,45 @@ func listAgySummariesFromFiles(base string, limit int, svcTitles map[string]agyS
 	if len(seen) == 0 {
 		return nil
 	}
-	result := make([]Session, 0, len(seen))
+	type candidate struct {
+		id string
+		ts time.Time
+	}
+	cands := make([]candidate, 0, len(seen))
 	for id, ts := range seen {
+		cands = append(cands, candidate{id: id, ts: ts})
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if !cands[i].ts.Equal(cands[j].ts) {
+			return cands[i].ts.After(cands[j].ts)
+		}
+		return cands[i].id < cands[j].id
+	})
+	capOut := limit
+	if capOut <= 0 || capOut > len(cands) {
+		capOut = len(cands)
+	}
+	result := make([]Session, 0, capOut)
+	for _, c := range cands {
+		if limit > 0 && len(result) >= limit {
+			break
+		}
 		// Only include conversations with an annotation title, service entry, or transcript.
-		title := resolveAgyTitleWithService(base, id, "", "", svcTitles)
+		title := resolveAgyTitleWithService(base, c.id, "", "", svcTitles)
 		if title == untitledSessionTitle {
-			if _, ok := svcTitles[id]; !ok {
+			if _, ok := svcTitles[c.id]; !ok {
 				continue
 			}
 		}
 		result = append(result, Session{
-			ID:         agySessionPrefix + id,
+			ID:         agySessionPrefix + c.id,
 			Harness:    "agy",
-			ExternalID: id,
+			ExternalID: c.id,
 			Title:      title,
 			Source:     "agy-db",
-			CreatedAt:  ts,
-			UpdatedAt:  ts,
+			CreatedAt:  c.ts,
+			UpdatedAt:  c.ts,
 		})
-	}
-	sort.Slice(result, func(i, j int) bool {
-		if !result[i].UpdatedAt.Equal(result[j].UpdatedAt) {
-			return result[i].UpdatedAt.After(result[j].UpdatedAt)
-		}
-		return result[i].ExternalID < result[j].ExternalID
-	})
-	if len(result) > limit {
-		result = result[:limit]
 	}
 	return result
 }

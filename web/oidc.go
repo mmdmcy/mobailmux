@@ -39,6 +39,7 @@ import (
 const (
 	oidcFlowCookieName = "mbx_web_oidc_flow"
 	oidcFlowTTL        = 10 * time.Minute
+	oidcDiscoveryTTL   = 10 * time.Minute
 	oidcBodyLimit      = 1 << 20
 	oidcMaxPending     = 256
 )
@@ -218,6 +219,10 @@ type OIDCManager struct {
 
 	mu      sync.Mutex
 	pending map[string]oidcPendingFlow // keyed by StateHash
+
+	discMu       sync.Mutex
+	discCache    *discoveredOIDC
+	discCachedAt time.Time
 }
 
 func newOIDCManager(cfg *OIDCConfig, hmacKey []byte) *OIDCManager {
@@ -341,6 +346,31 @@ func oidcGetJSON(client *http.Client, rawURL string, out any, extraTypes ...stri
 }
 
 func (m *OIDCManager) discover() (*discoveredOIDC, error) {
+	return m.discoverCached(false)
+}
+
+func (m *OIDCManager) discoverCached(forceRefresh bool) (*discoveredOIDC, error) {
+	if !forceRefresh {
+		m.discMu.Lock()
+		if m.discCache != nil && time.Since(m.discCachedAt) < oidcDiscoveryTTL {
+			cached := m.discCache
+			m.discMu.Unlock()
+			return cached, nil
+		}
+		m.discMu.Unlock()
+	}
+	disc, err := m.discoverUncached()
+	if err != nil {
+		return nil, err
+	}
+	m.discMu.Lock()
+	m.discCache = disc
+	m.discCachedAt = time.Now()
+	m.discMu.Unlock()
+	return disc, nil
+}
+
+func (m *OIDCManager) discoverUncached() (*discoveredOIDC, error) {
 	discoveryURL := strings.TrimRight(m.config.Issuer, "/") + "/.well-known/openid-configuration"
 	if err := validateOIDCEndpoint("OIDC discovery URL", discoveryURL); err != nil {
 		return nil, err
@@ -766,9 +796,15 @@ func (s *server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := disc.verifyIDToken(idTok, pending.Nonce, time.Now()); err != nil {
-		log.Printf("oidc ID token verify failed: %v", err)
-		http.Redirect(w, r, "/?local=1&auth_error=verify_failed", http.StatusSeeOther)
-		return
+		// Retry once with a fresh JWKS/discovery fetch in case the provider rotated signing keys.
+		if refreshed, rerr := s.oidc.discoverCached(true); rerr == nil {
+			err = refreshed.verifyIDToken(idTok, pending.Nonce, time.Now())
+		}
+		if err != nil {
+			log.Printf("oidc ID token verify failed: %v", err)
+			http.Redirect(w, r, "/?local=1&auth_error=verify_failed", http.StatusSeeOther)
+			return
+		}
 	}
 	sub := *idTok.claims.Sub
 	if !s.oidc.config.permits(sub, idTok.claims.Email) {

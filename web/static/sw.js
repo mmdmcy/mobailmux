@@ -1,14 +1,25 @@
-const SHELL_CACHE = "mbx-web-shell-v15";
-const SHELL_ASSETS = [
-  "/style.css",
-  "/app.js",
-  "/manifest.webmanifest",
+const SHELL_CACHE = "mbx-web-shell-v16";
+const IMMUTABLE_ASSETS = [
+  "/style.css?v=16",
+  "/app.js?v=16",
   "/icon.svg",
   "/icon-180.png",
   "/icon-192.png",
   "/icon-512.png",
   "/icon-maskable-512.png",
 ];
+const SHELL_ASSETS = [
+  ...IMMUTABLE_ASSETS,
+  "/manifest.webmanifest",
+];
+
+function isCacheFirstAsset(url) {
+  const p = url.pathname;
+  if ((p === "/style.css" || p === "/app.js") && url.searchParams.has("v")) {
+    return true;
+  }
+  return p === "/icon.svg" || p.startsWith("/icon-");
+}
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -32,6 +43,21 @@ self.addEventListener("fetch", (event) => {
   // Never intercept API, auth/OIDC, or uploaded media requests.
   if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/auth/")) return;
   if (req.mode === "navigate") return;
+
+  if (isCacheFirstAsset(url)) {
+    event.respondWith(
+      caches.open(SHELL_CACHE).then((cache) =>
+        cache.match(req).then((cached) => {
+          if (cached) return cached;
+          return fetch(req).then((res) => {
+            if (res.ok) cache.put(req, res.clone());
+            return res;
+          });
+        })
+      )
+    );
+    return;
+  }
 
   event.respondWith(
     fetch(req)

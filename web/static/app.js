@@ -27,7 +27,13 @@
     return map;
   }
 
-  function persistStoredDrafts(draftsMap) {
+  let draftPersistTimer = null;
+
+  function persistStoredDraftsNow(draftsMap) {
+    if (draftPersistTimer) {
+      clearTimeout(draftPersistTimer);
+      draftPersistTimer = null;
+    }
     try {
       const entries = [];
       for (const [k, v] of draftsMap.entries()) {
@@ -44,6 +50,18 @@
     } catch {
       // ignore storage errors
     }
+  }
+
+  function persistStoredDrafts(draftsMap, immediate = false) {
+    if (immediate) {
+      persistStoredDraftsNow(draftsMap);
+      return;
+    }
+    if (draftPersistTimer) clearTimeout(draftPersistTimer);
+    draftPersistTimer = setTimeout(() => {
+      draftPersistTimer = null;
+      persistStoredDraftsNow(draftsMap);
+    }, 250);
   }
 
   function loadVoiceLang() {
@@ -107,6 +125,7 @@
     sessionsLoadSeq: 0,
     lastRenderedKey: "",
     lastRenderedSubagentsKey: "",
+    lastRenderedSessionsKey: "",
     liveRun: null, // { startedAtMs, phase, currentTool, reconnecting }
     liveTimer: null,
     statusErrorUntil: 0,
@@ -378,6 +397,7 @@
   }
 
   function renderLiveTick() {
+    if (document.hidden) return;
     const lr = state.liveRun;
     if (!lr) return;
     const label = formatLiveRunLabel(lr);
@@ -403,7 +423,7 @@
       currentTool: opts.currentTool || "",
       reconnecting: Boolean(opts.reconnecting),
     };
-    if (!state.liveTimer) {
+    if (!state.liveTimer && !document.hidden) {
       state.liveTimer = setInterval(renderLiveTick, 1000);
     }
     renderLiveTick();
@@ -1078,7 +1098,25 @@
   });
 
   // --- Render functions ---
-  function renderSessions() {
+  function computeSessionsRenderKey(q, list) {
+    const minuteBucket = Math.floor(Date.now() / 60000);
+    const parts = [
+      q,
+      state.activeId || "",
+      String(minuteBucket),
+      String(state.collapsedGroups.size),
+    ];
+    for (let i = 0; i < list.length; i++) {
+      const s = list[i];
+      parts.push(
+        `${s.id}|${s.title || ""}|${s.updated_at || ""}|${s.harness || ""}|${s.cwd || ""}|` +
+        `${s.active ? 1 : 0}|${s.open_in_terminal ? 1 : 0}|${s.running_subagents || 0}|${s.queued_count || 0}`
+      );
+    }
+    return parts.join("\n");
+  }
+
+  function renderSessions(force = false) {
     const q = state.filter.trim().toLowerCase();
     const list = state.sessions.filter((s) => {
       if (!q) return true;
@@ -1087,6 +1125,12 @@
         sessionGroupName(s).toLowerCase().includes(q) ||
         (s.harness || "").toLowerCase().includes(q);
     });
+
+    const nextKey = computeSessionsRenderKey(q, list);
+    if (!force && nextKey === state.lastRenderedSessionsKey) {
+      return;
+    }
+    state.lastRenderedSessionsKey = nextKey;
 
     el.sessionList.textContent = "";
     if (list.length === 0) {
@@ -1543,28 +1587,28 @@
     return wrap;
   }
 
+  function messageFingerprint(m) {
+    if (!m) return "";
+    const txt = m.text || "";
+    const thk = m.thinking || "";
+    const tools = Array.isArray(m.tools) ? m.tools : [];
+    let toolSig = String(tools.length);
+    for (let i = 0; i < tools.length; i++) {
+      const t = tools[i];
+      toolSig += `,${t.id || i}:${t.name || ""}:${t.status || ""}:${(t.input || "").length}:${(t.output || "").length}:${(t.error || "").length}`;
+    }
+    const u = m.usage;
+    const usageSig = u ? `${u.input_tokens || 0}/${u.output_tokens || 0}` : "";
+    return `${m.id || ""}|${m.role || ""}|${m.live ? 1 : 0}|t${txt.length}:${txt.slice(-32)}|k${thk.length}:${thk.slice(-24)}|${toolSig}|${usageSig}`;
+  }
+
   function computeMessagesRenderKey() {
     const msgs = state.messages || [];
     const n = msgs.length;
-    const tail = msgs.slice(Math.max(0, n - 2)).map((m) => ({
-      id: m.id || "",
-      role: m.role || "",
-      text: m.text || "",
-      thinking: m.thinking || "",
-      live: Boolean(m.live),
-      tools: Array.isArray(m.tools) ? m.tools : [],
-      usage: m.usage || null,
-    }));
-    return JSON.stringify({
-      id: state.activeId || "",
-      loading: Boolean(state.loadingSession),
-      streaming: Boolean(state.streaming),
-      hasMore: Boolean(state.hasMoreMessages),
-      nextBefore: state.nextBefore || 0,
-      n,
-      firstId: n > 0 ? (msgs[0].id || msgs[0].text || "") : "",
-      tail,
-    });
+    const firstId = n > 0 ? (msgs[0].id || `${msgs[0].role}:${(msgs[0].text || "").length}`) : "";
+    const tail1 = n >= 2 ? messageFingerprint(msgs[n - 2]) : "";
+    const tail2 = n >= 1 ? messageFingerprint(msgs[n - 1]) : "";
+    return `${state.activeId || ""}|${state.loadingSession ? 1 : 0}|${state.streaming ? 1 : 0}|${state.hasMoreMessages ? 1 : 0}|${state.nextBefore || 0}|${n}|${firstId}|${tail1}|${tail2}`;
   }
 
   function renderMessages(incremental = false) {
@@ -1772,7 +1816,7 @@
   }
 
   // --- Per-session composer drafts ---
-  function saveCurrentDraft(sessionId = state.activeId) {
+  function saveCurrentDraft(sessionId = state.activeId, immediate = false) {
     if (!sessionId) return;
     const text = el.promptInput.value;
     const images = state.pendingImages.slice();
@@ -1781,7 +1825,7 @@
     } else {
       state.drafts.set(sessionId, { text, images });
     }
-    persistStoredDrafts(state.drafts);
+    persistStoredDrafts(state.drafts, immediate);
   }
 
   function restoreDraft(sessionId) {
@@ -1795,7 +1839,7 @@
   function clearDraft(sessionId) {
     if (!sessionId) return;
     state.drafts.delete(sessionId);
-    persistStoredDrafts(state.drafts);
+    persistStoredDrafts(state.drafts, true);
   }
 
   function migrateDraft(oldId, newId) {
@@ -1803,13 +1847,13 @@
     if (state.drafts.has(oldId) && !state.drafts.has(newId)) {
       state.drafts.set(newId, state.drafts.get(oldId));
       state.drafts.delete(oldId);
-      persistStoredDrafts(state.drafts);
+      persistStoredDrafts(state.drafts, true);
     }
   }
 
   function clearAllDrafts() {
     state.drafts.clear();
-    persistStoredDrafts(state.drafts);
+    persistStoredDrafts(state.drafts, true);
     el.promptInput.value = "";
     state.pendingImages = [];
     autoResizePrompt();
@@ -1851,6 +1895,7 @@
   }
 
   function tickSubagentElapsed() {
+    if (document.hidden) return;
     if (!hasActiveSubagents(state.subagents)) {
       stopSubagentTimer();
       return;
@@ -1969,25 +2014,24 @@
       return;
     }
 
-    const subKey = JSON.stringify({
-      id: state.activeId || "",
-      expanded: Boolean(state.subagentsExpanded),
-      showDock: true,
-      dismissible: runningCount === 0,
-      items: subs.map((s) => ({
-        id: s.id,
-        role: s.role,
-        type_name: s.type_name,
-        model: s.model,
-        status: s.status,
-        step_count: s.step_count,
-        current_activity: s.current_activity,
-        prompt: s.prompt,
-        latest_output: s.latest_output,
-        error: s.error,
-        tools: s.tools,
-      })),
-    });
+    const subParts = [
+      state.activeId || "",
+      state.subagentsExpanded ? "1" : "0",
+      runningCount === 0 ? "1" : "0",
+      String(subs.length),
+    ];
+    for (let i = 0; i < subs.length; i++) {
+      const s = subs[i];
+      const tLen = Array.isArray(s.tools) ? s.tools.length : 0;
+      const lastTool = tLen > 0 ? s.tools[tLen - 1] : null;
+      subParts.push(
+        `${s.id || ""}|${s.role || ""}|${s.type_name || ""}|${s.model || ""}|${s.status || ""}|` +
+        `${s.step_count || 0}|${s.current_activity || ""}|p${(s.prompt || "").length}|` +
+        `o${(s.latest_output || "").length}:${(s.latest_output || "").slice(-24)}|` +
+        `e${(s.error || "").length}|t${tLen}:${lastTool ? `${lastTool.name}:${lastTool.status}` : ""}`
+      );
+    }
+    const subKey = subParts.join("\n");
     if (!force && subKey === state.lastRenderedSubagentsKey) {
       return;
     }
@@ -2011,7 +2055,7 @@
     }
 
     if (runningCount > 0) {
-      if (!state.subagentTimer) {
+      if (!state.subagentTimer && !document.hidden) {
         state.subagentTimer = setInterval(tickSubagentElapsed, 1000);
       }
     } else {
@@ -2284,10 +2328,32 @@
     renderQueueStrip();
   }
 
+  let promptResizeRaf = 0;
+
   function autoResizePrompt() {
+    if (promptResizeRaf) {
+      cancelAnimationFrame(promptResizeRaf);
+      promptResizeRaf = 0;
+    }
+    if (!el.promptInput.value) {
+      el.promptInput.style.height = "";
+      return;
+    }
     el.promptInput.style.height = "auto";
     const maxH = (window.innerWidth <= 820 && el.app.classList.contains("keyboard-open")) ? 104 : 180;
     el.promptInput.style.height = Math.min(el.promptInput.scrollHeight, maxH) + "px";
+  }
+
+  function scheduleAutoResizePrompt() {
+    if (!el.promptInput.value) {
+      el.promptInput.style.height = "";
+      return;
+    }
+    if (promptResizeRaf) return;
+    promptResizeRaf = requestAnimationFrame(() => {
+      promptResizeRaf = 0;
+      autoResizePrompt();
+    });
   }
 
   // --- Data loading ---
@@ -2375,7 +2441,7 @@
 
   function beginViewTransition(nextId, opts = {}) {
     if (!opts.skipSaveDraft && state.activeId) {
-      saveCurrentDraft(state.activeId);
+      saveCurrentDraft(state.activeId, true);
     }
     if (voice.dictating) stopDictation();
     const myToken = ++state.viewToken;
@@ -2523,14 +2589,16 @@
       const activeSubs = hasActiveSubagents(state.subagents);
       stopPoll();
       if ((data.active || activeSubs) && !state.streamAbort && myToken === state.viewToken) {
-        const pollId = state.activeId;
-        const pollToken = myToken;
-        const intervalMs = data.active ? 1500 : 2000;
-        state.pollTimer = setTimeout(() => {
-          if (state.viewToken === pollToken && state.activeId === pollId && !state.streamAbort) {
-            selectSession(pollId, true);
-          }
-        }, intervalMs);
+        if (!document.hidden) {
+          const pollId = state.activeId;
+          const pollToken = myToken;
+          const intervalMs = data.active ? 1500 : 2000;
+          state.pollTimer = setTimeout(() => {
+            if (!document.hidden && state.viewToken === pollToken && state.activeId === pollId && !state.streamAbort) {
+              selectSession(pollId, true);
+            }
+          }, intervalMs);
+        }
       } else if ((!data.active && keepScroll) || idChanged) {
         loadSessions();
       }
@@ -3019,6 +3087,10 @@
     try {
       while (!cancelled && Date.now() < deadline) {
         if (expectedToken !== state.viewToken) return "switched";
+        if (document.hidden) {
+          await waitMs(5000);
+          continue;
+        }
         try {
           const res = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}?limit=${MESSAGE_PAGE_SIZE}`);
           if (expectedToken !== state.viewToken) return "switched";
@@ -3345,23 +3417,59 @@
       (state.activeId === targetId || state.activeId === recoveryTargetId);
 
     let rafQueued = false;
-    const scheduleRender = () => {
-      if (rafQueued || !isStillCurrent()) return;
-      rafQueued = true;
-      requestAnimationFrame(() => {
-        rafQueued = false;
-        if (!isStillCurrent()) return;
-        const nodes = el.messages.children;
-        const last = nodes[nodes.length - 1];
-        if (last && last.classList && last.classList.contains("msg-assistant")) {
-          const updated = buildMessageEl(assistantMsg, state.streaming, null, "live");
-          el.messages.replaceChild(updated, last);
-          state.lastRenderedKey = computeMessagesRenderKey();
-          scrollToBottom(false);
-        } else {
-          renderMessages();
-        }
-      });
+    let renderTimer = null;
+    let lastStreamRenderAt = 0;
+    const STREAM_RENDER_INTERVAL_MS = 75;
+
+    const flushStreamRender = () => {
+      if (renderTimer) {
+        clearTimeout(renderTimer);
+        renderTimer = null;
+      }
+      if (!isStillCurrent()) return;
+      lastStreamRenderAt = performance.now();
+      const nodes = el.messages.children;
+      const last = nodes[nodes.length - 1];
+      if (last && last.classList && last.classList.contains("msg-assistant")) {
+        const updated = buildMessageEl(assistantMsg, state.streaming, null, "live");
+        el.messages.replaceChild(updated, last);
+        state.lastRenderedKey = "";
+        scrollToBottom(false);
+      } else {
+        renderMessages();
+      }
+    };
+
+    const scheduleRender = (immediate = false) => {
+      if (!isStillCurrent() || document.hidden) return;
+      if (immediate) {
+        if (rafQueued) return;
+        rafQueued = true;
+        requestAnimationFrame(() => {
+          rafQueued = false;
+          flushStreamRender();
+        });
+        return;
+      }
+      if (rafQueued || renderTimer) return;
+      const elapsed = performance.now() - lastStreamRenderAt;
+      if (elapsed >= STREAM_RENDER_INTERVAL_MS) {
+        rafQueued = true;
+        requestAnimationFrame(() => {
+          rafQueued = false;
+          flushStreamRender();
+        });
+      } else {
+        renderTimer = setTimeout(() => {
+          renderTimer = null;
+          if (!isStillCurrent() || document.hidden) return;
+          rafQueued = true;
+          requestAnimationFrame(() => {
+            rafQueued = false;
+            flushStreamRender();
+          });
+        }, STREAM_RENDER_INTERVAL_MS - elapsed);
+      }
     };
 
     let sawDone = false;
@@ -3501,7 +3609,7 @@
                   updateLiveRun({ phase: "thinking", currentTool: "" });
                 }
               }
-              scheduleRender();
+              scheduleRender(true);
             }
             break;
           case "subagents":
@@ -3517,7 +3625,7 @@
           case "usage":
             if (ev.usage) {
               assistantMsg.usage = ev.usage;
-              scheduleRender();
+              scheduleRender(true);
             }
             break;
           case "error":
@@ -3575,6 +3683,10 @@
         needsRecovery = true;
       }
     } finally {
+      if (renderTimer) {
+        clearTimeout(renderTimer);
+        renderTimer = null;
+      }
       if (state.streamAbort === ac) {
         state.streamAbort = null;
         state.streamSessionId = null;
@@ -4397,15 +4509,34 @@
     }
   });
 
+  function pauseBackgroundTimers() {
+    persistStoredDraftsNow(state.drafts);
+    stopPoll();
+    if (state.liveTimer) {
+      clearInterval(state.liveTimer);
+      state.liveTimer = null;
+    }
+    stopSubagentTimer();
+  }
+
   function handlePageResume() {
+    if (state.liveRun && !state.liveTimer) {
+      state.liveTimer = setInterval(renderLiveTick, 1000);
+      renderLiveTick();
+    }
+    if (hasActiveSubagents(state.subagents) && !state.subagentTimer) {
+      state.subagentTimer = setInterval(tickSubagentElapsed, 1000);
+      tickSubagentElapsed();
+    }
     if (state.recoveryTriggerNow) {
       state.recoveryTriggerNow();
     } else if (state.activeId && !state.streamAbort) {
       selectSession(state.activeId, true);
     } else if (state.activeId && state.streamAbort) {
+      renderMessages(true);
       const id = state.activeId;
       const myToken = state.viewToken;
-      apiFetch(`/api/sessions/${encodeURIComponent(id)}?limit=1`)
+      apiFetch(`/api/sessions/${encodeURIComponent(id)}?limit=1&lite=1`)
         .then((r) => (r.ok ? r.json() : null))
         .then((data) => {
           if (!data || myToken !== state.viewToken || state.activeId !== id) return;
@@ -4432,11 +4563,19 @@
   }
 
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState !== "visible") return;
+    if (document.visibilityState !== "visible") {
+      pauseBackgroundTimers();
+      return;
+    }
     handlePageResume();
   });
+  window.addEventListener("pagehide", () => {
+    persistStoredDraftsNow(state.drafts);
+  });
   window.addEventListener("pageshow", () => {
-    handlePageResume();
+    if (document.visibilityState === "visible") {
+      handlePageResume();
+    }
   });
 
   el.btnDeleteSession.addEventListener("click", async () => {
@@ -4460,9 +4599,14 @@
     }
   });
 
+  let sessionSearchTimer = null;
   el.sessionSearch.addEventListener("input", () => {
     state.filter = el.sessionSearch.value;
-    renderSessions();
+    if (sessionSearchTimer) clearTimeout(sessionSearchTimer);
+    sessionSearchTimer = setTimeout(() => {
+      sessionSearchTimer = null;
+      renderSessions();
+    }, 70);
   });
 
   el.authForm.addEventListener("submit", async (e) => {
@@ -4575,7 +4719,7 @@
   el.btnStop.addEventListener("click", stopTurn);
 
   el.promptInput.addEventListener("input", () => {
-    autoResizePrompt();
+    scheduleAutoResizePrompt();
     saveCurrentDraft();
   });
   el.promptInput.addEventListener("keydown", (e) => {

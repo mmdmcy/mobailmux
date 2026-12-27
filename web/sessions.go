@@ -161,11 +161,21 @@ type Message struct {
 }
 
 // SessionStore persists sessions.json and per-session history JSONL files.
+type historyIndexEntry struct {
+	size          int64
+	modNano       int64
+	spans         []byteSpan
+	subagentTools []ToolEntry
+}
+
 type SessionStore struct {
 	mu          sync.RWMutex
 	dataDir     string
 	sessions    map[string]*Session
 	allowedRoot []string
+
+	histMu    sync.Mutex
+	histIndex map[string]*historyIndexEntry
 }
 
 func newSessionStore(dataDir string, roots []string) (*SessionStore, error) {
@@ -191,6 +201,7 @@ func newSessionStore(dataDir string, roots []string) (*SessionStore, error) {
 		dataDir:     dataDir,
 		sessions:    make(map[string]*Session),
 		allowedRoot: cleanRoots,
+		histIndex:   make(map[string]*historyIndexEntry),
 	}
 	if err := s.loadLocked(); err != nil {
 		return nil, err
@@ -585,6 +596,9 @@ func (s *SessionStore) delete(id string) error {
 	}
 	if histPath, err := s.historyPath(id); err == nil {
 		_ = os.Remove(histPath)
+		s.histMu.Lock()
+		delete(s.histIndex, histPath)
+		s.histMu.Unlock()
 	}
 	return nil
 }
@@ -617,25 +631,91 @@ func (s *SessionStore) appendMessage(sessionID string, msg Message) error {
 	return nil
 }
 
-func (s *SessionStore) readHistoryWindow(sessionID string, limit int, hasBefore bool, before int) (messageWindow, error) {
+func extractSubagentToolsFromLine(line []byte) []ToolEntry {
+	if !bytes.Contains(line, []byte("invoke_subagent")) {
+		return nil
+	}
+	var m Message
+	if err := json.Unmarshal(line, &m); err != nil {
+		return nil
+	}
+	if m.Role != "assistant" || len(m.Tools) == 0 {
+		return nil
+	}
+	var out []ToolEntry
+	for _, t := range m.Tools {
+		if strings.Contains(strings.ToLower(t.Name), "invoke_subagent") {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func (s *SessionStore) getOrBuildHistoryIndex(sessionID string) (string, []byteSpan, []ToolEntry, error) {
 	path, err := s.historyPath(sessionID)
 	if err != nil {
-		return messageWindow{}, err
+		return "", nil, nil, err
 	}
-	f, err := os.Open(path)
+	info, err := os.Stat(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return messageWindow{Messages: []Message{}}, nil
+		s.histMu.Lock()
+		delete(s.histIndex, path)
+		s.histMu.Unlock()
+		return path, nil, nil, nil
 	}
 	if err != nil {
-		return messageWindow{}, err
+		return "", nil, nil, err
+	}
+	size := info.Size()
+	modNano := info.ModTime().UnixNano()
+
+	var baseEntry *historyIndexEntry
+	s.histMu.Lock()
+	if cached, ok := s.histIndex[path]; ok {
+		if cached.size == size && cached.modNano == modNano {
+			spansCopy := append([]byteSpan(nil), cached.spans...)
+			toolsCopy := append([]ToolEntry(nil), cached.subagentTools...)
+			s.histMu.Unlock()
+			return path, spansCopy, toolsCopy, nil
+		}
+		if size > cached.size && modNano >= cached.modNano {
+			// Append-only growth: clone existing index and scan only the appended tail.
+			baseEntry = &historyIndexEntry{
+				size:          cached.size,
+				modNano:       cached.modNano,
+				spans:         append([]byteSpan(nil), cached.spans...),
+				subagentTools: append([]ToolEntry(nil), cached.subagentTools...),
+			}
+		}
+	}
+	s.histMu.Unlock()
+
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return path, nil, nil, nil
+	}
+	if err != nil {
+		return "", nil, nil, err
 	}
 	defer f.Close()
 
-	reader := bufio.NewReaderSize(f, 64*1024)
 	var (
 		offset int64
 		spans  []byteSpan
+		tools  []ToolEntry
 	)
+	if baseEntry != nil {
+		offset = baseEntry.size
+		spans = baseEntry.spans
+		tools = baseEntry.subagentTools
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			offset = 0
+			spans = nil
+			tools = nil
+		}
+	}
+
+	reader := bufio.NewReaderSize(f, 64*1024)
 	for {
 		raw, readErr := reader.ReadBytes('\n')
 		lineLen := len(raw)
@@ -643,6 +723,9 @@ func (s *SessionStore) readHistoryWindow(sessionID string, limit int, hasBefore 
 			trimmed := bytes.TrimSpace(raw)
 			if len(trimmed) > 0 && trimmed[0] == '{' {
 				spans = append(spans, byteSpan{off: offset, length: lineLen})
+				if sub := extractSubagentToolsFromLine(trimmed); len(sub) > 0 {
+					tools = append(tools, sub...)
+				}
 			}
 			offset += int64(lineLen)
 		}
@@ -650,10 +733,52 @@ func (s *SessionStore) readHistoryWindow(sessionID string, limit int, hasBefore 
 			if errors.Is(readErr, io.EOF) {
 				break
 			}
-			return messageWindow{}, readErr
+			return "", nil, nil, readErr
 		}
 	}
 
+	s.histMu.Lock()
+	if s.histIndex == nil {
+		s.histIndex = make(map[string]*historyIndexEntry)
+	}
+	if len(s.histIndex) >= 128 {
+		// Evict arbitrary half rather than wiping all hot sessions.
+		dropped := 0
+		for k := range s.histIndex {
+			if k == path {
+				continue
+			}
+			delete(s.histIndex, k)
+			dropped++
+			if dropped >= 64 {
+				break
+			}
+		}
+	}
+	s.histIndex[path] = &historyIndexEntry{
+		size:          offset,
+		modNano:       modNano,
+		spans:         append([]byteSpan(nil), spans...),
+		subagentTools: append([]ToolEntry(nil), tools...),
+	}
+	s.histMu.Unlock()
+
+	return path, spans, tools, nil
+}
+
+func (s *SessionStore) readSubagentTools(sessionID string) []ToolEntry {
+	_, _, tools, err := s.getOrBuildHistoryIndex(sessionID)
+	if err != nil {
+		return nil
+	}
+	return tools
+}
+
+func (s *SessionStore) readHistoryWindow(sessionID string, limit int, hasBefore bool, before int) (messageWindow, error) {
+	path, spans, _, err := s.getOrBuildHistoryIndex(sessionID)
+	if err != nil {
+		return messageWindow{}, err
+	}
 	total := len(spans)
 	start, end, hasMore, nextBefore := computeWindowBounds(total, limit, hasBefore, before)
 	win := messageWindow{
@@ -667,6 +792,15 @@ func (s *SessionStore) readHistoryWindow(sessionID string, limit int, hasBefore 
 	if start >= end {
 		return win, nil
 	}
+
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return messageWindow{Messages: []Message{}}, nil
+	}
+	if err != nil {
+		return messageWindow{}, err
+	}
+	defer f.Close()
 
 	var buf []byte
 	for i := start; i < end; i++ {
