@@ -12,7 +12,7 @@
   <link rel="icon" type="image/svg+xml" href="/icon.svg">
   <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
   <link rel="apple-touch-icon" sizes="180x180" href="/icon-180.png">
-  <link rel="stylesheet" href="/style.css?v=20">
+  <link rel="stylesheet" href="/style.css?v=21">
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -46,15 +46,21 @@
 
       <div class="sidebar-footer">
         <button id="btn-refresh" class="btn btn-ghost btn-sm" type="button">Refresh</button>
-        <button id="btn-sign-out" class="btn btn-ghost btn-sm" type="button">Sign out</button>
+        <div class="sidebar-footer-right">
+          <button id="btn-settings" class="icon-btn sidebar-settings-btn" type="button" title="Settings" aria-label="Settings">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          </button>
+          <button id="btn-sign-out" class="btn btn-ghost btn-sm" type="button">Sign out</button>
+        </div>
       </div>
     </aside>
 
     <main class="main-pane">
       <header class="chat-header">
         <div class="header-left">
-          <button id="btn-menu" class="icon-btn mobile-only" type="button" aria-label="Open conversations">
+          <button id="btn-menu" class="icon-btn mobile-only menu-btn" type="button" aria-label="Open conversations">
             <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+            <span id="menu-active-badge" class="menu-active-badge" hidden></span>
           </button>
           <div class="header-title-wrap">
             <h1 id="chat-title" class="chat-title">mbx-web</h1>
@@ -241,10 +247,59 @@
     </form>
   </dialog>
 
+  <dialog id="settings-dialog" class="modal" aria-labelledby="settings-title">
+    <div class="modal-card settings-card">
+      <div class="modal-header">
+        <h2 id="settings-title">Display settings</h2>
+        <button id="btn-close-settings" class="icon-btn" type="button" aria-label="Close">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+
+      <div class="settings-list">
+        <label class="setting-row" for="pref-group-activity">
+          <span class="setting-copy">
+            <span class="setting-label">Group reasoning &amp; tool calls</span>
+            <span class="setting-desc">Collapse tool/thinking steps into one compact Activity fold while keeping every assistant reply visible on its own.</span>
+          </span>
+          <input id="pref-group-activity" class="setting-toggle" type="checkbox">
+        </label>
+
+        <label class="setting-row" for="pref-pin-active">
+          <span class="setting-copy">
+            <span class="setting-label">Pin active sessions across folders</span>
+            <span class="setting-desc">Show a dedicated Active now list at the top of the sidebar whenever any session is running in any folder.</span>
+          </span>
+          <input id="pref-pin-active" class="setting-toggle" type="checkbox">
+        </label>
+
+        <label class="setting-row" for="pref-show-status-filter">
+          <span class="setting-copy">
+            <span class="setting-label">Show All / Active / Done filter</span>
+            <span class="setting-desc">Keep the sidebar status filter strip visible on both desktop and mobile.</span>
+          </span>
+          <input id="pref-show-status-filter" class="setting-toggle" type="checkbox">
+        </label>
+
+        <label class="setting-row" for="pref-show-step-times">
+          <span class="setting-copy">
+            <span class="setting-label">Show timestamps on consecutive replies</span>
+            <span class="setting-desc">Display HH:MM dividers between multiple assistant messages sent at different moments.</span>
+          </span>
+          <input id="pref-show-step-times" class="setting-toggle" type="checkbox">
+        </label>
+      </div>
+
+      <div class="modal-actions">
+        <button id="btn-done-settings" class="btn btn-primary" type="button">Done</button>
+      </div>
+    </div>
+  </dialog>
+
   <div id="lightbox" class="lightbox" hidden>
     <img id="lightbox-img" src="" alt="Attached preview">
   </div>
 
-  <script src="/app.js?v=20"></script>
+  <script src="/app.js?v=21"></script>
 </body>
 </html>

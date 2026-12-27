@@ -3,12 +3,45 @@
 
   const COLLAPSED_GROUPS_KEY = "mbx-web-collapsed-groups";
   const STATUS_FILTER_KEY = "mbx-web-status-filter";
+  const PREFS_STORAGE_KEY = "mbx-web-prefs";
   const VOICE_LANG_KEY = "mbx-web-voice-lang";
   const DRAFTS_STORAGE_KEY = "mbx-web-drafts";
   const MAX_STORED_DRAFTS = 40;
   const VALID_VOICE_LANGS = new Set(["", "en-US", "nl-NL"]);
   const VALID_STATUS_FILTERS = new Set(["all", "active", "done"]);
   const MESSAGE_PAGE_SIZE = 40;
+
+  const DEFAULT_PREFS = Object.freeze({
+    groupActivity: true,
+    pinActive: true,
+    showStatusFilter: true,
+    showStepTimes: true,
+  });
+
+  function loadPrefs() {
+    try {
+      const raw = localStorage.getItem(PREFS_STORAGE_KEY);
+      if (!raw) return { ...DEFAULT_PREFS };
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object") return { ...DEFAULT_PREFS };
+      return {
+        groupActivity: typeof parsed.groupActivity === "boolean" ? parsed.groupActivity : DEFAULT_PREFS.groupActivity,
+        pinActive: typeof parsed.pinActive === "boolean" ? parsed.pinActive : DEFAULT_PREFS.pinActive,
+        showStatusFilter: typeof parsed.showStatusFilter === "boolean" ? parsed.showStatusFilter : DEFAULT_PREFS.showStatusFilter,
+        showStepTimes: typeof parsed.showStepTimes === "boolean" ? parsed.showStepTimes : DEFAULT_PREFS.showStepTimes,
+      };
+    } catch {
+      return { ...DEFAULT_PREFS };
+    }
+  }
+
+  function savePrefs(prefs) {
+    try {
+      localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
+    } catch {
+      // ignore storage errors
+    }
+  }
 
   function loadStatusFilter() {
     try {
@@ -173,6 +206,7 @@
     selectedEffort: "medium",
     filter: "",
     statusFilter: loadStatusFilter(),
+    prefs: loadPrefs(),
     sessionsRefreshTimer: null,
     sessionsLoading: false,
     scrollPositions: new Map(), // Map<sessionId, { atBottom: boolean, scrollTop: number }>
@@ -206,6 +240,15 @@
     sessionSearch: document.getElementById("session-search"),
     sessionStatusFilter: document.getElementById("session-status-filter"),
     statusActiveCount: document.getElementById("status-active-count"),
+    menuActiveBadge: document.getElementById("menu-active-badge"),
+    btnSettings: document.getElementById("btn-settings"),
+    settingsDialog: document.getElementById("settings-dialog"),
+    btnCloseSettings: document.getElementById("btn-close-settings"),
+    btnDoneSettings: document.getElementById("btn-done-settings"),
+    prefGroupActivity: document.getElementById("pref-group-activity"),
+    prefPinActive: document.getElementById("pref-pin-active"),
+    prefShowStatusFilter: document.getElementById("pref-show-status-filter"),
+    prefShowStepTimes: document.getElementById("pref-show-step-times"),
     sidebarHostBadge: document.getElementById("sidebar-host-badge"),
     sidebarDeviceBar: document.getElementById("sidebar-device-bar"),
     sidebarDeviceSelect: document.getElementById("sidebar-device-select"),
@@ -602,11 +645,12 @@
 
     for (const sel of [el.sidebarDeviceSelect, el.headerDeviceSelect]) {
       if (!sel) continue;
+      const isHeader = sel === el.headerDeviceSelect;
       sel.textContent = "";
       for (const opt of options) {
         const o = document.createElement("option");
         o.value = opt.current ? "" : opt.url;
-        o.textContent = opt.current ? `${opt.name} (this device)` : opt.name;
+        o.textContent = opt.current && !isHeader ? `${opt.name} (this device)` : opt.name;
         o.selected = opt.current;
         sel.appendChild(o);
       }
@@ -1180,9 +1224,32 @@
     }
   }
 
+  function applyDisplayPrefs() {
+    const p = state.prefs || DEFAULT_PREFS;
+    if (el.app) {
+      el.app.classList.toggle("hide-step-times", !p.showStepTimes);
+    }
+    if (el.sessionStatusFilter) {
+      el.sessionStatusFilter.hidden = !p.showStatusFilter;
+    }
+    if (!p.showStatusFilter && state.statusFilter !== "all") {
+      state.statusFilter = "all";
+      saveStatusFilter("all");
+    }
+    if (el.prefGroupActivity) el.prefGroupActivity.checked = Boolean(p.groupActivity);
+    if (el.prefPinActive) el.prefPinActive.checked = Boolean(p.pinActive);
+    if (el.prefShowStatusFilter) el.prefShowStatusFilter.checked = Boolean(p.showStatusFilter);
+    if (el.prefShowStepTimes) el.prefShowStepTimes.checked = Boolean(p.showStepTimes);
+  }
+
   function renderStatusFilterControls() {
-    if (!el.sessionStatusFilter) return;
     const activeTotal = (state.sessions || []).filter(isSessionRunning).length;
+    if (el.menuActiveBadge) {
+      el.menuActiveBadge.textContent = String(activeTotal);
+      el.menuActiveBadge.hidden = activeTotal === 0;
+    }
+    if (!el.sessionStatusFilter) return;
+    el.sessionStatusFilter.hidden = !state.prefs.showStatusFilter;
     if (el.statusActiveCount) {
       el.statusActiveCount.textContent = String(activeTotal);
       el.statusActiveCount.hidden = activeTotal === 0;
@@ -1200,6 +1267,7 @@
     const parts = [
       q,
       state.statusFilter || "all",
+      state.prefs.pinActive ? "p1" : "p0",
       state.activeId || "",
       String(minuteBucket),
       String(state.collapsedGroups.size),
@@ -1249,6 +1317,107 @@
       }
       el.sessionList.appendChild(empty);
       return;
+    }
+
+    const buildSessionRow = (s, showFolderChip = false) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "session-item" + (s.id === state.activeId ? " active" : "");
+      const displayTitle = s.title || "Untitled session";
+      const shortID = (s.external_id || s.id || "").slice(0, 8);
+      btn.title = displayTitle === "Untitled session" && shortID
+        ? `${displayTitle} (${shortID})`
+        : displayTitle;
+      btn.addEventListener("click", () => {
+        openDrawer(false);
+        selectSession(s.id);
+      });
+
+      const title = document.createElement("span");
+      title.className = "session-item-title";
+      title.textContent = displayTitle;
+
+      const meta = document.createElement("span");
+      meta.className = "session-item-meta";
+
+      const metaLeft = document.createElement("span");
+      metaLeft.className = "session-item-meta-left";
+
+      const badge = document.createElement("span");
+      badge.className = "harness-pill " + s.harness;
+      badge.textContent = s.harness;
+      metaLeft.appendChild(badge);
+      if (showFolderChip) {
+        const fChip = document.createElement("span");
+        fChip.className = "session-folder-chip";
+        fChip.textContent = sessionGroupName(s);
+        fChip.title = s.cwd || sessionGroupName(s);
+        metaLeft.appendChild(fChip);
+      }
+      if (s.open_in_terminal) {
+        const termBadge = document.createElement("span");
+        termBadge.className = "terminal-pill";
+        termBadge.textContent = "In terminal";
+        metaLeft.appendChild(termBadge);
+      }
+      if (s.running_subagents > 0) {
+        const subBadge = document.createElement("span");
+        subBadge.className = "session-subagent-pill";
+        subBadge.textContent = s.running_subagents === 1 ? "1 subagent" : `${s.running_subagents} subagents`;
+        metaLeft.appendChild(subBadge);
+      }
+      if (s.queued_count > 0) {
+        const qBadge = document.createElement("span");
+        qBadge.className = "session-queue-pill";
+        qBadge.textContent = `${s.queued_count} queued`;
+        metaLeft.appendChild(qBadge);
+      }
+      if (s.active) {
+        const runPill = document.createElement("span");
+        runPill.className = "running-pill";
+        const dot = document.createElement("span");
+        dot.className = "active-dot";
+        dot.setAttribute("aria-hidden", "true");
+        runPill.append(dot, document.createTextNode("Running"));
+        metaLeft.appendChild(runPill);
+      }
+
+      const right = document.createElement("span");
+      right.className = "session-item-time";
+      right.textContent = formatRelative(s.updated_at);
+
+      meta.append(metaLeft, right);
+      btn.append(title, meta);
+      return btn;
+    };
+
+    // Pinned cross-folder Active now section when enabled in Settings.
+    if (state.prefs.pinActive && sf === "all" && !q) {
+      const pinnedActive = list.filter(isSessionRunning).sort((a, b) => sessionTimestamp(b) - sessionTimestamp(a));
+      if (pinnedActive.length > 0) {
+        const pinSec = document.createElement("div");
+        pinSec.className = "pinned-active-section";
+        const pinHdr = document.createElement("div");
+        pinHdr.className = "pinned-active-header";
+        const pinLeft = document.createElement("span");
+        pinLeft.className = "pinned-active-header-left";
+        const pinDot = document.createElement("span");
+        pinDot.className = "session-group-running-dot";
+        pinDot.setAttribute("aria-hidden", "true");
+        pinLeft.append(pinDot, document.createTextNode("Active now"));
+        const pinCount = document.createElement("span");
+        pinCount.className = "session-group-running";
+        pinCount.textContent = String(pinnedActive.length);
+        pinHdr.append(pinLeft, pinCount);
+        pinSec.appendChild(pinHdr);
+        const pinItems = document.createElement("div");
+        pinItems.className = "session-group-items";
+        for (const s of pinnedActive) {
+          pinItems.appendChild(buildSessionRow(s, true));
+        }
+        pinSec.appendChild(pinItems);
+        el.sessionList.appendChild(pinSec);
+      }
     }
 
     const byGroup = new Map();
@@ -1325,68 +1494,7 @@
       itemsWrap.className = "session-group-items";
 
       for (const s of group.items) {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "session-item" + (s.id === state.activeId ? " active" : "");
-        const displayTitle = s.title || "Untitled session";
-        const shortID = (s.external_id || s.id || "").slice(0, 8);
-        btn.title = displayTitle === "Untitled session" && shortID
-          ? `${displayTitle} (${shortID})`
-          : displayTitle;
-        btn.addEventListener("click", () => {
-          openDrawer(false);
-          selectSession(s.id);
-        });
-
-        const title = document.createElement("span");
-        title.className = "session-item-title";
-        title.textContent = displayTitle;
-
-        const meta = document.createElement("span");
-        meta.className = "session-item-meta";
-
-        const metaLeft = document.createElement("span");
-        metaLeft.className = "session-item-meta-left";
-
-        const badge = document.createElement("span");
-        badge.className = "harness-pill " + s.harness;
-        badge.textContent = s.harness;
-        metaLeft.appendChild(badge);
-        if (s.open_in_terminal) {
-          const termBadge = document.createElement("span");
-          termBadge.className = "terminal-pill";
-          termBadge.textContent = "In terminal";
-          metaLeft.appendChild(termBadge);
-        }
-        if (s.running_subagents > 0) {
-          const subBadge = document.createElement("span");
-          subBadge.className = "session-subagent-pill";
-          subBadge.textContent = s.running_subagents === 1 ? "1 subagent" : `${s.running_subagents} subagents`;
-          metaLeft.appendChild(subBadge);
-        }
-        if (s.queued_count > 0) {
-          const qBadge = document.createElement("span");
-          qBadge.className = "session-queue-pill";
-          qBadge.textContent = `${s.queued_count} queued`;
-          metaLeft.appendChild(qBadge);
-        }
-        if (s.active) {
-          const runPill = document.createElement("span");
-          runPill.className = "running-pill";
-          const dot = document.createElement("span");
-          dot.className = "active-dot";
-          dot.setAttribute("aria-hidden", "true");
-          runPill.append(dot, document.createTextNode("Running"));
-          metaLeft.appendChild(runPill);
-        }
-
-        const right = document.createElement("span");
-        right.className = "session-item-time";
-        right.textContent = formatRelative(s.updated_at);
-
-        meta.append(metaLeft, right);
-        btn.append(title, meta);
-        itemsWrap.appendChild(btn);
+        itemsWrap.appendChild(buildSessionRow(s, false));
       }
 
       det.appendChild(itemsWrap);
@@ -1558,7 +1666,148 @@
     return `${hh}:${mm}`;
   }
 
-  function buildMessageEl(msg, isStreamingLast = false, nextMsg = null, msgKey = "") {
+  function isActivityOnlyAssistantMsg(msg, isStreamingLast) {
+    if (!msg || msg.role !== "assistant" || isStreamingLast) return false;
+    // CRITICAL INVARIANT: Any assistant message with actual reply text is NEVER collapsed!
+    if (String(msg.text || "").trim() !== "") return false;
+    if (msg.stop_reason) return false;
+    return Boolean(msg.thinking) || (Array.isArray(msg.tools) && msg.tools.length > 0);
+  }
+
+  function groupDisplayItems(messages, streaming, groupActivity) {
+    const out = [];
+    if (!Array.isArray(messages) || messages.length === 0) return out;
+    if (!groupActivity) {
+      for (let i = 0; i < messages.length; i++) {
+        out.push({ kind: "message", msg: messages[i], index: i });
+      }
+      return out;
+    }
+    let pending = [];
+    const flushPending = () => {
+      if (pending.length === 0) return;
+      out.push({ kind: "activity", items: pending });
+      pending = [];
+    };
+    for (let i = 0; i < messages.length; i++) {
+      const msg = messages[i];
+      const isLast = i === messages.length - 1;
+      const isStreamingLast = isLast && Boolean(streaming) && msg.role === "assistant";
+      if (isActivityOnlyAssistantMsg(msg, isStreamingLast)) {
+        pending.push({ msg, index: i });
+      } else {
+        flushPending();
+        out.push({ kind: "message", msg, index: i, compactTools: true });
+      }
+    }
+    flushPending();
+    return out;
+  }
+
+  function formatActivitySummary(tools, thinkingCount) {
+    const toolCounts = new Map();
+    for (const t of tools) {
+      const name = (t && t.name) ? String(t.name) : "tool";
+      toolCounts.set(name, (toolCounts.get(name) || 0) + 1);
+    }
+    const parts = [];
+    if (tools.length > 0) {
+      parts.push(`${tools.length} tool ${tools.length === 1 ? "step" : "steps"}`);
+    }
+    if (thinkingCount > 0) {
+      parts.push(thinkingCount === 1 ? "reasoning" : `${thinkingCount} reasoning`);
+    }
+    const topTools = Array.from(toolCounts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 3)
+      .map(([n, c]) => (c > 1 ? `${c} ${n}` : n));
+    const head = parts.length > 0 ? `Activity · ${parts.join(", ")}` : "Activity";
+    return topTools.length > 0 ? `${head} (${topTools.join(", ")})` : head;
+  }
+
+  function appendMessageDisclosures(container, msg, baseKey) {
+    if (msg.thinking) {
+      container.appendChild(buildDisclosure(
+        "Reasoning",
+        "",
+        [{ text: msg.thinking }],
+        "",
+        baseKey ? `${state.activeId || ""}:${baseKey}:thinking` : ""
+      ));
+    }
+    if (msg.tools && msg.tools.length > 0) {
+      for (let ti = 0; ti < msg.tools.length; ti++) {
+        const t = msg.tools[ti];
+        const toolKey = baseKey ? `${state.activeId || ""}:${baseKey}:tool:${t.id || ti}` : "";
+        container.appendChild(buildDisclosure(
+          t.name || "Tool call",
+          t.status || "",
+          [
+            { label: "Input", text: t.input || "" },
+            { label: "Output", text: t.output || "" },
+          ],
+          extractToolTargetHint(t.input),
+          toolKey
+        ));
+      }
+    }
+  }
+
+  function buildActivityGroupEl(items) {
+    const allTools = [];
+    let thinkingCount = 0;
+    let firstTime = "";
+    let lastTime = "";
+    for (const it of items) {
+      if (it.msg.thinking) thinkingCount++;
+      if (Array.isArray(it.msg.tools)) {
+        for (const t of it.msg.tools) allTools.push(t);
+      }
+      const tm = formatClockTime(it.msg.created_at);
+      if (tm) {
+        if (!firstTime) firstTime = tm;
+        lastTime = tm;
+      }
+    }
+    const firstKey = items[0].msg.id || `idx-${items[0].index}`;
+    const lastKey = items[items.length - 1].msg.id || `idx-${items[items.length - 1].index}`;
+    const groupKey = `${state.activeId || ""}:actgrp:${firstKey}:${lastKey}`;
+
+    const det = document.createElement("details");
+    det.className = "activity-group";
+    if (state.openDisclosures.has(groupKey)) det.open = true;
+    det.addEventListener("toggle", () => {
+      if (det.open) state.openDisclosures.add(groupKey);
+      else state.openDisclosures.delete(groupKey);
+    });
+
+    const sum = document.createElement("summary");
+    const left = document.createElement("span");
+    left.className = "activity-summary-left";
+    const txt = document.createElement("span");
+    txt.className = "activity-summary-text";
+    txt.textContent = formatActivitySummary(allTools, thinkingCount);
+    left.appendChild(txt);
+    sum.appendChild(left);
+    if (firstTime) {
+      const tmEl = document.createElement("span");
+      tmEl.className = "activity-summary-time";
+      tmEl.textContent = lastTime && lastTime !== firstTime ? `${firstTime}–${lastTime}` : firstTime;
+      sum.appendChild(tmEl);
+    }
+    det.appendChild(sum);
+
+    const body = document.createElement("div");
+    body.className = "activity-group-body";
+    for (const it of items) {
+      const baseKey = it.msg.id || `idx-${it.index}`;
+      appendMessageDisclosures(body, it.msg, baseKey);
+    }
+    det.appendChild(body);
+    return det;
+  }
+
+  function buildMessageEl(msg, isStreamingLast = false, nextMsg = null, msgKey = "", compactTools = false) {
     const wrap = document.createElement("article");
     wrap.className = `msg msg-${msg.role}`;
 
@@ -1608,34 +1857,38 @@
     const baseKey = msgKey || msg.id || (msg.live ? "live" : "");
     const hasDetails = Boolean(msg.thinking) || (msg.tools && msg.tools.length > 0);
     if (hasDetails) {
-      const group = document.createElement("div");
-      group.className = "disclosure-group";
-      if (msg.thinking) {
-        group.appendChild(buildDisclosure(
-          "Reasoning",
-          "",
-          [{ text: msg.thinking }],
-          "",
-          baseKey ? `${state.activeId || ""}:${baseKey}:thinking` : ""
-        ));
-      }
-      if (msg.tools && msg.tools.length > 0) {
-        for (let ti = 0; ti < msg.tools.length; ti++) {
-          const t = msg.tools[ti];
-          const toolKey = baseKey ? `${state.activeId || ""}:${baseKey}:tool:${t.id || ti}` : "";
-          group.appendChild(buildDisclosure(
-            t.name || "Tool call",
-            t.status || "",
-            [
-              { label: "Input", text: t.input || "" },
-              { label: "Output", text: t.output || "" },
-            ],
-            extractToolTargetHint(t.input),
-            toolKey
-          ));
+      const useCompactFold = Boolean(compactTools && !isStreamingLast && String(msg.text || "").trim() !== "");
+      if (useCompactFold) {
+        const foldKey = baseKey ? `${state.activeId || ""}:actfold:${baseKey}` : "";
+        const det = document.createElement("details");
+        det.className = "activity-fold";
+        if (foldKey && state.openDisclosures.has(foldKey)) det.open = true;
+        if (foldKey) {
+          det.addEventListener("toggle", () => {
+            if (det.open) state.openDisclosures.add(foldKey);
+            else state.openDisclosures.delete(foldKey);
+          });
         }
+        const sum = document.createElement("summary");
+        const left = document.createElement("span");
+        left.className = "activity-summary-left";
+        const txt = document.createElement("span");
+        txt.className = "activity-summary-text";
+        txt.textContent = formatActivitySummary(msg.tools || [], msg.thinking ? 1 : 0);
+        left.appendChild(txt);
+        sum.appendChild(left);
+        det.appendChild(sum);
+        const foldBody = document.createElement("div");
+        foldBody.className = "activity-fold-body";
+        appendMessageDisclosures(foldBody, msg, baseKey);
+        det.appendChild(foldBody);
+        wrap.appendChild(det);
+      } else {
+        const group = document.createElement("div");
+        group.className = "disclosure-group";
+        appendMessageDisclosures(group, msg, baseKey);
+        wrap.appendChild(group);
       }
-      wrap.appendChild(group);
     }
 
     const body = document.createElement("div");
@@ -1758,7 +2011,7 @@
     const firstId = n > 0 ? (msgs[0].id || `${msgs[0].role}:${(msgs[0].text || "").length}`) : "";
     const tail1 = n >= 2 ? messageFingerprint(msgs[n - 2]) : "";
     const tail2 = n >= 1 ? messageFingerprint(msgs[n - 1]) : "";
-    return `${state.activeId || ""}|${state.loadingSession ? 1 : 0}|${state.streaming ? 1 : 0}|${state.hasMoreMessages ? 1 : 0}|${state.nextBefore || 0}|${n}|${firstId}|${tail1}|${tail2}`;
+    return `${state.activeId || ""}|${state.loadingSession ? 1 : 0}|${state.streaming ? 1 : 0}|${state.prefs.groupActivity ? 1 : 0}|${state.hasMoreMessages ? 1 : 0}|${state.nextBefore || 0}|${n}|${firstId}|${tail1}|${tail2}`;
   }
 
   function renderMessages(incremental = false) {
@@ -1793,18 +2046,12 @@
       state.messages.length > 0 &&
       state.messages[state.messages.length - 1].role === "assistant"
     ) {
-      const hasLoadMore = Boolean(document.getElementById("load-earlier-wrap"));
-      const expectedChildren = state.messages.length + (hasLoadMore ? 1 : 0);
       const lastNode = el.messages.lastElementChild;
-      if (
-        el.messages.children.length === expectedChildren &&
-        lastNode &&
-        lastNode.classList.contains("msg-assistant")
-      ) {
+      if (lastNode && lastNode.classList.contains("msg-assistant")) {
         const idx = state.messages.length - 1;
         const msg = state.messages[idx];
         const msgKey = msg.id || (msg.live ? "live" : `idx-${idx}`);
-        const updated = buildMessageEl(msg, true, null, msgKey);
+        const updated = buildMessageEl(msg, true, null, msgKey, false);
         el.messages.replaceChild(updated, lastNode);
         state.lastRenderedKey = nextKey;
         scrollToBottom(false);
@@ -1850,12 +2097,19 @@
     const frag = document.createDocumentFragment();
     const loadMoreEl = buildLoadEarlierEl();
     if (loadMoreEl) frag.appendChild(loadMoreEl);
-    for (let i = 0; i < state.messages.length; i++) {
-      const isLast = i === state.messages.length - 1;
-      const streamingCursor = isLast && state.streaming && state.messages[i].role === "assistant";
-      const nextMsg = i + 1 < state.messages.length ? state.messages[i + 1] : null;
-      const msgKey = state.messages[i].id || (state.messages[i].live ? "live" : `idx-${i}`);
-      frag.appendChild(buildMessageEl(state.messages[i], streamingCursor, nextMsg, msgKey));
+    const displayItems = groupDisplayItems(state.messages, state.streaming, state.prefs.groupActivity);
+    for (let di = 0; di < displayItems.length; di++) {
+      const item = displayItems[di];
+      if (item.kind === "activity") {
+        frag.appendChild(buildActivityGroupEl(item.items));
+      } else {
+        const i = item.index;
+        const isLast = i === state.messages.length - 1;
+        const streamingCursor = isLast && state.streaming && item.msg.role === "assistant";
+        const nextMsg = i + 1 < state.messages.length ? state.messages[i + 1] : null;
+        const msgKey = item.msg.id || (item.msg.live ? "live" : `idx-${i}`);
+        frag.appendChild(buildMessageEl(item.msg, streamingCursor, nextMsg, msgKey, Boolean(item.compactTools)));
+      }
     }
     el.messages.appendChild(frag);
     scrollToBottom(false);
@@ -1896,35 +2150,17 @@
       const prevScrollHeight = el.messagesWrap.scrollHeight;
       const prevScrollTop = el.messagesWrap.scrollTop;
 
-      const firstExisting = state.messages.length > 0 ? state.messages[0] : null;
       if (older.length > 0) {
         state.messages = older.concat(state.messages);
       }
 
-      const oldBar = document.getElementById("load-earlier-wrap");
-      const insertRef = oldBar ? oldBar.nextSibling : el.messages.firstChild;
-      if (older.length > 0) {
-        const frag = document.createDocumentFragment();
-        for (let i = 0; i < older.length; i++) {
-          const nextMsg = i + 1 < older.length ? older[i + 1] : firstExisting;
-          frag.appendChild(buildMessageEl(older[i], false, nextMsg, older[i].id || `older-${before}-${i}`));
-        }
-        el.messages.insertBefore(frag, insertRef);
-      }
-      if (state.hasMoreMessages && state.nextBefore > 0) {
-        const nextBtn = document.getElementById("btn-load-earlier");
-        if (nextBtn) {
-          nextBtn.disabled = false;
-          nextBtn.textContent = `Load earlier messages (${state.nextBefore} older)`;
-        }
-      } else if (oldBar) {
-        oldBar.remove();
-      }
-
+      // Full re-render keeps activity-group boundaries accurate across page boundaries.
+      const savedFollow = state.followBottom;
+      state.followBottom = false;
+      renderMessages(false);
       const delta = el.messagesWrap.scrollHeight - prevScrollHeight;
       el.messagesWrap.scrollTop = prevScrollTop + delta;
-      state.lastRenderedKey = computeMessagesRenderKey();
-      state.followBottom = isNearBottom();
+      state.followBottom = savedFollow && isNearBottom();
       updateLatestPill();
     } catch (err) {
       if (err && err.message !== "Authentication required") {
@@ -5188,14 +5424,43 @@
     el.lightboxImg.src = "";
   });
 
+  if (el.btnSettings && el.settingsDialog) {
+    el.btnSettings.addEventListener("click", () => {
+      openDrawer(false);
+      applyDisplayPrefs();
+      if (!el.settingsDialog.open) el.settingsDialog.showModal();
+    });
+  }
+  if (el.btnCloseSettings && el.settingsDialog) {
+    el.btnCloseSettings.addEventListener("click", () => el.settingsDialog.close());
+  }
+  if (el.btnDoneSettings && el.settingsDialog) {
+    el.btnDoneSettings.addEventListener("click", () => el.settingsDialog.close());
+  }
+  const bindPrefToggle = (inputEl, key, onChange) => {
+    if (!inputEl) return;
+    inputEl.addEventListener("change", () => {
+      state.prefs[key] = Boolean(inputEl.checked);
+      savePrefs(state.prefs);
+      applyDisplayPrefs();
+      if (typeof onChange === "function") onChange();
+    });
+  };
+  bindPrefToggle(el.prefGroupActivity, "groupActivity", () => renderMessages(false));
+  bindPrefToggle(el.prefPinActive, "pinActive", () => renderSessions(true));
+  bindPrefToggle(el.prefShowStatusFilter, "showStatusFilter", () => renderSessions(true));
+  bindPrefToggle(el.prefShowStepTimes, "showStepTimes");
+
   window.__mbxWeb = Object.freeze({
     speakableText,
     splitSpeechChunks,
     updateVoiceAvailability,
     extractToolTargetHint,
     formatLiveRunLabel,
+    groupDisplayItems,
   });
 
+  applyDisplayPrefs();
   registerSW();
   setupViewportHandling();
   updateVoiceAvailability();
