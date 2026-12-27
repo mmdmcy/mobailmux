@@ -70,6 +70,22 @@ When all instances share an optional OpenID Connect (OIDC) provider, signing in 
 - Codex turns pass `--output-last-message` and read the file as a fallback if `codex exec` exits 0 without streaming an `agent_message` delta.
 - The server stays a single Go standard-library binary with an embedded single-page static frontend, with no third-party dependencies, no duplicate SQLite state store, and no inline JavaScript.
 - Child CLI processes run in their own process group (`Setpgid: true`); stopping a turn or receiving `SIGTERM` sends `SIGTERM` to `-pgid` with a 3-second `SIGKILL` fallback.
+- On Unix, `SIGUSR1` drains active turns and queued follow-up messages before closing the HTTP listener and calling `syscall.Exec` in place.
+
+### Graceful in-place reload
+
+On Unix platforms, `mbx-web` supports zero-cutoff upgrades with `SIGUSR1`.
+Replace the binary on disk atomically (`mv` or `install`), then send `SIGUSR1` to the running process:
+
+```bash
+kill -USR1 $(pgrep -x mbx-web)
+```
+
+When `SIGUSR1` arrives, `mbx-web` sets `reload_pending` to `true` on `GET /api/health` and waits until no active turns or queued follow-up messages remain.
+After reaching idle, it waits a 350 ms grace window so open SSE clients receive the final `done` event; if another turn starts during that window, it waits until idle again.
+It then closes the HTTP listener, waits for turn persistence to finish, and calls `syscall.Exec` on the binary path captured at startup (from `os.Executable()` with any trailing ` (deleted)` removed, falling back to `os.Args[0]` via `exec.LookPath`), preserving the PID.
+Sending `SIGINT` or `SIGTERM` aborts a pending reload and shuts down immediately without re-executing.
+Repeated `SIGUSR1` signals while draining are idempotent.
 
 ### Running under systemd (user service)
 
@@ -84,6 +100,7 @@ After=network-online.target
 Type=simple
 UMask=0077
 ExecStart=%h/.local/bin/mbx-web --listen 127.0.0.1:7348
+ExecReload=/bin/kill -USR1 $MAINPID
 Restart=on-failure
 RestartSec=3
 MemoryHigh=4G

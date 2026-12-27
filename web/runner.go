@@ -88,6 +88,7 @@ type RunManager struct {
 	mu     sync.Mutex
 	runs   map[string]*ActiveRun
 	queues map[string][]QueuedMessage
+	idleCh chan struct{}
 }
 
 func newRunManager() *RunManager {
@@ -113,6 +114,76 @@ func (m *RunManager) isActive(sessionID string) bool {
 	defer m.mu.Unlock()
 	_, ok := m.runs[sessionID]
 	return ok
+}
+
+func (m *RunManager) totalQueuedLocked() int {
+	n := 0
+	for _, q := range m.queues {
+		n += len(q)
+	}
+	return n
+}
+
+func (m *RunManager) isIdleLocked() bool {
+	return len(m.runs) == 0 && m.totalQueuedLocked() == 0
+}
+
+func (m *RunManager) notifyIdleLocked() {
+	if m.idleCh != nil {
+		close(m.idleCh)
+		m.idleCh = nil
+	}
+}
+
+func (m *RunManager) activeCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.runs)
+}
+
+func (m *RunManager) totalQueuedCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.totalQueuedLocked()
+}
+
+func (m *RunManager) isIdle() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.isIdleLocked()
+}
+
+// idleSignal returns a channel that is closed when no active turns or queued
+// messages remain. If the manager is already idle, an already-closed channel
+// is returned immediately.
+func (m *RunManager) idleSignal() <-chan struct{} {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.isIdleLocked() {
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}
+	if m.idleCh == nil {
+		m.idleCh = make(chan struct{})
+	}
+	return m.idleCh
+}
+
+// waitUntilIdle blocks until no active turns or queued messages remain, or ctx
+// is canceled. It returns true when idle was reached.
+func (m *RunManager) waitUntilIdle(ctx context.Context) bool {
+	for {
+		ch := m.idleSignal()
+		select {
+		case <-ch:
+			if m.isIdle() {
+				return true
+			}
+		case <-ctx.Done():
+			return false
+		}
+	}
 }
 
 func (m *RunManager) start(sessionID string, cancel context.CancelFunc) (*ActiveRun, error) {
@@ -191,6 +262,8 @@ func (m *RunManager) removeQueued(sessionID, msgID string) (bool, []QueuedMessag
 	out := append([]QueuedMessage(nil), q...)
 	if activeRun, ok := m.runs[sessionID]; ok {
 		activeRun.emit(StreamEvent{Type: "queue", QueuedMessages: out})
+	} else if m.isIdleLocked() {
+		m.notifyIdleLocked()
 	}
 	return true, out
 }
@@ -199,6 +272,9 @@ func (m *RunManager) clearQueue(sessionID string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.queues, sessionID)
+	if m.isIdleLocked() {
+		m.notifyIdleLocked()
+	}
 }
 
 // drainNextIfIdle atomically pops the next queued message and starts an ActiveRun
@@ -477,6 +553,9 @@ func (m *RunManager) finishAndPopNext(sessionID string, run *ActiveRun, allowDra
 		} else {
 			delete(m.runs, sessionID)
 		}
+	}
+	if m.isIdleLocked() {
+		m.notifyIdleLocked()
 	}
 	m.mu.Unlock()
 

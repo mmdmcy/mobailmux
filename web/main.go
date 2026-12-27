@@ -17,9 +17,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
+
+const reloadFlushGrace = 350 * time.Millisecond
 
 //go:embed static/*
 var staticFS embed.FS
@@ -59,7 +62,59 @@ type server struct {
 	agySvcTitlesAt     time.Time
 	agySvcTitlesLoaded bool
 
-	turnWG sync.WaitGroup
+	reloadPending atomic.Bool
+	turnWG        sync.WaitGroup
+}
+
+func resolveSelfExecutable() string {
+	if p, err := os.Executable(); err == nil && p != "" {
+		return strings.TrimSuffix(p, " (deleted)")
+	}
+	if len(os.Args) > 0 && os.Args[0] != "" {
+		if p, err := exec.LookPath(os.Args[0]); err == nil && p != "" {
+			return p
+		}
+		if abs, err := filepath.Abs(os.Args[0]); err == nil {
+			return abs
+		}
+		return os.Args[0]
+	}
+	return ""
+}
+
+// drainForReload waits until runs stays idle continuously across grace.
+// If a signal arrives on sigCh before drain completes, that signal is returned
+// with ready=false so the caller can perform a normal shutdown.
+func drainForReload(runs *RunManager, sigCh <-chan os.Signal, grace time.Duration, logf func(string, ...any)) (os.Signal, bool) {
+	if active, queued := runs.activeCount(), runs.totalQueuedCount(); active == 0 && queued == 0 {
+		logf("received SIGUSR1: reloading immediately (idle)")
+	} else if queued > 0 {
+		logf("received SIGUSR1: draining %d active turn(s) and %d queued item(s) before in-place reload", active, queued)
+	} else {
+		logf("received SIGUSR1: draining %d active turn(s) before in-place reload", active)
+	}
+
+	for {
+		if !runs.isIdle() {
+			idleCh := runs.idleSignal()
+			select {
+			case sig := <-sigCh:
+				return sig, false
+			case <-idleCh:
+				continue
+			}
+		}
+		timer := time.NewTimer(grace)
+		select {
+		case sig := <-sigCh:
+			timer.Stop()
+			return sig, false
+		case <-timer.C:
+			if runs.isIdle() {
+				return nil, true
+			}
+		}
+	}
 }
 
 func (s *server) agyBaseDir() string {
@@ -188,6 +243,7 @@ func defaultPaths() (tokenFile, dataDir, roots string) {
 }
 
 func main() {
+	initialExecPath := resolveSelfExecutable()
 	defToken, defData, defRoots := defaultPaths()
 
 	listen := flag.String("listen", envOr("MBX_WEB_LISTEN", "127.0.0.1:7348"), "HTTP listen address")
@@ -302,27 +358,62 @@ func main() {
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	reloadCh, stopReloadSig := registerReloadSignal()
+	defer stopReloadSig()
+
+	var shouldReexec atomic.Bool
 	shutdownDone := make(chan struct{})
 	go func() {
 		defer close(shutdownDone)
-		sig := <-sigCh
-		killed := srv.runs.cancelAllForShutdown()
-		if killed > 0 {
-			log.Printf("received %v: shutting down with %d active turn(s)", sig, killed)
+		normalShutdown := func(sig os.Signal) {
+			killed := srv.runs.cancelAllForShutdown()
+			if killed > 0 {
+				log.Printf("received %v: shutting down with %d active turn(s)", sig, killed)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = httpServer.Shutdown(ctx)
+			// Wait briefly for interrupted turns to finish persisting messages/errors.
+			turnsDone := make(chan struct{})
+			go func() {
+				srv.turnWG.Wait()
+				close(turnsDone)
+			}()
+			select {
+			case <-turnsDone:
+			case <-time.After(4 * time.Second):
+				log.Printf("shutdown: timed out waiting for active turns to persist")
+			}
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = httpServer.Shutdown(ctx)
-		// Wait briefly for interrupted turns to finish persisting messages/errors.
-		turnsDone := make(chan struct{})
-		go func() {
-			srv.turnWG.Wait()
-			close(turnsDone)
-		}()
+
 		select {
-		case <-turnsDone:
-		case <-time.After(4 * time.Second):
-			log.Printf("shutdown: timed out waiting for active turns to persist")
+		case sig := <-sigCh:
+			normalShutdown(sig)
+			return
+		case <-reloadCh:
+			srv.reloadPending.Store(true)
+			sig, ready := drainForReload(srv.runs, sigCh, reloadFlushGrace, log.Printf)
+			if !ready {
+				normalShutdown(sig)
+				return
+			}
+			select {
+			case sig := <-sigCh:
+				normalShutdown(sig)
+				return
+			default:
+			}
+			shouldReexec.Store(true)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = httpServer.Shutdown(ctx)
+			srv.turnWG.Wait()
+			select {
+			case sig := <-sigCh:
+				shouldReexec.Store(false)
+				log.Printf("received %v during reload shutdown: aborting in-place reload", sig)
+			default:
+			}
 		}
 	}()
 
@@ -336,6 +427,23 @@ func main() {
 		log.Fatalf("server error: %v", err)
 	}
 	<-shutdownDone
+
+	if shouldReexec.Load() {
+		if initialExecPath == "" {
+			log.Printf("in-place reload failed: executable path unknown")
+			os.Exit(1)
+		}
+		info, err := os.Stat(initialExecPath)
+		if err != nil || info.IsDir() || info.Mode()&0o111 == 0 {
+			log.Printf("in-place reload failed: executable %q missing or not executable (err=%v)", initialExecPath, err)
+			os.Exit(1)
+		}
+		log.Printf("re-executing %s in place (pid=%d)", initialExecPath, os.Getpid())
+		if err := reexecSelf(initialExecPath, os.Args, os.Environ()); err != nil {
+			log.Printf("in-place reload exec failed: %v", err)
+			os.Exit(1)
+		}
+	}
 }
 
 func (s *server) handler() http.Handler {
@@ -344,9 +452,11 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":      true,
-			"shell":   embeddedShellVersion(),
-			"version": embeddedBuildVersion(),
+			"ok":             true,
+			"shell":          embeddedShellVersion(),
+			"version":        embeddedBuildVersion(),
+			"active_turns":   s.runs.activeCount(),
+			"reload_pending": s.reloadPending.Load(),
 		})
 	})
 	mux.HandleFunc("GET /api/auth/info", s.handleAuthInfo)
