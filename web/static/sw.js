@@ -1,7 +1,7 @@
-const SHELL_CACHE = "mbx-web-shell-v31";
+const SHELL_CACHE = "mbx-web-shell-v32";
 const CORE_ASSETS = [
-  "/style.css?v=31",
-  "/app.js?v=31",
+  "/style.css?v=32",
+  "/app.js?v=32",
 ];
 const OPTIONAL_ASSETS = [
   "/manifest.webmanifest",

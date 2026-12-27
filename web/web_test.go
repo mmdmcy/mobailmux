@@ -988,7 +988,7 @@ func TestIsAgySessionLockedAndPresenceAPI(t *testing.T) {
 func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 	checks := map[string][]string{
 		"static/sw.js": {
-			"mbx-web-shell-v31",
+			"mbx-web-shell-v32",
 			"/auth/",
 			"Response.error()",
 		},
@@ -1062,6 +1062,8 @@ func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 			"/api/auth/info",
 			"computeContextTokens",
 			"buildContextNotice",
+			"handleMessagesWrapResize",
+			"ResizeObserver",
 		},
 	}
 
@@ -2283,5 +2285,426 @@ printf '{"event":"result","result":{"conversation_id":"agy-conv-9","status":"SUC
 	pReset.Body.Close()
 	if resetSess.Model != "" || resetSess.ModelLabel != "" {
 		t.Fatalf("reset session expected empty model, got %+v", resetSess)
+	}
+}
+
+func TestComposerTypingScrollInvariants(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+
+	// Verify app.js syntax first.
+	if out, err := exec.Command(nodeBin, "--check", "static/app.js").CombinedOutput(); err != nil {
+		t.Fatalf("node --check static/app.js failed: %v\n%s", err, out)
+	}
+
+	const harness = `
+const fs = require("node:fs");
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+
+const appSrc = fs.readFileSync("static/app.js", "utf8");
+
+function makeClassList() {
+  const set = new Set();
+  return {
+    add: (...cs) => cs.forEach((c) => set.add(c)),
+    remove: (...cs) => cs.forEach((c) => set.delete(c)),
+    toggle: (c, force) => {
+      if (force === undefined) {
+        if (set.has(c)) { set.delete(c); return false; }
+        set.add(c); return true;
+      }
+      if (force) set.add(c); else set.delete(c);
+      return Boolean(force);
+    },
+    contains: (c) => set.has(c),
+  };
+}
+
+function makeStyle(onMutate) {
+  const props = Object.create(null);
+  return new Proxy({
+    setProperty(k, v) { props[k] = String(v); if (onMutate) onMutate(k, props[k]); },
+    removeProperty(k) { delete props[k]; if (onMutate) onMutate(k, ""); },
+    getPropertyValue(k) { return props[k] || ""; },
+  }, {
+    get(target, prop) {
+      if (prop in target) return target[prop];
+      return props[prop] || "";
+    },
+    set(target, prop, value) {
+      props[prop] = value == null ? "" : String(value);
+      if (onMutate) onMutate(prop, props[prop]);
+      return true;
+    },
+  });
+}
+
+function makeElement(id, opts = {}) {
+  const listeners = new Map();
+  const attrs = new Map();
+  const el = {
+    id: id || "",
+    tagName: opts.tagName || "DIV",
+    className: "",
+    classList: makeClassList(),
+    dataset: Object.create(null),
+    style: makeStyle(opts.onStyleMutate),
+    hidden: Boolean(opts.hidden),
+    disabled: false,
+    open: false,
+    value: "",
+    textContent: "",
+    placeholder: "",
+    title: "",
+    children: [],
+    lastElementChild: null,
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = listeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+    dispatchEvent(ev) {
+      const list = (listeners.get(ev.type) || []).slice();
+      for (const fn of list) fn(ev);
+    },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.get(k) || null; },
+    appendChild(c) { this.children.push(c); this.lastElementChild = c; return c; },
+    append(...cs) { for (const c of cs) this.appendChild(c); },
+    replaceChildren(...cs) { this.children = []; this.lastElementChild = null; this.append(...cs); },
+    replaceChild(next, old) {
+      const idx = this.children.indexOf(old);
+      if (idx >= 0) this.children[idx] = next;
+      this.lastElementChild = this.children[this.children.length - 1] || null;
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    contains() { return false; },
+    focus() { document.activeElement = this; },
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+  };
+  return el;
+}
+
+// Simulated flex-column layout with real browser scrollTop clamping.
+let viewportHeight = 800;
+let viewportWidth = 1100;
+const headerHeight = 56;
+let extraComposerHeight = 32;
+const contentScrollHeight = 2000;
+
+let pendingScrollEvents = [];
+let pendingRafs = [];
+let resizeCallbacks = [];
+let observedResizeEls = [];
+let observedMinRowHeight = Infinity;
+let clampCount = 0;
+
+function parsePx(v) {
+  const m = /^(\d+(?:\.\d+)?)px$/.exec(String(v || "").trim());
+  return m ? Number(m[1]) : 0;
+}
+
+let promptRenderedHeight = 37;
+let composerRowHeight = 52;
+let wrapClientHeight = viewportHeight - headerHeight - extraComposerHeight - composerRowHeight;
+let wrapScrollTop = 0;
+
+function recomputeLayout(notifyObserver = false) {
+  const prevClientH = wrapClientHeight;
+  const promptPx = parsePx(promptInput.style.height);
+  promptRenderedHeight = promptPx > 0 ? promptPx : 37;
+  const naturalRowH = Math.max(38, promptRenderedHeight) + 14;
+  const minRowH = parsePx(composerRow.style.minHeight);
+  composerRowHeight = Math.max(naturalRowH, minRowH);
+  if (composerRowHeight < observedMinRowHeight) {
+    observedMinRowHeight = composerRowHeight;
+  }
+  wrapClientHeight = Math.max(100, viewportHeight - headerHeight - extraComposerHeight - composerRowHeight);
+  const maxTop = Math.max(0, contentScrollHeight - wrapClientHeight);
+  // Real browsers synchronously clamp scrollTop when clientHeight expands and queue an async scroll event.
+  if (wrapScrollTop > maxTop) {
+    wrapScrollTop = maxTop;
+    clampCount++;
+    pendingScrollEvents.push(() => messagesWrap.dispatchEvent({ type: "scroll" }));
+  }
+  if (notifyObserver && wrapClientHeight !== prevClientH) {
+    for (const cb of resizeCallbacks) cb();
+  }
+}
+
+function flushEventsAndFrames() {
+  for (let guard = 0; guard < 12; guard++) {
+    const scrolls = pendingScrollEvents.splice(0);
+    for (const fn of scrolls) fn();
+    const rafs = pendingRafs.splice(0);
+    for (const fn of rafs) fn(Date.now());
+    if (pendingScrollEvents.length === 0 && pendingRafs.length === 0) break;
+  }
+}
+
+const byId = new Map();
+function getEl(id, opts) {
+  if (!byId.has(id)) byId.set(id, makeElement(id, opts));
+  return byId.get(id);
+}
+
+const appEl = getEl("app");
+const messagesWrap = getEl("messages-wrap");
+const btnLatest = getEl("btn-latest", { hidden: true });
+const promptInput = getEl("prompt-input", {
+  tagName: "TEXTAREA",
+  onStyleMutate(prop) {
+    if (prop === "height") recomputeLayout(false);
+  },
+});
+const composerRow = makeElement("composer-row", {
+  onStyleMutate(prop) {
+    if (prop === "minHeight") recomputeLayout(false);
+  },
+});
+
+Object.defineProperties(composerRow, {
+  offsetHeight: { get: () => composerRowHeight },
+});
+
+Object.defineProperties(promptInput, {
+  scrollHeight: {
+    get() {
+      // Force synchronous layout just like a real browser when reading scrollHeight.
+      recomputeLayout(false);
+      const lines = Math.max(1, String(promptInput.value || "").split("\n").length);
+      return 14 + Math.ceil(lines * 23.2);
+    },
+  },
+});
+
+Object.defineProperties(messagesWrap, {
+  clientWidth: { get: () => viewportWidth - 268 },
+  clientHeight: { get: () => wrapClientHeight },
+  scrollHeight: { get: () => contentScrollHeight },
+  scrollTop: {
+    get: () => wrapScrollTop,
+    set(v) {
+      const maxTop = Math.max(0, contentScrollHeight - wrapClientHeight);
+      wrapScrollTop = Math.min(Math.max(0, Number(v) || 0), maxTop);
+    },
+  },
+});
+
+let windowScrollY = 0;
+let windowScrollX = 0;
+let windowScrollToCalls = 0;
+const visualViewport = {
+  width: viewportWidth,
+  height: viewportHeight,
+  offsetTop: 0,
+  scale: 1,
+  addEventListener() {},
+};
+
+const document = {
+  title: "",
+  hidden: false,
+  visibilityState: "visible",
+  activeElement: null,
+  getElementById(id) { return getEl(id); },
+  querySelector(sel) {
+    if (sel === ".composer-row") return composerRow;
+    return null;
+  },
+  querySelectorAll() { return []; },
+  createElement(tag) { return makeElement("", { tagName: tag.toUpperCase() }); },
+  createDocumentFragment() { return makeElement("frag"); },
+  createTextNode(t) { return { textContent: t }; },
+  addEventListener() {},
+};
+
+const storage = new Map();
+const localStorage = {
+  getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+  setItem: (k, v) => storage.set(k, String(v)),
+  removeItem: (k) => storage.delete(k),
+};
+
+const sandbox = {
+  window: null,
+  document,
+  navigator: {},
+  localStorage,
+  sessionStorage: localStorage,
+  location: { pathname: "/", search: "", assign() {}, replace() {}, reload() {} },
+  history: { replaceState() {} },
+  visualViewport,
+  URLSearchParams,
+  AbortController,
+  Set,
+  Map,
+  Date,
+  Math,
+  Number,
+  String,
+  Boolean,
+  Array,
+  Object,
+  JSON,
+  Error,
+  Promise,
+  console,
+  performance: { now: () => Date.now() },
+  get innerWidth() { return viewportWidth; },
+  get innerHeight() { return viewportHeight; },
+  get scrollY() { return windowScrollY; },
+  get scrollX() { return windowScrollX; },
+  scrollTo(x, y) {
+    windowScrollX = x;
+    windowScrollY = y;
+    windowScrollToCalls++;
+  },
+  matchMedia: () => ({ matches: false }),
+  getSelection: () => null,
+  fetch: () => new Promise(() => {}),
+  requestAnimationFrame(fn) {
+    pendingRafs.push(fn);
+    return pendingRafs.length;
+  },
+  cancelAnimationFrame() {},
+  setTimeout: () => 1,
+  clearTimeout() {},
+  setInterval: () => 1,
+  clearInterval() {},
+  addEventListener() {},
+  ResizeObserver: class ResizeObserver {
+    constructor(cb) { this.cb = cb; resizeCallbacks.push(cb); }
+    observe(target) { observedResizeEls.push(target); this.cb(); }
+    disconnect() {}
+  },
+};
+sandbox.window = sandbox;
+
+vm.runInNewContext(appSrc, sandbox, { filename: "app.js" });
+
+function maxTop() {
+  return Math.max(0, messagesWrap.scrollHeight - messagesWrap.clientHeight);
+}
+
+// Helper: simulate user scrolling to a position.
+function userScrollTo(top) {
+  messagesWrap.scrollTop = top;
+  messagesWrap.dispatchEvent({ type: "scroll" });
+}
+
+// Helper: simulate user typing new text into promptInput.
+function typeValue(val) {
+  const prevH = wrapClientHeight;
+  promptInput.value = val;
+  promptInput.dispatchEvent({ type: "input" });
+  flushEventsAndFrames();
+  if (wrapClientHeight !== prevH) {
+    for (const cb of resizeCallbacks) cb();
+    flushEventsAndFrames();
+  }
+}
+
+assert.ok(observedResizeEls.includes(messagesWrap), "messagesWrap must be observed by ResizeObserver");
+
+// 1. User scrolls all the way to the bottom, then starts typing from 1 line -> 2 -> 3 -> 4 lines.
+userScrollTo(maxTop());
+assert.equal(messagesWrap.scrollTop, maxTop());
+assert.equal(btnLatest.hidden, true);
+
+typeValue("hello");
+assert.equal(messagesWrap.scrollTop, maxTop(), "single-line first keystroke must keep bottom pinned");
+assert.equal(btnLatest.hidden, true);
+
+typeValue("line 1\nline 2");
+assert.equal(messagesWrap.scrollTop, maxTop(), "growing to 2 lines must keep bottom pinned");
+assert.equal(btnLatest.hidden, true);
+
+typeValue("line 1\nline 2\nline 3");
+assert.equal(messagesWrap.scrollTop, maxTop(), "growing to 3 lines must keep bottom pinned");
+assert.equal(btnLatest.hidden, true);
+
+// 2. Typing additional characters on line 3 must NEVER collapse .composer-row or clamp scrollTop.
+const rowHeightAt3Lines = composerRow.offsetHeight;
+observedMinRowHeight = Infinity;
+clampCount = 0;
+typeValue("line 1\nline 2\nline 3 more text");
+assert.ok(
+  observedMinRowHeight >= rowHeightAt3Lines,
+  "composer row collapsed during height=auto probe: min=" + observedMinRowHeight + " expected>=" + rowHeightAt3Lines
+);
+assert.equal(clampCount, 0, "messagesWrap scrollTop must not be clamped while typing on same line count");
+assert.equal(messagesWrap.scrollTop, maxTop(), "must remain pinned at bottom while editing multi-line input");
+assert.equal(btnLatest.hidden, true, "Latest pill must stay hidden while typing at bottom");
+
+// 3. Clearing the entire multi-line draft back to empty keeps bottom pinned and followBottom=true.
+typeValue("");
+assert.equal(messagesWrap.scrollTop, maxTop(), "clearing draft must keep bottom pinned");
+assert.equal(btnLatest.hidden, true, "clearing draft must not falsely show Latest pill");
+
+// 4. User scrolls UP mid-thread and starts typing: scrollTop stays anchored, never jumps to bottom.
+userScrollTo(400);
+assert.equal(messagesWrap.scrollTop, 400);
+assert.equal(btnLatest.hidden, false);
+
+typeValue("a");
+assert.equal(messagesWrap.scrollTop, 400, "typing 1 line while scrolled up must preserve scrollTop");
+assert.equal(btnLatest.hidden, false);
+
+typeValue("line 1\nline 2\nline 3\nline 4");
+assert.equal(messagesWrap.scrollTop, 400, "growing to 4 lines while scrolled up must preserve scrollTop");
+assert.equal(btnLatest.hidden, false);
+
+typeValue("line 1\nline 2\nline 3\nline 4 edit");
+assert.equal(messagesWrap.scrollTop, 400, "editing multi-line input while scrolled up must preserve scrollTop");
+assert.equal(btnLatest.hidden, false);
+
+typeValue("");
+assert.equal(messagesWrap.scrollTop, 400, "clearing draft while scrolled up must preserve scrollTop");
+assert.equal(btnLatest.hidden, false);
+
+// 5. External layout growth (context notice / attachment strip / subagents panel) via ResizeObserver.
+userScrollTo(maxTop());
+extraComposerHeight += 64;
+recomputeLayout(true);
+flushEventsAndFrames();
+assert.equal(messagesWrap.scrollTop, maxTop(), "external composer growth must keep bottom pinned when following");
+assert.equal(btnLatest.hidden, true);
+
+userScrollTo(350);
+extraComposerHeight += 48;
+recomputeLayout(true);
+flushEventsAndFrames();
+assert.equal(messagesWrap.scrollTop, 350, "external composer growth must not yank scrollTop when scrolled up");
+assert.equal(btnLatest.hidden, false);
+
+// 6. Desktop WKWebView focusin resets unexpected document scrollY and ignores pinch-zoom for keyboard-open.
+windowScrollY = 28;
+windowScrollToCalls = 0;
+promptInput.dispatchEvent({ type: "focusin" });
+assert.equal(windowScrollY, 0, "focusin on desktop must reset stray document scrollY");
+assert.ok(windowScrollToCalls >= 1);
+assert.equal(appEl.classList.contains("keyboard-open"), false);
+
+visualViewport.scale = 1.5;
+visualViewport.height = 500;
+promptInput.dispatchEvent({ type: "focusin" });
+assert.equal(appEl.classList.contains("keyboard-open"), false, "pinch zoom must not toggle keyboard-open");
+`
+
+	cmd := exec.Command(nodeBin, "-e", harness)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("composer typing scroll invariants test failed: %v\n%s", err, out)
 	}
 }

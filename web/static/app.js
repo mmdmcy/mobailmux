@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const CLIENT_SHELL_VERSION = "mbx-web-shell-v31";
+  const CLIENT_SHELL_VERSION = "mbx-web-shell-v32";
   const SHELL_RELOAD_GUARD_KEY = "mbx-web-reloaded-for";
   const REOPEN_SESSION_KEY = "mbx-web-reopen-session";
   const COLLAPSED_GROUPS_KEY = "mbx-web-collapsed-groups";
@@ -1369,11 +1369,28 @@
 
   // --- Scrollback control (never yank user when scrolled up) ---
   let suppressScrollTrack = false;
+  let suppressScrollGen = 0;
   let lastObservedScrollTop = 0;
   let lastObservedScrollHeight = 0;
   let lastObservedClientHeight = 0;
+  let lastObservedWrapWidth = 0;
+  let lastObservedWrapHeight = 0;
   let latestJumpGen = 0;
   let cancelLatestJump = null;
+
+  function beginSuppressScrollTrack() {
+    suppressScrollTrack = true;
+    return ++suppressScrollGen;
+  }
+
+  function endSuppressScrollTrackNextFrame(gen) {
+    requestAnimationFrame(() => {
+      if (gen === suppressScrollGen) {
+        suppressScrollTrack = false;
+      }
+      noteScrollMetrics(el.messagesWrap);
+    });
+  }
 
   function isNearBottom(threshold = 48) {
     const w = el.messagesWrap;
@@ -1395,20 +1412,17 @@
   function setScrollTopSafely(top) {
     if (cancelLatestJump) cancelLatestJump();
     const w = el.messagesWrap;
-    suppressScrollTrack = true;
+    const gen = beginSuppressScrollTrack();
     w.scrollTop = top;
     noteScrollMetrics(w);
-    requestAnimationFrame(() => {
-      suppressScrollTrack = false;
-      noteScrollMetrics(w);
-    });
+    endSuppressScrollTrackNextFrame(gen);
   }
 
   function withScrollPreserved(fn) {
     const w = el.messagesWrap;
     const prevTop = w.scrollTop;
     const shouldFollow = state.followBottom;
-    suppressScrollTrack = true;
+    const gen = beginSuppressScrollTrack();
     try {
       fn();
       if (shouldFollow) {
@@ -1418,10 +1432,7 @@
       }
       noteScrollMetrics(w);
     } finally {
-      requestAnimationFrame(() => {
-        suppressScrollTrack = false;
-        noteScrollMetrics(w);
-      });
+      endSuppressScrollTrackNextFrame(gen);
     }
     updateLatestPill();
   }
@@ -1456,6 +1467,34 @@
     lastObservedClientHeight = w.clientHeight;
     updateLatestPill();
   }, { passive: true });
+
+  function handleMessagesWrapResize() {
+    const w = el.messagesWrap;
+    if (!w) return;
+    const curW = w.clientWidth;
+    const curH = w.clientHeight;
+    if (curH <= 0) return;
+    const prevW = lastObservedWrapWidth;
+    const prevH = lastObservedWrapHeight;
+    lastObservedWrapWidth = curW;
+    lastObservedWrapHeight = curH;
+    if (prevW === 0 && prevH === 0) {
+      noteScrollMetrics(w);
+      return;
+    }
+    if (curW === prevW && curH === prevH) return;
+    if (state.followBottom && !cancelLatestJump) {
+      setScrollTopSafely(w.scrollHeight);
+    } else {
+      noteScrollMetrics(w);
+      updateLatestPill();
+    }
+  }
+
+  if (typeof ResizeObserver === "function" && el.messagesWrap) {
+    const wrapResizeObserver = new ResizeObserver(handleMessagesWrapResize);
+    wrapResizeObserver.observe(el.messagesWrap);
+  }
 
   el.btnLatest.addEventListener("click", () => {
     const w = el.messagesWrap;
@@ -1495,6 +1534,7 @@
       settled = true;
       detach();
       if (cancelLatestJump) cancelLatestJump = null;
+      ++suppressScrollGen;
       suppressScrollTrack = false;
       if (abortFollow) state.followBottom = false;
       noteScrollMetrics(w);
@@ -1507,7 +1547,7 @@
       if (target === lastTarget) return;
       lastTarget = target;
       stillFrames = 0;
-      suppressScrollTrack = true;
+      beginSuppressScrollTrack();
       w.scrollTo({ top: target, behavior: "smooth" });
     };
 
@@ -1528,7 +1568,7 @@
       stillFrames = cur === lastCur ? stillFrames + 1 : 0;
       lastCur = cur;
       if (stillFrames >= 8) {
-        suppressScrollTrack = true;
+        beginSuppressScrollTrack();
         w.scrollTop = w.scrollHeight;
         syncSettled(false);
         return;
@@ -1565,7 +1605,7 @@
     };
 
     state.followBottom = true;
-    suppressScrollTrack = true;
+    beginSuppressScrollTrack();
     el.btnLatest.hidden = true;
     w.addEventListener("scrollend", onScrollEnd);
     w.addEventListener("wheel", onUserNudge, true);
@@ -3344,18 +3384,44 @@
       cancelAnimationFrame(promptResizeRaf);
       promptResizeRaf = 0;
     }
-    if (!el.promptInput.value) {
-      el.promptInput.style.height = "";
+    const input = el.promptInput;
+    const row = el.composerRow;
+    const prevHeightStyle = input.style.height;
+
+    if (!input.value) {
+      if (!prevHeightStyle) return;
+      withScrollPreserved(() => {
+        input.style.height = "";
+      });
       return;
     }
-    el.promptInput.style.height = "auto";
+
     const maxH = (window.innerWidth <= 820 && el.app.classList.contains("keyboard-open")) ? 104 : 180;
-    el.promptInput.style.height = Math.min(el.promptInput.scrollHeight, maxH) + "px";
+    const prevRowHeight = row ? row.offsetHeight : 0;
+    // Hold .composer-row at its current height during the height="auto" probe so
+    // measuring scrollHeight never collapses .composer-bar and clamps #messages-wrap.scrollTop.
+    if (row && prevRowHeight > 0) {
+      row.style.minHeight = prevRowHeight + "px";
+    }
+    try {
+      input.style.height = "auto";
+      const nextHeightStyle = Math.min(input.scrollHeight, maxH) + "px";
+      if (row && prevRowHeight > 0 && nextHeightStyle === prevHeightStyle) {
+        input.style.height = prevHeightStyle;
+        return;
+      }
+      withScrollPreserved(() => {
+        input.style.height = nextHeightStyle;
+        if (row) row.style.minHeight = "";
+      });
+    } finally {
+      if (row) row.style.minHeight = "";
+    }
   }
 
   function scheduleAutoResizePrompt() {
     if (!el.promptInput.value) {
-      el.promptInput.style.height = "";
+      autoResizePrompt();
       return;
     }
     if (promptResizeRaf) return;
@@ -4967,12 +5033,13 @@
       const vv = window.visualViewport;
       const hasCoarsePointer = Boolean(window.matchMedia && window.matchMedia("(pointer: coarse)").matches);
       const isTouchMobile = window.innerWidth <= 820 && hasCoarsePointer;
+      const isPinchZoomed = Boolean(vv && typeof vv.scale === "number" && vv.scale > 1.05);
       let kbOpen = false;
       if (vv && vv.height > 0) {
-        kbOpen = (window.innerHeight - vv.height > 110) || (isTouchMobile && promptFocused);
-        // iOS Safari scrolls the layout viewport when focusing a bottom textarea;
-        // reset document scroll and pin .app-shell to the exact visual viewport.
-        if (kbOpen && window.scrollY !== 0) {
+        kbOpen = (!isPinchZoomed && window.innerHeight - vv.height > 110) || (isTouchMobile && promptFocused);
+        // Safari and WKWebView can scroll the layout viewport when focusing or typing
+        // in a bottom textarea; reset document scroll when not pinch-zoomed.
+        if (!isPinchZoomed && (window.scrollY !== 0 || window.scrollX !== 0)) {
           window.scrollTo(0, 0);
         }
         const top = Math.max(0, Math.round(vv.offsetTop));
@@ -4980,6 +5047,9 @@
         el.app.style.setProperty("--app-top", `${top}px`);
         el.app.style.setProperty("--app-height", `${height}px`);
       } else {
+        if (window.scrollY !== 0 || window.scrollX !== 0) {
+          window.scrollTo(0, 0);
+        }
         el.app.style.setProperty("--app-top", "0px");
         el.app.style.removeProperty("--app-height");
         kbOpen = isTouchMobile && promptFocused;
