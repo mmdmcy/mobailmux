@@ -1151,13 +1151,49 @@
   }
 
   // --- Scrollback control (never yank user when scrolled up) ---
-  function isNearBottom() {
+  let suppressScrollTrack = false;
+  let lastObservedScrollTop = 0;
+
+  function isNearBottom(threshold = 48) {
     const w = el.messagesWrap;
-    return w.scrollHeight - w.scrollTop - w.clientHeight < 96;
+    return w.scrollHeight - w.scrollTop - w.clientHeight <= threshold;
   }
 
   function updateLatestPill() {
     el.btnLatest.hidden = state.followBottom || el.messagesWrap.scrollHeight <= el.messagesWrap.clientHeight + 40;
+  }
+
+  function setScrollTopSafely(top) {
+    const w = el.messagesWrap;
+    suppressScrollTrack = true;
+    w.scrollTop = top;
+    lastObservedScrollTop = w.scrollTop;
+    requestAnimationFrame(() => {
+      suppressScrollTrack = false;
+      lastObservedScrollTop = w.scrollTop;
+    });
+  }
+
+  function withScrollPreserved(fn) {
+    const w = el.messagesWrap;
+    const prevTop = w.scrollTop;
+    const shouldFollow = state.followBottom;
+    suppressScrollTrack = true;
+    try {
+      fn();
+      if (shouldFollow) {
+        w.scrollTop = w.scrollHeight;
+      } else {
+        w.scrollTop = prevTop;
+      }
+      lastObservedScrollTop = w.scrollTop;
+    } finally {
+      requestAnimationFrame(() => {
+        suppressScrollTrack = false;
+        lastObservedScrollTop = w.scrollTop;
+      });
+    }
+    updateLatestPill();
   }
 
   function scrollToBottom(force = false) {
@@ -1165,20 +1201,33 @@
       updateLatestPill();
       return;
     }
-    el.messagesWrap.scrollTop = el.messagesWrap.scrollHeight;
     state.followBottom = true;
+    setScrollTopSafely(el.messagesWrap.scrollHeight);
     updateLatestPill();
   }
 
   el.messagesWrap.addEventListener("scroll", () => {
-    state.followBottom = isNearBottom();
+    if (suppressScrollTrack) return;
+    const curTop = el.messagesWrap.scrollTop;
+    if (curTop < lastObservedScrollTop - 2) {
+      // Any upward user scroll immediately pauses auto-follow so streaming never yanks back.
+      state.followBottom = false;
+    } else if (isNearBottom(24)) {
+      state.followBottom = true;
+    }
+    lastObservedScrollTop = curTop;
     updateLatestPill();
   }, { passive: true });
 
   el.btnLatest.addEventListener("click", () => {
     state.followBottom = true;
+    suppressScrollTrack = true;
     el.messagesWrap.scrollTo({ top: el.messagesWrap.scrollHeight, behavior: "smooth" });
     el.btnLatest.hidden = true;
+    setTimeout(() => {
+      suppressScrollTrack = false;
+      lastObservedScrollTop = el.messagesWrap.scrollTop;
+    }, 350);
   });
 
   function isSessionRunning(s) {
@@ -2052,16 +2101,17 @@
         const msg = state.messages[idx];
         const msgKey = msg.id || (msg.live ? "live" : `idx-${idx}`);
         const updated = buildMessageEl(msg, true, null, msgKey, false);
-        el.messages.replaceChild(updated, lastNode);
+        withScrollPreserved(() => {
+          el.messages.replaceChild(updated, lastNode);
+        });
         state.lastRenderedKey = nextKey;
-        scrollToBottom(false);
         return;
       }
     }
 
     state.lastRenderedKey = nextKey;
-    el.messages.textContent = "";
     if (!state.activeSession && state.messages.length === 0) {
+      el.messages.textContent = "";
       const empty = document.createElement("div");
       empty.className = "empty-state";
       const h2 = document.createElement("h2");
@@ -2080,6 +2130,7 @@
     }
 
     if (state.messages.length === 0) {
+      el.messages.textContent = "";
       const empty = document.createElement("div");
       empty.className = "empty-state";
       const h2 = document.createElement("h2");
@@ -2111,8 +2162,9 @@
         frag.appendChild(buildMessageEl(item.msg, streamingCursor, nextMsg, msgKey, Boolean(item.compactTools)));
       }
     }
-    el.messages.appendChild(frag);
-    scrollToBottom(false);
+    withScrollPreserved(() => {
+      el.messages.replaceChildren(frag);
+    });
   }
 
   async function loadEarlierMessages() {
@@ -2159,8 +2211,8 @@
       state.followBottom = false;
       renderMessages(false);
       const delta = el.messagesWrap.scrollHeight - prevScrollHeight;
-      el.messagesWrap.scrollTop = prevScrollTop + delta;
-      state.followBottom = savedFollow && isNearBottom();
+      setScrollTopSafely(prevScrollTop + delta);
+      state.followBottom = savedFollow && isNearBottom(24);
       updateLatestPill();
     } catch (err) {
       if (err && err.message !== "Authentication required") {
@@ -3041,7 +3093,7 @@
       renderMessages(keepScroll);
       if (!keepScroll) {
         if (savedScroll && !savedScroll.atBottom) {
-          el.messagesWrap.scrollTop = savedScroll.scrollTop;
+          setScrollTopSafely(savedScroll.scrollTop);
           updateLatestPill();
         } else {
           scrollToBottom(true);
@@ -3922,9 +3974,10 @@
       const last = nodes[nodes.length - 1];
       if (last && last.classList && last.classList.contains("msg-assistant")) {
         const updated = buildMessageEl(assistantMsg, state.streaming, null, "live");
-        el.messages.replaceChild(updated, last);
+        withScrollPreserved(() => {
+          el.messages.replaceChild(updated, last);
+        });
         state.lastRenderedKey = "";
-        scrollToBottom(false);
       } else {
         renderMessages();
       }

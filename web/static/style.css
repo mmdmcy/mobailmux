@@ -674,6 +674,7 @@ body {
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
+  overflow-anchor: none;
   position: relative;
   padding: 20px 18px 28px;
 }
