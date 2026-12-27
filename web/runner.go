@@ -62,10 +62,11 @@ type ActiveRun struct {
 	mu          sync.Mutex
 	cmd         *exec.Cmd
 	cancel      context.CancelFunc
-	pid         int
-	pgid        int
-	killed      bool
-	done        chan struct{}
+	pid            int
+	pgid           int
+	killed         bool
+	shutdownKilled bool
+	done           chan struct{}
 	subs        map[chan StreamEvent]struct{}
 	closed      bool
 	started     time.Time
@@ -506,10 +507,22 @@ func (r *ActiveRun) emit(ev StreamEvent) {
 	if r.closed {
 		return
 	}
+	terminal := ev.Type == "done" || ev.Type == "error"
 	for ch := range r.subs {
 		select {
 		case ch <- ev:
 		default:
+			if terminal {
+				// Make room for terminal events so clients never miss done/error.
+				select {
+				case <-ch:
+				default:
+				}
+				select {
+				case ch <- ev:
+				default:
+				}
+			}
 		}
 	}
 }
@@ -554,7 +567,17 @@ func (r *ActiveRun) wasKilled() bool {
 	return r.killed
 }
 
+func (r *ActiveRun) wasShutdownKilled() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.shutdownKilled
+}
+
 func (m *RunManager) cancel(sessionID string) bool {
+	return m.cancelWithReason(sessionID, false)
+}
+
+func (m *RunManager) cancelWithReason(sessionID string, shutdown bool) bool {
 	m.mu.Lock()
 	run, ok := m.runs[sessionID]
 	m.mu.Unlock()
@@ -563,6 +586,9 @@ func (m *RunManager) cancel(sessionID string) bool {
 	}
 	run.mu.Lock()
 	run.killed = true
+	if shutdown {
+		run.shutdownKilled = true
+	}
 	pgid := run.pgid
 	cancel := run.cancel
 	run.mu.Unlock()
@@ -585,6 +611,14 @@ func (m *RunManager) cancel(sessionID string) bool {
 }
 
 func (m *RunManager) cancelAll() {
+	m.cancelAllMode(false)
+}
+
+func (m *RunManager) cancelAllForShutdown() int {
+	return m.cancelAllMode(true)
+}
+
+func (m *RunManager) cancelAllMode(shutdown bool) int {
 	m.mu.Lock()
 	ids := make([]string, 0, len(m.runs))
 	for id := range m.runs {
@@ -592,8 +626,9 @@ func (m *RunManager) cancelAll() {
 	}
 	m.mu.Unlock()
 	for _, id := range ids {
-		m.cancel(id)
+		m.cancelWithReason(id, shutdown)
 	}
+	return len(ids)
 }
 
 type boundedBuffer struct {
@@ -978,7 +1013,7 @@ func parseAgyLine(line string, sawDelta bool) []StreamEvent {
 		if res.ConversationID != "" {
 			out = append(out, StreamEvent{Type: "meta", ExternalID: res.ConversationID})
 		}
-		if !sawDelta && res.Response != "" && strings.EqualFold(res.Status, "SUCCESS") {
+		if !sawDelta && res.Response != "" && (res.Status == "" || strings.EqualFold(res.Status, "SUCCESS")) {
 			out = append(out, StreamEvent{Type: "delta", Text: res.Response})
 		}
 		if res.Usage != nil {
@@ -1268,7 +1303,9 @@ func copyStream(w io.Writer, flush func(), ch <-chan StreamEvent, done <-chan st
 		case <-done:
 			return
 		case <-ticker.C:
-			_, _ = io.WriteString(w, ": ping\n\n")
+			if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
+				return
+			}
 			flush()
 		case ev, ok := <-ch:
 			if !ok {
@@ -1278,7 +1315,9 @@ func copyStream(w io.Writer, flush func(), ch <-chan StreamEvent, done <-chan st
 			if err != nil {
 				continue
 			}
-			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Type, data)
+			if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Type, data); err != nil {
+				return
+			}
 			flush()
 			if ev.Type == "done" || ev.Type == "error" {
 				return

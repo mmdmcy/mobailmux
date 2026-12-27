@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -140,32 +141,40 @@ func (a *TokenAuth) matchCookie(candidate string) bool {
 	return subtle.ConstantTimeCompare(c, want) == 1
 }
 
-func (a *TokenAuth) isAuthorized(r *http.Request) bool {
+func (a *TokenAuth) authFailureReason(r *http.Request) string {
 	if authz := r.Header.Get("Authorization"); authz != "" {
-		if strings.HasPrefix(authz, "Bearer ") {
-			return a.matchToken(strings.TrimPrefix(authz, "Bearer "))
+		if !strings.HasPrefix(authz, "Bearer ") {
+			return "malformed authorization header"
 		}
-		return false
+		if a.matchToken(strings.TrimPrefix(authz, "Bearer ")) {
+			return ""
+		}
+		return "invalid bearer token"
 	}
-	if cookie, err := r.Cookie(sessionCookieName); err == nil {
-		if !a.matchCookie(cookie.Value) {
-			return false
-		}
-		// Defense-in-depth CSRF guard for cookie-authenticated state changes.
-		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
-			if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
-				return false
-			}
-		}
-		return true
+	cookie, err := r.Cookie(sessionCookieName)
+	if err != nil {
+		return "missing session cookie"
 	}
-	return false
+	if !a.matchCookie(cookie.Value) {
+		return "invalid or expired session cookie"
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+		if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+			return "cross-site Sec-Fetch-Site rejected"
+		}
+	}
+	return ""
+}
+
+func (a *TokenAuth) isAuthorized(r *http.Request) bool {
+	return a.authFailureReason(r) == ""
 }
 
 func (a *TokenAuth) require(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		if !a.isAuthorized(r) {
+		if reason := a.authFailureReason(r); reason != "" {
+			log.Printf("auth rejected %s %s: %s (sec-fetch-site=%q)", r.Method, r.URL.Path, reason, r.Header.Get("Sec-Fetch-Site"))
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
 			return
 		}

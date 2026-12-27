@@ -145,6 +145,7 @@ func gzipMiddleware(next http.Handler) http.Handler {
 
 type staticAssetMeta struct {
 	etag        string
+	gzipETag    string
 	contentType string
 	gzipBody    []byte
 }
@@ -180,8 +181,9 @@ func buildStaticAssets(sub fs.FS) map[string]staticAssetMeta {
 			return nil
 		}
 		sum := sha256.Sum256(raw)
+		hashHex := hex.EncodeToString(sum[:8])
 		meta := staticAssetMeta{
-			etag: `"` + hex.EncodeToString(sum[:8]) + `"`,
+			etag: `"` + hashHex + `"`,
 		}
 		switch {
 		case strings.HasSuffix(path, ".js"):
@@ -202,6 +204,7 @@ func buildStaticAssets(sub fs.FS) map[string]staticAssetMeta {
 				cerr := gz.Close()
 				if werr == nil && cerr == nil && buf.Len() < len(raw) {
 					meta.gzipBody = []byte(buf.String())
+					meta.gzipETag = `"` + hashHex + `-gz"`
 				}
 			}
 		}

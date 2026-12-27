@@ -1628,6 +1628,16 @@ body {
   background: rgba(255, 255, 255, 0.06);
 }
 
+.btn,
+.icon-btn,
+.session-item,
+.compact-seg-btn,
+.queue-item-remove,
+.cwd-option,
+.seg-btn {
+  touch-action: manipulation;
+}
+
 .input {
   width: 100%;
   background: var(--bg-canvas);
@@ -2032,6 +2042,10 @@ a:focus-visible {
   .btn-sm {
     min-height: 44px;
     padding: 8px 14px;
+  }
+
+  .input-sm {
+    font-size: 16px;
   }
 }
 

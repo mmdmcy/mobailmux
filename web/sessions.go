@@ -150,14 +150,15 @@ type ImageRef struct {
 
 // Message is a persisted user, assistant, or error entry in history JSONL.
 type Message struct {
-	ID        string      `json:"id"`
-	Role      string      `json:"role"` // "user", "assistant", "error"
-	Text      string      `json:"text"`
-	Thinking  string      `json:"thinking,omitempty"`
-	Tools     []ToolEntry `json:"tools,omitempty"`
-	Images    []ImageRef  `json:"images,omitempty"`
-	Usage     *Usage      `json:"usage,omitempty"`
-	CreatedAt time.Time   `json:"created_at"`
+	ID         string      `json:"id"`
+	Role       string      `json:"role"` // "user", "assistant", "error"
+	Text       string      `json:"text"`
+	Thinking   string      `json:"thinking,omitempty"`
+	Tools      []ToolEntry `json:"tools,omitempty"`
+	Images     []ImageRef  `json:"images,omitempty"`
+	Usage      *Usage      `json:"usage,omitempty"`
+	StopReason string      `json:"stop_reason,omitempty"` // "cancelled", "server_restart"
+	CreatedAt  time.Time   `json:"created_at"`
 }
 
 // SessionStore persists sessions.json and per-session history JSONL files.

@@ -48,14 +48,17 @@ type server struct {
 	agyLSAddr          string // optional override for Antigravity ConversationService host:port
 	agyCSRFToken       string // optional override for Antigravity CSRF token
 
-	modelMu     sync.Mutex
-	agyModels   []modelOption
-	agyModelsAt time.Time
+	modelMu         sync.Mutex
+	agyModels       []modelOption
+	agyModelsAt     time.Time
+	agyModelsLoaded bool
 
 	svcTitleMu         sync.Mutex
 	agySvcTitles       map[string]agyServiceMeta
 	agySvcTitlesAt     time.Time
 	agySvcTitlesLoaded bool
+
+	turnWG sync.WaitGroup
 }
 
 func (s *server) agyBaseDir() string {
@@ -298,18 +301,35 @@ func main() {
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	shutdownDone := make(chan struct{})
 	go func() {
-		<-sigCh
-		srv.runs.cancelAll()
+		defer close(shutdownDone)
+		sig := <-sigCh
+		killed := srv.runs.cancelAllForShutdown()
+		if killed > 0 {
+			log.Printf("received %v: shutting down with %d active turn(s)", sig, killed)
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = httpServer.Shutdown(ctx)
+		// Wait briefly for interrupted turns to finish persisting messages/errors.
+		turnsDone := make(chan struct{})
+		go func() {
+			srv.turnWG.Wait()
+			close(turnsDone)
+		}()
+		select {
+		case <-turnsDone:
+		case <-time.After(4 * time.Second):
+			log.Printf("shutdown: timed out waiting for active turns to persist")
+		}
 	}()
 
 	log.Printf("mbx-web listening on http://%s", *listen)
 	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("server error: %v", err)
 	}
+	<-shutdownDone
 }
 
 func (s *server) handler() http.Handler {
@@ -372,12 +392,17 @@ func (s *server) handler() http.Handler {
 				rel = "index.html"
 			}
 			if meta, ok := staticAssets[rel]; ok {
-				w.Header().Set("ETag", meta.etag)
-				if etagMatches(r.Header.Get("If-None-Match"), meta.etag) {
+				useGzip := r.Method == http.MethodGet && len(meta.gzipBody) > 0 && acceptsGzip(r)
+				etag := meta.etag
+				if useGzip && meta.gzipETag != "" {
+					etag = meta.gzipETag
+				}
+				w.Header().Set("ETag", etag)
+				if etagMatches(r.Header.Get("If-None-Match"), etag) {
 					w.WriteHeader(http.StatusNotModified)
 					return
 				}
-				if r.Method == http.MethodGet && len(meta.gzipBody) > 0 && acceptsGzip(r) {
+				if useGzip {
 					if meta.contentType != "" {
 						w.Header().Set("Content-Type", meta.contentType)
 					}
@@ -408,44 +433,69 @@ func (s *server) resolveBinary(name string) (string, bool) {
 	return p, err == nil
 }
 
+func parseAgyModelsOutput(raw string) []modelOption {
+	var models []modelOption
+	seen := make(map[string]bool)
+	for _, line := range strings.Split(raw, "\n") {
+		// Strip carriage-return spinner updates (e.g. "\r⠋ Fetching...\rgemini-4-neon-high  Gemini Neon (High)").
+		if idx := strings.LastIndexByte(line, '\r'); idx >= 0 {
+			line = line[idx+1:]
+		}
+		line = strings.TrimSpace(line)
+		if line == "" || strings.Contains(line, "Fetching available models") {
+			continue
+		}
+		var id, label string
+		if tabIdx := strings.IndexByte(line, '\t'); tabIdx > 0 {
+			id = strings.TrimSpace(line[:tabIdx])
+			label = strings.TrimSpace(line[tabIdx+1:])
+		} else if spIdx := strings.IndexByte(line, ' '); spIdx > 0 {
+			id = strings.TrimSpace(line[:spIdx])
+			label = strings.TrimSpace(line[spIdx+1:])
+		} else {
+			id = line
+		}
+		if id == "" || strings.HasPrefix(id, "-") || !safeModelRe.MatchString(id) || seen[id] {
+			continue
+		}
+		if label == "" {
+			label = id
+		}
+		seen[id] = true
+		models = append(models, modelOption{ID: id, Label: label})
+	}
+	return models
+}
+
 func (s *server) discoverAgyModels(ctx context.Context, bin string) []modelOption {
 	s.modelMu.Lock()
-	if time.Since(s.agyModelsAt) < 5*time.Minute && len(s.agyModels) > 0 {
-		out := append([]modelOption(nil), s.agyModels...)
-		s.modelMu.Unlock()
-		return out
+	if s.agyModelsLoaded {
+		ttl := 5 * time.Minute
+		if len(s.agyModels) == 0 {
+			ttl = 30 * time.Second
+		}
+		if time.Since(s.agyModelsAt) < ttl {
+			out := append([]modelOption(nil), s.agyModels...)
+			s.modelMu.Unlock()
+			return out
+		}
 	}
 	s.modelMu.Unlock()
 
 	qctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(qctx, bin, "models").Output()
-	if err != nil {
-		return nil
-	}
 	var models []modelOption
-	for _, line := range strings.Split(string(out), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "Fetching") {
-			continue
-		}
-		parts := strings.SplitN(line, "\t", 2)
-		id := strings.TrimSpace(parts[0])
-		if id == "" || strings.Contains(id, " ") {
-			continue
-		}
-		label := id
-		if len(parts) == 2 && strings.TrimSpace(parts[1]) != "" {
-			label = strings.TrimSpace(parts[1])
-		}
-		models = append(models, modelOption{ID: id, Label: label})
+	if err == nil {
+		models = parseAgyModelsOutput(string(out))
+	} else {
+		log.Printf("discoverAgyModels failed: %v", err)
 	}
-	if len(models) > 0 {
-		s.modelMu.Lock()
-		s.agyModels = models
-		s.agyModelsAt = time.Now()
-		s.modelMu.Unlock()
-	}
+	s.modelMu.Lock()
+	s.agyModels = models
+	s.agyModelsAt = time.Now()
+	s.agyModelsLoaded = true
+	s.modelMu.Unlock()
 	return models
 }
 
@@ -986,7 +1036,9 @@ func (s *server) persistTurnStart(sess *Session, prompt, model, effort string, i
 }
 
 func (s *server) runSessionTurnAsync(runCtx context.Context, cancelRun context.CancelFunc, run *ActiveRun, sess *Session, runReq RunRequest) {
+	s.turnWG.Add(1)
 	go func() {
+		defer s.turnWG.Done()
 		defer cancelRun()
 
 		var (
@@ -1080,38 +1132,55 @@ func (s *server) runSessionTurnAsync(runCtx context.Context, cancelRun context.C
 		extMu.Unlock()
 
 		// Final subagent snapshot refresh for agy turns before emitting done.
-		if sess.Harness == "agy" && finalExtID != "" {
+		if sess.Harness == "agy" && finalExtID != "" && !run.wasShutdownKilled() {
 			tools, startedAt := run.toolsSnapshot()
-			pres := s.currentPresence(context.Background())
-			if subs := listAgySubagents(context.Background(), s.agyBaseDir(), finalExtID, tools, startedAt, pres.procLocks); len(subs) > 0 {
+			locks := s.currentProcLocks()
+			if subs := listAgySubagents(context.Background(), s.agyBaseDir(), finalExtID, tools, startedAt, locks); len(subs) > 0 {
 				if run.setSubagents(subs) {
 					run.emit(StreamEvent{Type: "subagents", Subagents: subs})
 				}
 			}
 		}
 
-		cancelled := doneEv != nil && doneEv.Cancelled
+		shutdownKilled := run.wasShutdownKilled()
+		cancelled := shutdownKilled || (doneEv != nil && doneEv.Cancelled)
 		finalText, finalThinking, finalTools, finalUsage := run.finalize(cancelled)
+		stopReason := ""
+		if shutdownKilled {
+			stopReason = "server_restart"
+			if lastErr == "" {
+				lastErr = "Server restarted while this turn was running."
+			}
+		} else if cancelled {
+			stopReason = "cancelled"
+		}
 		if finalText != "" || finalThinking != "" || len(finalTools) > 0 {
-			_ = s.sessions.appendMessage(sess.ID, Message{
-				Role:     "assistant",
-				Text:     finalText,
-				Thinking: finalThinking,
-				Tools:    finalTools,
-				Usage:    finalUsage,
-			})
+			if err := s.sessions.appendMessage(sess.ID, Message{
+				Role:       "assistant",
+				Text:       finalText,
+				Thinking:   finalThinking,
+				Tools:      finalTools,
+				Usage:      finalUsage,
+				StopReason: stopReason,
+			}); err != nil {
+				log.Printf("session %s: failed to persist assistant message: %v", sess.ID, err)
+			}
 		}
 		if lastErr != "" {
-			_ = s.sessions.appendMessage(sess.ID, Message{
+			if err := s.sessions.appendMessage(sess.ID, Message{
 				Role: "error",
 				Text: lastErr,
-			})
+			}); err != nil {
+				log.Printf("session %s: failed to persist error message: %v", sess.ID, err)
+			}
 		}
-		_, _ = s.sessions.update(sess.ID, func(cur *Session) {
+		if _, err := s.sessions.update(sess.ID, func(cur *Session) {
 			if finalExtID != "" {
 				cur.ExternalID = finalExtID
 			}
-		})
+		}); err != nil {
+			log.Printf("session %s: failed to update session metadata: %v", sess.ID, err)
+		}
 
 		nextItem, nextRun, nextCtx, nextCancel := s.runs.finishAndPopNext(sess.ID, run, !cancelled, doneEv)
 		if nextItem != nil && nextRun != nil {
@@ -1172,6 +1241,8 @@ func (s *server) startQueuedTurn(runCtx context.Context, cancelRun context.Cance
 
 	updatedSess, err := s.persistTurnStart(sess, item.Text, validModel, validEffort, imageRefs)
 	if err != nil {
+		log.Printf("startQueuedTurn %s: persistTurnStart failed: %v", sessionID, err)
+		_ = s.sessions.appendMessage(sess.ID, Message{Role: "error", Text: "Failed to start queued message."})
 		cancelRun()
 		s.runs.finish(sessionID, run)
 		return
@@ -1200,18 +1271,21 @@ func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
 		Effort   string   `json:"effort"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&req); err != nil {
+		log.Printf("handleSend %s: invalid request body: %v", id, err)
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
 		return
 	}
 
 	prep, status, errMsg := s.prepareTurn(r, id, req.Text, req.ImageIDs, req.Model, req.Effort)
 	if errMsg != "" {
+		log.Printf("handleSend %s: rejected (%d): %s", id, status, errMsg)
 		writeJSON(w, status, map[string]string{"error": errMsg})
 		return
 	}
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
+		log.Printf("handleSend %s: streaming unsupported", id)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "streaming unsupported"})
 		return
 	}
@@ -1220,12 +1294,14 @@ func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
 	run, err := s.runs.start(prep.sess.ID, cancelRun)
 	if err != nil {
 		cancelRun()
+		log.Printf("handleSend %s: conflict: %v", prep.sess.ID, err)
 		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 		return
 	}
 
 	sess, err := s.persistTurnStart(prep.sess, prep.prompt, prep.model, prep.effort, prep.imageRefs)
 	if err != nil {
+		log.Printf("handleSend %s: persistTurnStart failed: %v", prep.sess.ID, err)
 		s.runs.finish(prep.sess.ID, run)
 		cancelRun()
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to persist user message"})

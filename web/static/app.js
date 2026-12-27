@@ -120,6 +120,9 @@
     streamAbort: null,
     streamSessionId: null,
     detachActiveStream: null,
+    lastStreamActivityAt: 0,
+    swReg: null,
+    lastResumeAt: 0,
     viewToken: 0,
     selectAbort: null,
     sessionsLoadSeq: 0,
@@ -249,9 +252,21 @@
   };
 
   function registerSW() {
-    if ("serviceWorker" in navigator) {
-      navigator.serviceWorker.register("/sw.js").catch(() => {});
-    }
+    if (!("serviceWorker" in navigator)) return;
+    let refreshing = false;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (refreshing) return;
+      if (state.streaming || state.recovering || (el.promptInput && el.promptInput.value.trim() !== "")) {
+        return;
+      }
+      refreshing = true;
+      window.location.reload();
+    });
+    navigator.serviceWorker.register("/sw.js", { updateViaCache: "none" })
+      .then((reg) => {
+        state.swReg = reg;
+      })
+      .catch(() => {});
   }
 
   function isToolInProgress(status) {
@@ -1518,14 +1533,19 @@
       liveInd.append(dot, lbl);
       body.appendChild(liveInd);
     } else if (!msg.text && msg.tools && msg.tools.length > 0 && !(nextMsg && (nextMsg.role === "error" || nextMsg.role === "assistant"))) {
-      const stopped = msg.tools.some((t) => {
+      const stopReason = String(msg.stop_reason || "").toLowerCase();
+      const stopped = stopReason === "cancelled" || stopReason === "server_restart" || msg.tools.some((t) => {
         const st = String((t && t.status) || "").toLowerCase();
         return st === "stopped" || st === "cancelled" || st === "canceled";
       });
       const note = document.createElement("p");
       note.className = "msg-empty-done";
       const n = msg.tools.length;
-      note.textContent = `${stopped ? "Stopped" : "Done"} — ${n} tool ${n === 1 ? "step" : "steps"}, no final text reply`;
+      if (stopReason === "server_restart") {
+        note.textContent = `Interrupted by server restart — ${n} tool ${n === 1 ? "step" : "steps"} completed`;
+      } else {
+        note.textContent = `${stopped ? "Stopped" : "Done"} — ${n} tool ${n === 1 ? "step" : "steps"}, no final text reply`;
+      }
       body.appendChild(note);
     }
     wrap.appendChild(body);
@@ -2314,6 +2334,12 @@
     el.queueStrip.appendChild(list);
   }
 
+  function syncComposerAvailability() {
+    if (el.btnSend) {
+      el.btnSend.disabled = Boolean(state.loadingSession);
+    }
+  }
+
   function setStreaming(active) {
     state.streaming = active;
     if (el.composerRow) {
@@ -2325,6 +2351,7 @@
     el.btnSend.setAttribute("aria-label", active ? "Queue follow-up message" : "Send message");
     el.promptInput.placeholder = active ? "Queue a follow-up message…" : "Message...";
     el.btnStop.hidden = !active;
+    syncComposerAvailability();
     renderQueueStrip();
   }
 
@@ -2356,6 +2383,20 @@
     });
   }
 
+  async function loadMeta() {
+    const metaRes = await apiFetch("/api/meta");
+    if (metaRes.ok) {
+      state.meta = await metaRes.json();
+      if (state.meta.host) state.host = String(state.meta.host);
+      state.devices = Array.isArray(state.meta.devices) ? state.meta.devices : [];
+      renderDeviceControls();
+      const avail = (state.meta.harnesses || []).find((h) => h.available);
+      if (avail) state.selectedHarness = avail.id;
+      return true;
+    }
+    return false;
+  }
+
   // --- Data loading ---
   async function bootstrap() {
     try {
@@ -2364,15 +2405,7 @@
         await showAuth();
         return;
       }
-      const metaRes = await apiFetch("/api/meta");
-      if (metaRes.ok) {
-        state.meta = await metaRes.json();
-        if (state.meta.host) state.host = String(state.meta.host);
-        state.devices = Array.isArray(state.meta.devices) ? state.meta.devices : [];
-        renderDeviceControls();
-        const avail = state.meta.harnesses.find((h) => h.available);
-        if (avail) state.selectedHarness = avail.id;
-      }
+      await loadMeta();
       // Clean transient auth query parameters once signed in.
       const q = currentAuthQuery();
       if (q.local || q.loggedOut || q.authError) {
@@ -2541,6 +2574,7 @@
       if (myToken !== state.viewToken) return;
       if (!res.ok) {
         state.loadingSession = false;
+        syncComposerAvailability();
         renderMessages();
         setStatus("Could not load conversation.", true);
         return;
@@ -2556,6 +2590,7 @@
         migrateDraft(id, data.session.id);
       }
       state.loadingSession = false;
+      syncComposerAvailability();
       state.activeId = data.session.id;
       state.activeSession = data.session;
       state.activeSession.active = Boolean(data.active);
@@ -2606,6 +2641,7 @@
       if (err && err.name === "AbortError") return;
       if (myToken !== state.viewToken) return;
       state.loadingSession = false;
+      syncComposerAvailability();
       renderMessages();
       if (err && err.message !== "Authentication required") {
         setStatus(formatFetchError(err, "Could not load conversation."), true);
@@ -2986,32 +3022,41 @@
     state.cwdFilter = "";
     el.newCwdSearch.value = "";
     state.selectedEffort = "medium";
-    renderHarnessControls();
-    renderModelOptions();
-    renderEffortControls();
 
-    const groups = getWorkspaceGroups();
-    const index = buildWorkspaceIndex(groups);
-    const recent = getRecentWorkspaces(index);
-    if (recent.length > 0) {
-      state.selectedCwd = recent[0].path;
-    } else {
-      let fallback = "";
-      for (const g of groups) {
-        const nonRoot = g.items.find((it) => !it.is_root);
-        if (nonRoot) {
-          fallback = nonRoot.path;
-          break;
+    const populate = () => {
+      renderHarnessControls();
+      renderModelOptions();
+      renderEffortControls();
+
+      const groups = getWorkspaceGroups();
+      const index = buildWorkspaceIndex(groups);
+      const recent = getRecentWorkspaces(index);
+      if (recent.length > 0) {
+        state.selectedCwd = recent[0].path;
+      } else {
+        let fallback = "";
+        for (const g of groups) {
+          const nonRoot = g.items.find((it) => !it.is_root);
+          if (nonRoot) {
+            fallback = nonRoot.path;
+            break;
+          }
         }
+        if (!fallback && groups.length > 0 && groups[0].items.length > 0) {
+          fallback = groups[0].items[0].path;
+        }
+        state.selectedCwd = fallback;
       }
-      if (!fallback && groups.length > 0 && groups[0].items.length > 0) {
-        fallback = groups[0].items[0].path;
-      }
-      state.selectedCwd = fallback;
-    }
+      renderCwdPicker(true);
+    };
 
-    renderCwdPicker(true);
+    populate();
     if (!el.newDialog.open) el.newDialog.showModal();
+    if (!state.meta || !Array.isArray(state.meta.harnesses) || state.meta.harnesses.length === 0) {
+      loadMeta().then((ok) => {
+        if (ok && el.newDialog.open) populate();
+      }).catch(() => {});
+    }
     if (window.matchMedia && window.matchMedia("(pointer: fine)").matches) {
       setTimeout(() => el.newCwdSearch.focus(), 0);
     }
@@ -3099,6 +3144,7 @@
             if (consecutiveFailures > 10) {
               stopLiveRun();
               setStatus("Connection lost — tap Refresh to sync.", true);
+              if (typeof onNotReceived === "function") onNotReceived();
               return "error";
             }
           } else {
@@ -3164,6 +3210,7 @@
           if (consecutiveFailures > 10) {
             stopLiveRun();
             setStatus("Connection lost — tap Refresh to sync.", true);
+            if (typeof onNotReceived === "function") onNotReceived();
             return "error";
           }
         }
@@ -3334,7 +3381,10 @@
 
   // --- Sending & SSE streaming ---
   async function sendMessage(overrideText = null) {
-    if (state.loadingSession) return;
+    if (state.loadingSession) {
+      setStatus("Still loading conversation…", false);
+      return;
+    }
     if (state.streaming) {
       await enqueueMessage(overrideText);
       return;
@@ -3359,16 +3409,20 @@
     }
 
     const myToken = state.viewToken;
-    const targetId = state.activeSession.id;
+    const activeSess = state.activeSession;
+    const targetId = activeSess.id;
     const preSendTotal = Math.max(state.totalMessages, state.messages.length);
     const prevDraftText = useOverride ? null : el.promptInput.value;
     const prevDraftImages = useOverride ? null : [...state.pendingImages];
+    let serverConfirmed = false;
 
     if (!useOverride) {
+      // Keep the draft safely persisted in localStorage until the server confirms receipt
+      // (prevents message loss on 401 OIDC redirect or transient mobile disconnect).
+      saveCurrentDraft(targetId, true);
       el.promptInput.value = "";
       autoResizePrompt();
       state.pendingImages = [];
-      clearDraft(targetId);
       renderAttachments();
     }
     setStatus("");
@@ -3405,6 +3459,7 @@
     state.streamAbort = ac;
     state.streamSessionId = targetId;
     state.detachActiveStream = detachThisStream;
+    state.lastStreamActivityAt = Date.now();
     setStreaming(true);
     startLiveRun({ startedAtMs: Date.now(), phase: "starting", currentTool: "", reconnecting: false });
     renderMessages();
@@ -3481,12 +3536,24 @@
     let wasDetached = false;
 
     const restoreUnsentDraft = () => {
-      if (!useOverride && isStillCurrent() && !el.promptInput.value) {
+      if (useOverride) return;
+      if (prevDraftText || (prevDraftImages && prevDraftImages.length > 0)) {
+        state.drafts.set(targetId, { text: prevDraftText || "", images: prevDraftImages || [] });
+        persistStoredDrafts(state.drafts, true);
+      }
+      if (isStillCurrent() && !el.promptInput.value) {
         el.promptInput.value = prevDraftText || "";
         state.pendingImages = prevDraftImages || [];
-        saveCurrentDraft(targetId);
         autoResizePrompt();
         renderAttachments();
+      }
+    };
+
+    const confirmServerReceipt = () => {
+      if (serverConfirmed) return;
+      serverConfirmed = true;
+      if (!useOverride) {
+        clearDraft(targetId);
       }
     };
 
@@ -3495,9 +3562,9 @@
         text,
         image_ids: images.map((i) => i.id),
       };
-      if (state.activeSession.harness === "codex") {
-        if (state.activeSession.model) sendPayload.model = state.activeSession.model;
-        if (state.activeSession.effort) sendPayload.effort = state.activeSession.effort;
+      if (activeSess && activeSess.harness === "codex") {
+        if (activeSess.model) sendPayload.model = activeSess.model;
+        if (activeSess.effort) sendPayload.effort = activeSess.effort;
       }
       const res = await apiFetch(`/api/sessions/${encodeURIComponent(targetId)}/send`, {
         method: "POST",
@@ -3511,7 +3578,7 @@
         return;
       }
 
-      if (!res.ok || !res.body) {
+      if (!res.ok) {
         httpFailed = true;
         const errData = await res.json().catch(() => ({}));
         if (isStillCurrent()) {
@@ -3522,6 +3589,7 @@
             restoreUnsentDraft();
             stopLiveRun();
             setStreaming(false);
+            setStatus("Previous turn is still running — message kept in composer.", true);
             selectSession(targetId, true);
             return;
           }
@@ -3535,6 +3603,14 @@
         return;
       }
 
+      if (!res.body) {
+        confirmServerReceipt();
+        needsRecovery = true;
+        return;
+      }
+
+      confirmServerReceipt();
+      state.lastStreamActivityAt = Date.now();
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buf = "";
@@ -3552,6 +3628,7 @@
         }
         switch (evType || ev.type) {
           case "meta":
+            confirmServerReceipt();
             if (ev.session_id) {
               if (ev.session_id !== targetId) {
                 migrateDraft(targetId, ev.session_id);
@@ -3559,14 +3636,18 @@
               recoveryTargetId = ev.session_id;
               if (ev.session_id !== state.activeId) {
                 state.activeId = ev.session_id;
-                state.activeSession.id = ev.session_id;
-                state.activeSession.source = "managed";
+                if (state.activeSession) {
+                  state.activeSession.id = ev.session_id;
+                  state.activeSession.source = "managed";
+                }
               }
             }
-            if (ev.external_id) state.activeSession.external_id = ev.external_id;
-            if (ev.title) state.activeSession.title = ev.title;
-            if (ev.model) state.activeSession.model = ev.model;
-            if (ev.effort) state.activeSession.effort = ev.effort;
+            if (state.activeSession) {
+              if (ev.external_id) state.activeSession.external_id = ev.external_id;
+              if (ev.title) state.activeSession.title = ev.title;
+              if (ev.model) state.activeSession.model = ev.model;
+              if (ev.effort) state.activeSession.effort = ev.effort;
+            }
             renderHeader();
             break;
           case "delta":
@@ -3648,14 +3729,7 @@
         }
       };
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (!isStillCurrent()) {
-          wasDetached = true;
-          break;
-        }
-        buf += decoder.decode(value, { stream: true });
+      const dispatchSSEFrames = (flushFinal = false) => {
         let sep;
         while ((sep = buf.indexOf("\n\n")) !== -1) {
           const frame = buf.slice(0, sep);
@@ -3671,6 +3745,35 @@
             handleEvent(evType, dataLines.join("\n"));
           }
         }
+        if (flushFinal && buf.trim()) {
+          let evType = "";
+          const dataLines = [];
+          for (const line of buf.split("\n")) {
+            if (line.startsWith(":")) continue;
+            if (line.startsWith("event:")) evType = line.slice(6).trim();
+            else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+          }
+          buf = "";
+          if (dataLines.length > 0) {
+            handleEvent(evType, dataLines.join("\n"));
+          }
+        }
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) {
+          buf += decoder.decode().replace(/\r\n/g, "\n");
+          dispatchSSEFrames(true);
+          break;
+        }
+        state.lastStreamActivityAt = Date.now();
+        if (!isStillCurrent()) {
+          wasDetached = true;
+          break;
+        }
+        buf += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+        dispatchSSEFrames(false);
       }
 
       if (!sawDone && !sawError && !ac.signal.aborted && isStillCurrent()) {
@@ -3679,7 +3782,17 @@
     } catch (err) {
       if (streamDetached || myToken !== state.viewToken) {
         wasDetached = true;
-      } else if (err && err.name !== "AbortError" && err.message !== "Authentication required") {
+      } else if (err && err.message === "Authentication required") {
+        httpFailed = true;
+        if (isStillCurrent()) {
+          state.messages.pop(); // drop optimistic assistant placeholder
+          state.messages.pop(); // drop optimistic user message
+          restoreUnsentDraft();
+          stopLiveRun();
+          setStreaming(false);
+          renderMessages();
+        }
+      } else if (err && err.name !== "AbortError") {
         needsRecovery = true;
       }
     } finally {
@@ -3804,6 +3917,15 @@
       rafId = requestAnimationFrame(applyViewport);
     };
 
+    let vpTimers = [];
+    const clearVpTimers = () => {
+      for (const t of vpTimers) clearTimeout(t);
+      vpTimers = [];
+    };
+    const scheduleVpSync = (ms) => {
+      vpTimers.push(setTimeout(syncViewport, ms));
+    };
+
     if (window.visualViewport) {
       window.visualViewport.addEventListener("resize", syncViewport);
       window.visualViewport.addEventListener("scroll", syncViewport);
@@ -3811,15 +3933,23 @@
     window.addEventListener("resize", syncViewport);
     window.addEventListener("scroll", syncViewport, { passive: true });
     el.promptInput.addEventListener("focusin", () => {
+      clearVpTimers();
       promptFocused = true;
       applyViewport();
-      setTimeout(syncViewport, 60);
-      setTimeout(syncViewport, 250);
+      scheduleVpSync(60);
+      scheduleVpSync(250);
     });
     el.promptInput.addEventListener("focusout", () => {
-      promptFocused = false;
-      setTimeout(syncViewport, 50);
-      setTimeout(syncViewport, 250);
+      clearVpTimers();
+      // Delay clearing promptFocused slightly so tapping Send/Stop/Mic on iOS Safari
+      // never shifts the composer out from under the finger before the click event fires.
+      vpTimers.push(setTimeout(() => {
+        if (document.activeElement !== el.promptInput) {
+          promptFocused = false;
+          syncViewport();
+        }
+      }, 180));
+      scheduleVpSync(320);
     });
     applyViewport();
   }
@@ -4520,6 +4650,13 @@
   }
 
   function handlePageResume() {
+    const now = Date.now();
+    if (now - state.lastResumeAt < 250) return;
+    state.lastResumeAt = now;
+
+    if (state.swReg) {
+      state.swReg.update().catch(() => {});
+    }
     if (state.liveRun && !state.liveTimer) {
       state.liveTimer = setInterval(renderLiveTick, 1000);
       renderLiveTick();
@@ -4545,6 +4682,12 @@
             detachStream();
             selectSession(id, true);
           } else if (data.active && data.active_run) {
+            // Detect half-open iOS TCP SSE socket (server pings every 10s; >15s silence means dead stream).
+            if (state.lastStreamActivityAt > 0 && Date.now() - state.lastStreamActivityAt > 15000 && state.streamSessionId === id) {
+              detachStream();
+              selectSession(id, true);
+              return;
+            }
             const ar = data.active_run;
             updateLiveRun({
               startedAtMs: Date.now() - Math.max(0, Number(ar.elapsed_sec || 0)) * 1000,
@@ -4708,12 +4851,39 @@
       }
       renderSessions();
       loadSessions();
-      el.promptInput.focus();
+      if (window.matchMedia && window.matchMedia("(pointer: fine)").matches) {
+        el.promptInput.focus();
+      }
+    } catch (err) {
+      if (err && err.message !== "Authentication required") {
+        el.newError.textContent = formatFetchError(err, "Could not create session.");
+        el.newError.hidden = false;
+      }
     } finally {
       creatingSession = false;
       if (submitBtn) submitBtn.disabled = false;
     }
   });
+
+  // Prevent iOS Safari / touch blur of #prompt-input when tapping composer controls,
+  // which otherwise shifts the viewport and cancels the click event mid-tap.
+  const keepComposerFocusOnTap = (btn) => {
+    if (!btn) return;
+    btn.addEventListener("pointerdown", (e) => {
+      if (document.activeElement === el.promptInput) {
+        e.preventDefault();
+      }
+    });
+    btn.addEventListener("mousedown", (e) => {
+      if (document.activeElement === el.promptInput) {
+        e.preventDefault();
+      }
+    });
+  };
+  keepComposerFocusOnTap(el.btnSend);
+  keepComposerFocusOnTap(el.btnStop);
+  keepComposerFocusOnTap(el.btnMic);
+  keepComposerFocusOnTap(el.btnAttach);
 
   el.btnSend.addEventListener("click", () => sendMessage());
   el.btnStop.addEventListener("click", stopTurn);

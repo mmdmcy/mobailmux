@@ -18,13 +18,13 @@ func TestGzipMiddlewareAndStaticETag(t *testing.T) {
 	srv, _, tok, _, _ := newTestServer(t, "agy", "codex")
 	h := srv.handler()
 
-	// 1. Versioned static asset gets gzip + ETag + immutable Cache-Control.
-	req := httptest.NewRequest(http.MethodGet, "/app.js?v=16", nil)
+	// 1. Versioned static asset gets gzip + distinct gzip ETag + immutable Cache-Control.
+	req := httptest.NewRequest(http.MethodGet, "/app.js?v=17", nil)
 	req.Header.Set("Accept-Encoding", "gzip")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /app.js?v=16 status = %d, want 200", rec.Code)
+		t.Fatalf("GET /app.js?v=17 status = %d, want 200", rec.Code)
 	}
 	if got := rec.Header().Get("Content-Encoding"); got != "gzip" {
 		t.Fatalf("Content-Encoding = %q, want gzip", got)
@@ -33,8 +33,17 @@ func TestGzipMiddlewareAndStaticETag(t *testing.T) {
 		t.Fatalf("Cache-Control = %q, want immutable", got)
 	}
 	etag := rec.Header().Get("ETag")
-	if etag == "" {
-		t.Fatal("missing ETag header on /app.js?v=16")
+	if etag == "" || !strings.Contains(etag, "-gz") {
+		t.Fatalf("expected distinct -gz ETag on gzipped /app.js?v=17, got %q", etag)
+	}
+
+	// Uncompressed representation gets a distinct ETag.
+	reqRaw := httptest.NewRequest(http.MethodGet, "/app.js?v=17", nil)
+	recRaw := httptest.NewRecorder()
+	h.ServeHTTP(recRaw, reqRaw)
+	rawETag := recRaw.Header().Get("ETag")
+	if rawETag == "" || rawETag == etag {
+		t.Fatalf("expected distinct uncompressed ETag, got raw=%q gz=%q", rawETag, etag)
 	}
 	gzSize := rec.Body.Len()
 	gr, err := gzip.NewReader(rec.Body)
@@ -51,7 +60,7 @@ func TestGzipMiddlewareAndStaticETag(t *testing.T) {
 	}
 
 	// 2. Conditional GET with matching ETag returns 304 Not Modified and empty body.
-	req304 := httptest.NewRequest(http.MethodGet, "/app.js?v=16", nil)
+	req304 := httptest.NewRequest(http.MethodGet, "/app.js?v=17", nil)
 	req304.Header.Set("If-None-Match", etag)
 	req304.Header.Set("Accept-Encoding", "gzip")
 	rec304 := httptest.NewRecorder()
@@ -442,12 +451,85 @@ func BenchmarkGzipAppJS(b *testing.B) {
 	h := srv.handler()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		req := httptest.NewRequest(http.MethodGet, "/app.js?v=16", nil)
+		req := httptest.NewRequest(http.MethodGet, "/app.js?v=17", nil)
 		req.Header.Set("Accept-Encoding", "gzip")
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
 			b.Fatalf("status=%d", rec.Code)
 		}
+	}
+}
+
+func TestParseAgyModelsOutput(t *testing.T) {
+	raw := "\r⠋ Fetching available models...\r⠙ Fetching available models...\rgemini-4-neon-high            Gemini Neon (High)\n" +
+		"gemini-helium-high            Gemini Helium (High)\n" +
+		"claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)\n" +
+		"gemini-4-neon-high            Duplicate Ignored\n"
+	models := parseAgyModelsOutput(raw)
+	if len(models) != 3 {
+		t.Fatalf("expected 3 parsed models, got %d: %+v", len(models), models)
+	}
+	if models[0].ID != "gemini-4-neon-high" || models[0].Label != "Gemini Neon (High)" {
+		t.Fatalf("unexpected model[0]: %+v", models[0])
+	}
+	if models[1].ID != "gemini-helium-high" || models[1].Label != "Gemini Helium (High)" {
+		t.Fatalf("unexpected model[1]: %+v", models[1])
+	}
+	if models[2].ID != "claude-sonnet-5-5-high" || models[2].Label != "Claude Sonnet 5.5 (High)" {
+		t.Fatalf("unexpected model[2]: %+v", models[2])
+	}
+}
+
+func TestActiveRunEmitPreservesTerminalEvent(t *testing.T) {
+	run := newActiveRun(func() {})
+	ch, unsub := run.subscribe()
+	defer unsub()
+
+	// Saturate the 128-slot subscriber buffer.
+	for i := 0; i < 140; i++ {
+		run.emit(StreamEvent{Type: "delta", Text: "x"})
+	}
+	run.emit(StreamEvent{Type: "done"})
+
+	sawDone := false
+	for len(ch) > 0 {
+		ev := <-ch
+		if ev.Type == "done" {
+			sawDone = true
+		}
+	}
+	if !sawDone {
+		t.Fatal("expected terminal done event to be preserved when subscriber buffer was full")
+	}
+}
+
+func TestParseAgyResultEmitsResponseWhenStatusEmpty(t *testing.T) {
+	line := `{"event":"result","result":{"conversation_id":"conv-1","response":"Final fallback answer"}}`
+	evs := parseAgyLine(line, false)
+	sawDelta := false
+	for _, ev := range evs {
+		if ev.Type == "delta" && ev.Text == "Final fallback answer" {
+			sawDelta = true
+		}
+	}
+	if !sawDelta {
+		t.Fatalf("expected fallback delta from result with empty status, got %+v", evs)
+	}
+}
+
+func TestShutdownCancellationFlag(t *testing.T) {
+	rm := newRunManager()
+	run, err := rm.start("sess-shutdown", func() {})
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer rm.finish("sess-shutdown", run)
+
+	if n := rm.cancelAllForShutdown(); n != 1 {
+		t.Fatalf("cancelAllForShutdown = %d, want 1", n)
+	}
+	if !run.wasKilled() || !run.wasShutdownKilled() {
+		t.Fatalf("expected killed=true and shutdownKilled=true, got %v/%v", run.wasKilled(), run.wasShutdownKilled())
 	}
 }

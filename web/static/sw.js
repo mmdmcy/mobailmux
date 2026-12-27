@@ -1,17 +1,17 @@
-const SHELL_CACHE = "mbx-web-shell-v16";
-const IMMUTABLE_ASSETS = [
-  "/style.css?v=16",
-  "/app.js?v=16",
+const SHELL_CACHE = "mbx-web-shell-v17";
+const CORE_ASSETS = [
+  "/style.css?v=17",
+  "/app.js?v=17",
+];
+const OPTIONAL_ASSETS = [
+  "/manifest.webmanifest",
   "/icon.svg",
   "/icon-180.png",
   "/icon-192.png",
   "/icon-512.png",
   "/icon-maskable-512.png",
 ];
-const SHELL_ASSETS = [
-  ...IMMUTABLE_ASSETS,
-  "/manifest.webmanifest",
-];
+const SHELL_ASSETS = [...CORE_ASSETS, ...OPTIONAL_ASSETS];
 
 function isCacheFirstAsset(url) {
   const p = url.pathname;
@@ -23,7 +23,10 @@ function isCacheFirstAsset(url) {
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches.open(SHELL_CACHE).then((cache) => cache.addAll(SHELL_ASSETS)).then(() => self.skipWaiting())
+    caches.open(SHELL_CACHE).then(async (cache) => {
+      await cache.addAll(CORE_ASSETS);
+      await Promise.allSettled(OPTIONAL_ASSETS.map((u) => cache.add(u)));
+    }).then(() => self.skipWaiting())
   );
 });
 
