@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Mobailmux
+Comment=Desktop client for Mobailmux web
+Exec=mbx-app
+Icon=mobailmux
+Terminal=false
+Categories=Development;Utility;
+StartupWMClass=org.mobailmux.App
