@@ -778,8 +778,9 @@ func executeTurn(ctx context.Context, run *ActiveRun, req RunRequest, onEvent fu
 	run.setProcess(cmd)
 
 	var (
-		sawDelta bool
-		sawError bool
+		sawDelta     bool
+		sawError     bool
+		sawCancelled bool
 	)
 	emit := func(ev StreamEvent) {
 		if ev.Type == "delta" && ev.Text != "" {
@@ -787,6 +788,9 @@ func executeTurn(ctx context.Context, run *ActiveRun, req RunRequest, onEvent fu
 		}
 		if ev.Type == "error" {
 			sawError = true
+		}
+		if ev.Type == "done" && ev.Cancelled {
+			sawCancelled = true
 		}
 		onEvent(ev)
 	}
@@ -840,6 +844,9 @@ func executeTurn(ctx context.Context, run *ActiveRun, req RunRequest, onEvent fu
 				emit(StreamEvent{Type: "delta", Text: fallback})
 			}
 		}
+	}
+	if sawCancelled {
+		return
 	}
 	onEvent(StreamEvent{Type: "done"})
 }

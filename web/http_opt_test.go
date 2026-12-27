@@ -2,6 +2,7 @@ package main
 
 import (
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -531,6 +532,37 @@ func TestShutdownCancellationFlag(t *testing.T) {
 	}
 	if !run.wasKilled() || !run.wasShutdownKilled() {
 		t.Fatalf("expected killed=true and shutdownKilled=true, got %v/%v", run.wasKilled(), run.wasShutdownKilled())
+	}
+}
+
+func TestExecuteTurnPreservesAgyCancelledStatus(t *testing.T) {
+	dir := t.TempDir()
+	fakeAgy := filepath.Join(dir, "fake-agy")
+	script := `#!/bin/sh
+echo '{"event":"init","conversation_id":"conv-int-1"}'
+echo '{"event":"step_update","step_update":{"step_index":0,"state":"DONE","step_type":"PLANNER_RESPONSE","text_delta":"partial"}}'
+echo '{"event":"result","result":{"conversation_id":"conv-int-1","status":"INTERRUPTED"}}'
+`
+	if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake agy: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	run := newActiveRun(cancel)
+	var doneEvents []StreamEvent
+	executeTurn(ctx, run, RunRequest{
+		SessionID: "sess-int-1",
+		Harness:   "agy",
+		Binary:    fakeAgy,
+		Cwd:       dir,
+		Prompt:    "hi",
+	}, func(ev StreamEvent) {
+		if ev.Type == "done" {
+			doneEvents = append(doneEvents, ev)
+		}
+	})
+	if len(doneEvents) != 1 || !doneEvents[0].Cancelled {
+		t.Fatalf("expected single cancelled done event, got %+v", doneEvents)
 	}
 }
 
