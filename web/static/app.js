@@ -3257,12 +3257,27 @@
     const prevImages = useOverride ? null : [...state.pendingImages];
 
     if (!useOverride) {
+      // Keep draft persisted in localStorage until the server confirms the queue request.
+      saveCurrentDraft(targetId, true);
       el.promptInput.value = "";
       autoResizePrompt();
       state.pendingImages = [];
-      clearDraft(targetId);
       renderAttachments();
     }
+
+    const restoreQueuedDraft = () => {
+      if (useOverride) return;
+      if (prevText || (prevImages && prevImages.length > 0)) {
+        state.drafts.set(targetId, { text: prevText || "", images: prevImages || [] });
+        persistStoredDrafts(state.drafts, true);
+      }
+      if (myToken === state.viewToken && state.activeId === targetId && !el.promptInput.value) {
+        el.promptInput.value = prevText || "";
+        state.pendingImages = prevImages || [];
+        autoResizePrompt();
+        renderAttachments();
+      }
+    };
 
     const payload = {
       text,
@@ -3281,17 +3296,14 @@
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        if (!useOverride && myToken === state.viewToken && state.activeId === targetId && !el.promptInput.value) {
-          el.promptInput.value = prevText || "";
-          state.pendingImages = prevImages || [];
-          saveCurrentDraft(targetId);
-          autoResizePrompt();
-          renderAttachments();
-        }
+        restoreQueuedDraft();
         if (myToken === state.viewToken) {
           setStatus(data.error || `Could not queue message (${res.status})`, true);
         }
         return;
+      }
+      if (!useOverride) {
+        clearDraft(targetId);
       }
       if (myToken !== state.viewToken) {
         loadSessions();
@@ -3311,13 +3323,7 @@
         selectSession(data.session_id || targetId, true);
       }
     } catch (err) {
-      if (!useOverride && myToken === state.viewToken && state.activeId === targetId && !el.promptInput.value) {
-        el.promptInput.value = prevText || "";
-        state.pendingImages = prevImages || [];
-        saveCurrentDraft(targetId);
-        autoResizePrompt();
-        renderAttachments();
-      }
+      restoreQueuedDraft();
       if (myToken === state.viewToken && err && err.message !== "Authentication required") {
         setStatus(formatFetchError(err, "Could not queue message."), true);
       }

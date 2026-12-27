@@ -48,10 +48,11 @@ type server struct {
 	agyLSAddr          string // optional override for Antigravity ConversationService host:port
 	agyCSRFToken       string // optional override for Antigravity CSRF token
 
-	modelMu         sync.Mutex
-	agyModels       []modelOption
-	agyModelsAt     time.Time
-	agyModelsLoaded bool
+	modelMu          sync.Mutex
+	agyModels        []modelOption
+	agyModelsAt      time.Time
+	agyModelsLoaded  bool
+	agyModelsRefresh chan struct{}
 
 	svcTitleMu         sync.Mutex
 	agySvcTitles       map[string]agyServiceMeta
@@ -325,6 +326,11 @@ func main() {
 		}
 	}()
 
+	// Pre-warm agy model discovery in the background so the first /api/meta is instant.
+	if agyPath, ok := srv.resolveBinary(srv.agyBin); ok {
+		go srv.triggerAgyModelsRefresh(agyPath)
+	}
+
 	log.Printf("mbx-web listening on http://%s", *listen)
 	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("server error: %v", err)
@@ -467,36 +473,77 @@ func parseAgyModelsOutput(raw string) []modelOption {
 	return models
 }
 
-func (s *server) discoverAgyModels(ctx context.Context, bin string) []modelOption {
+func (s *server) triggerAgyModelsRefresh(bin string) <-chan struct{} {
 	s.modelMu.Lock()
-	if s.agyModelsLoaded {
-		ttl := 5 * time.Minute
-		if len(s.agyModels) == 0 {
-			ttl = 30 * time.Second
-		}
-		if time.Since(s.agyModelsAt) < ttl {
-			out := append([]modelOption(nil), s.agyModels...)
-			s.modelMu.Unlock()
-			return out
-		}
+	if s.agyModelsRefresh != nil {
+		ch := s.agyModelsRefresh
+		s.modelMu.Unlock()
+		return ch
 	}
+	ch := make(chan struct{})
+	s.agyModelsRefresh = ch
 	s.modelMu.Unlock()
 
-	qctx, cancel := context.WithTimeout(ctx, 4*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(qctx, bin, "models").Output()
-	var models []modelOption
-	if err == nil {
-		models = parseAgyModelsOutput(string(out))
-	} else {
-		log.Printf("discoverAgyModels failed: %v", err)
+	go func() {
+		defer func() {
+			s.modelMu.Lock()
+			close(ch)
+			if s.agyModelsRefresh == ch {
+				s.agyModelsRefresh = nil
+			}
+			s.modelMu.Unlock()
+		}()
+		qctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(qctx, bin, "models").Output()
+		var models []modelOption
+		if err == nil {
+			models = parseAgyModelsOutput(string(out))
+		} else {
+			log.Printf("discoverAgyModels failed: %v", err)
+		}
+		s.modelMu.Lock()
+		if len(models) > 0 || !s.agyModelsLoaded {
+			s.agyModels = models
+		}
+		s.agyModelsAt = time.Now()
+		s.agyModelsLoaded = true
+		s.modelMu.Unlock()
+	}()
+	return ch
+}
+
+func (s *server) discoverAgyModels(ctx context.Context, bin string) []modelOption {
+	s.modelMu.Lock()
+	loaded := s.agyModelsLoaded
+	cached := append([]modelOption(nil), s.agyModels...)
+	age := time.Since(s.agyModelsAt)
+	s.modelMu.Unlock()
+
+	ttl := 5 * time.Minute
+	if len(cached) == 0 {
+		ttl = 30 * time.Second
+	}
+	if loaded && age < ttl {
+		return cached
+	}
+
+	done := s.triggerAgyModelsRefresh(bin)
+	// If we already have cached models, return immediately and let the refresh update in background.
+	if len(cached) > 0 {
+		return cached
+	}
+
+	// On first cold call, wait briefly for fast local/mock CLIs without killing the background fetch.
+	select {
+	case <-done:
+	case <-ctx.Done():
+	case <-time.After(1500 * time.Millisecond):
 	}
 	s.modelMu.Lock()
-	s.agyModels = models
-	s.agyModelsAt = time.Now()
-	s.agyModelsLoaded = true
+	out := append([]modelOption(nil), s.agyModels...)
 	s.modelMu.Unlock()
-	return models
+	return out
 }
 
 func (s *server) handleMeta(w http.ResponseWriter, r *http.Request) {

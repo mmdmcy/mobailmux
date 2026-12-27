@@ -533,3 +533,95 @@ func TestShutdownCancellationFlag(t *testing.T) {
 		t.Fatalf("expected killed=true and shutdownKilled=true, got %v/%v", run.wasKilled(), run.wasShutdownKilled())
 	}
 }
+
+func TestReadAgyTranscriptPrefersFullUntruncatedAndIncrementalAppend(t *testing.T) {
+	base := t.TempDir()
+	convID := "conv-full-untrunc-1"
+	logDir := filepath.Join(base, "brain", convID, ".system_generated", "logs")
+	if err := os.MkdirAll(logDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	// Compact transcript has Antigravity's <truncated N bytes> placeholder.
+	compact := `{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-27T10:00:00Z","content":"Explain everything"}` + "\n" +
+		`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-27T10:00:02Z","content":"Start\n<truncated 2650 bytes>\nEnd","truncated_fields":["content"]}` + "\n"
+	if err := os.WriteFile(filepath.Join(logDir, "transcript.jsonl"), []byte(compact), 0o600); err != nil {
+		t.Fatalf("write compact: %v", err)
+	}
+
+	// Full transcript has complete untruncated content.
+	longBody := "Start " + strings.Repeat("untruncated-detail-", 200) + " End"
+	full := `{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-27T10:00:00Z","content":"Explain everything"}` + "\n" +
+		`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-27T10:00:02Z","content":"` + longBody + `"}` + "\n"
+	fullPath := filepath.Join(logDir, "transcript_full.jsonl")
+	if err := os.WriteFile(fullPath, []byte(full), 0o600); err != nil {
+		t.Fatalf("write full: %v", err)
+	}
+
+	win1, err := readAgyTranscriptWindowFromBase(base, convID, 40, false, 0)
+	if err != nil {
+		t.Fatalf("readAgyTranscriptWindowFromBase 1: %v", err)
+	}
+	if win1.Total != 2 || len(win1.Messages) != 2 {
+		t.Fatalf("win1 total=%d len=%d, want 2/2", win1.Total, len(win1.Messages))
+	}
+	if strings.Contains(win1.Messages[1].Text, "<truncated") || win1.Messages[1].Text != longBody {
+		t.Fatalf("expected full untruncated content, got len=%d containsTrunc=%v", len(win1.Messages[1].Text), strings.Contains(win1.Messages[1].Text, "<truncated"))
+	}
+
+	// Append another turn to transcript_full.jsonl (tests incremental tail indexing).
+	f, err := os.OpenFile(fullPath, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatalf("open append: %v", err)
+	}
+	appendLines := `{"step_index":2,"type":"USER_INPUT","created_at":"2026-12-27T10:01:00Z","content":"Follow up"}` + "\n" +
+		`{"step_index":3,"type":"PLANNER_RESPONSE","created_at":"2026-12-27T10:01:02Z","content":"Follow up complete"}` + "\n"
+	if _, err := f.WriteString(appendLines); err != nil {
+		_ = f.Close()
+		t.Fatalf("append full: %v", err)
+	}
+	_ = f.Close()
+
+	win2, err := readAgyTranscriptWindowFromBase(base, convID, 40, false, 0)
+	if err != nil {
+		t.Fatalf("readAgyTranscriptWindowFromBase 2: %v", err)
+	}
+	if win2.Total != 4 || len(win2.Messages) != 4 || win2.Messages[3].Text != "Follow up complete" {
+		t.Fatalf("incremental append failed: total=%d len=%d last=%q", win2.Total, len(win2.Messages), win2.Messages[len(win2.Messages)-1].Text)
+	}
+
+	// Fallback to compact transcript.jsonl when transcript_full.jsonl is absent.
+	convCompactOnly := "conv-compact-only-1"
+	compactDir := filepath.Join(base, "brain", convCompactOnly, ".system_generated", "logs")
+	if err := os.MkdirAll(compactDir, 0o700); err != nil {
+		t.Fatalf("mkdir compact only: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(compactDir, "transcript.jsonl"), []byte(compact), 0o600); err != nil {
+		t.Fatalf("write compact only: %v", err)
+	}
+	winFallback, err := readAgyTranscriptWindowFromBase(base, convCompactOnly, 40, false, 0)
+	if err != nil || winFallback.Total != 2 {
+		t.Fatalf("fallback to transcript.jsonl failed: err=%v total=%d", err, winFallback.Total)
+	}
+}
+
+func TestDiscoverAgyModelsAsyncCache(t *testing.T) {
+	binDir := t.TempDir()
+	mockAgy := writeScript(t, binDir, "mock-agy-models", `
+if [ "$1" = "models" ]; then
+  sleep 0.1
+  printf '\r⠋ Fetching available models...\rgemini-4-neon-high            Gemini Neon (High)\ngemini-helium-high            Gemini Helium (High)\n'
+fi
+`)
+	srv, _, _, _, _ := newTestServer(t, mockAgy, "codex")
+	models := srv.discoverAgyModels(t.Context(), mockAgy)
+	if len(models) != 2 || models[0].ID != "gemini-4-neon-high" {
+		t.Fatalf("expected 2 models, got %+v", models)
+	}
+	// Second call must hit warm cache immediately (<10ms).
+	start := time.Now()
+	models2 := srv.discoverAgyModels(t.Context(), mockAgy)
+	if len(models2) != 2 || time.Since(start) > 50*time.Millisecond {
+		t.Fatalf("cached discoverAgyModels slow or empty: len=%d dur=%v", len(models2), time.Since(start))
+	}
+}

@@ -75,10 +75,11 @@ type transcriptMsgSpan struct {
 }
 
 type transcriptIndexEntry struct {
-	path    string
-	size    int64
-	modNano int64
-	spans   []transcriptMsgSpan
+	path         string
+	size         int64
+	modNano      int64
+	lastHasTools bool
+	spans        []transcriptMsgSpan
 }
 
 type promptCacheEntry struct {
@@ -1042,6 +1043,18 @@ func transcriptPathForBase(base, conversationID string) (string, error) {
 	return path, nil
 }
 
+func fullTranscriptPathForBase(base, conversationID string) (string, error) {
+	compact, err := transcriptPathForBase(base, conversationID)
+	if err != nil {
+		return "", err
+	}
+	full := filepath.Join(filepath.Dir(compact), "transcript_full.jsonl")
+	if info, serr := os.Stat(full); serr == nil && !info.IsDir() && info.Size() > 0 {
+		return full, nil
+	}
+	return compact, nil
+}
+
 func getOrBuildTranscriptIndex(path string) ([]transcriptMsgSpan, error) {
 	info, err := os.Stat(path)
 	if err != nil {
@@ -1050,16 +1063,37 @@ func getOrBuildTranscriptIndex(path string) ([]transcriptMsgSpan, error) {
 	size := info.Size()
 	modNano := info.ModTime().UnixNano()
 
+	var baseEntry *transcriptIndexEntry
 	transcriptCacheMu.Lock()
 	for idx, entry := range transcriptCache {
-		if entry.path == path && entry.size == size && entry.modNano == modNano {
-			if idx > 0 {
-				copy(transcriptCache[1:idx+1], transcriptCache[0:idx])
-				transcriptCache[0] = entry
+		if entry.path == path {
+			if entry.size == size && entry.modNano == modNano {
+				if idx > 0 {
+					copy(transcriptCache[1:idx+1], transcriptCache[0:idx])
+					transcriptCache[0] = entry
+				}
+				spans := append([]transcriptMsgSpan(nil), entry.spans...)
+				transcriptCacheMu.Unlock()
+				return spans, nil
 			}
-			spans := entry.spans
-			transcriptCacheMu.Unlock()
-			return spans, nil
+			if size > entry.size && modNano >= entry.modNano {
+				// Append-only growth: clone existing spans and scan only the appended tail.
+				clonedSpans := make([]transcriptMsgSpan, len(entry.spans))
+				for i, sp := range entry.spans {
+					clonedSpans[i] = transcriptMsgSpan{
+						main:     sp.main,
+						generics: append([]byteSpan(nil), sp.generics...),
+					}
+				}
+				baseEntry = &transcriptIndexEntry{
+					path:         entry.path,
+					size:         entry.size,
+					modNano:      entry.modNano,
+					lastHasTools: entry.lastHasTools,
+					spans:        clonedSpans,
+				}
+			}
+			break
 		}
 	}
 	transcriptCacheMu.Unlock()
@@ -1070,12 +1104,19 @@ func getOrBuildTranscriptIndex(path string) ([]transcriptMsgSpan, error) {
 	}
 	defer f.Close()
 
-	reader := bufio.NewReaderSize(f, 128*1024)
 	var (
 		offset       int64
 		spans        []transcriptMsgSpan
 		lastHasTools bool
 	)
+	if baseEntry != nil {
+		if _, serr := f.Seek(baseEntry.size, io.SeekStart); serr == nil {
+			offset = baseEntry.size
+			spans = baseEntry.spans
+			lastHasTools = baseEntry.lastHasTools
+		}
+	}
+	reader := bufio.NewReaderSize(f, 128*1024)
 	for {
 		raw, readErr := reader.ReadBytes('\n')
 		lineLen := len(raw)
@@ -1136,12 +1177,20 @@ func getOrBuildTranscriptIndex(path string) ([]transcriptMsgSpan, error) {
 	}
 
 	transcriptCacheMu.Lock()
-	// Replace any existing entry for path or insert at front (max 8 cached files).
+	// Replace any existing entry for path or insert at front (max 16 cached files).
+	cachedSpans := make([]transcriptMsgSpan, len(spans))
+	for i, sp := range spans {
+		cachedSpans[i] = transcriptMsgSpan{
+			main:     sp.main,
+			generics: append([]byteSpan(nil), sp.generics...),
+		}
+	}
 	entry := transcriptIndexEntry{
-		path:    path,
-		size:    size,
-		modNano: modNano,
-		spans:   spans,
+		path:         path,
+		size:         offset,
+		modNano:      modNano,
+		lastHasTools: lastHasTools,
+		spans:        cachedSpans,
 	}
 	replaced := false
 	for i := range transcriptCache {
@@ -1156,7 +1205,7 @@ func getOrBuildTranscriptIndex(path string) ([]transcriptMsgSpan, error) {
 		}
 	}
 	if !replaced {
-		const maxCachedTranscripts = 8
+		const maxCachedTranscripts = 16
 		if len(transcriptCache) >= maxCachedTranscripts {
 			transcriptCache = append([]transcriptIndexEntry{entry}, transcriptCache[:maxCachedTranscripts-1]...)
 		} else {
@@ -1281,7 +1330,7 @@ func decodeTranscriptSpan(f *os.File, sp transcriptMsgSpan, buf *[]byte) (Messag
 }
 
 func readAgyTranscriptWindowFromBase(base, conversationID string, limit int, hasBefore bool, before int) (messageWindow, error) {
-	path, err := transcriptPathForBase(base, conversationID)
+	path, err := fullTranscriptPathForBase(base, conversationID)
 	if err != nil {
 		return messageWindow{}, err
 	}
