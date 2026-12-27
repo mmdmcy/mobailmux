@@ -988,7 +988,7 @@ func TestIsAgySessionLockedAndPresenceAPI(t *testing.T) {
 func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 	checks := map[string][]string{
 		"static/sw.js": {
-			"mbx-web-shell-v25",
+			"mbx-web-shell-v26",
 			"/auth/",
 			"Response.error()",
 		},
@@ -1080,6 +1080,44 @@ func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 	}
 	if strings.Contains(string(cssRaw), ".latest-pill {\n  position: sticky;") {
 		t.Errorf("static/style.css .latest-pill must be position: absolute outside scroll flow to prevent scroll oscillation")
+	}
+
+	// Ensure server embedded shell version matches app.js CLIENT_SHELL_VERSION.
+	shellVer := embeddedShellVersion()
+	if shellVer == "" {
+		t.Fatalf("embeddedShellVersion() returned empty")
+	}
+	appRaw, err := staticFS.ReadFile("static/app.js")
+	if err != nil {
+		t.Fatalf("read embedded app.js: %v", err)
+	}
+	if !strings.Contains(string(appRaw), `const CLIENT_SHELL_VERSION = "`+shellVer+`";`) {
+		t.Errorf("static/app.js CLIENT_SHELL_VERSION does not match sw.js %q", shellVer)
+	}
+}
+
+func TestHealthAndAPIIncludeShellVersionHeader(t *testing.T) {
+	_, ts, _, _, _ := newTestServer(t, "", "")
+
+	resp, err := http.Get(ts.URL + "/api/health")
+	if err != nil {
+		t.Fatalf("GET /api/health: %v", err)
+	}
+	defer resp.Body.Close()
+
+	want := embeddedShellVersion()
+	if got := resp.Header.Get("X-MBX-Shell"); got != want {
+		t.Fatalf("X-MBX-Shell header = %q, want %q", got, want)
+	}
+	var payload struct {
+		OK    bool   `json:"ok"`
+		Shell string `json:"shell"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatalf("decode health JSON: %v", err)
+	}
+	if !payload.OK || payload.Shell != want {
+		t.Fatalf("health payload = %+v, want ok=true shell=%q", payload, want)
 	}
 }
 

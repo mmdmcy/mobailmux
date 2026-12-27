@@ -343,7 +343,10 @@ func (s *server) handler() http.Handler {
 
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":    true,
+			"shell": embeddedShellVersion(),
+		})
 	})
 	mux.HandleFunc("GET /api/auth/info", s.handleAuthInfo)
 	mux.HandleFunc("POST /api/auth/login", s.auth.handleLogin)

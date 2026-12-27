@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -229,13 +230,42 @@ func (a *TokenAuth) handleLogout(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+var (
+	shellVersionOnce sync.Once
+	shellVersionVal  string
+)
+
+func embeddedShellVersion() string {
+	shellVersionOnce.Do(func() {
+		raw, err := staticFS.ReadFile("static/sw.js")
+		if err != nil {
+			return
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "const SHELL_CACHE = ") {
+				v := strings.TrimPrefix(line, "const SHELL_CACHE = ")
+				v = strings.TrimSuffix(v, ";")
+				v = strings.Trim(v, "\"'")
+				shellVersionVal = strings.TrimSpace(v)
+				return
+			}
+		}
+	})
+	return shellVersionVal
+}
+
 func securityHeaders(next http.Handler) http.Handler {
+	shellVer := embeddedShellVersion()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'")
+		if shellVer != "" && strings.HasPrefix(r.URL.Path, "/api/") {
+			h.Set("X-MBX-Shell", shellVer)
+		}
 		next.ServeHTTP(w, r)
 	})
 }

@@ -1,6 +1,8 @@
 (() => {
   "use strict";
 
+  const CLIENT_SHELL_VERSION = "mbx-web-shell-v26";
+  const SHELL_RELOAD_GUARD_KEY = "mbx-web-reloaded-for";
   const COLLAPSED_GROUPS_KEY = "mbx-web-collapsed-groups";
   const STATUS_FILTER_KEY = "mbx-web-status-filter";
   const PREFS_STORAGE_KEY = "mbx-web-prefs";
@@ -320,16 +322,56 @@
     lightboxImg: document.getElementById("lightbox-img"),
   };
 
-  function registerSW() {
-    if (!("serviceWorker" in navigator)) return;
-    let refreshing = false;
-    navigator.serviceWorker.addEventListener("controllerchange", () => {
-      if (refreshing) return;
-      if (state.streaming || state.recovering || (el.promptInput && el.promptInput.value.trim() !== "")) {
+  let pendingShellReload = false;
+  let pendingShellTarget = "";
+  let shellReloading = false;
+
+  function canAutoReloadNow() {
+    if (shellReloading) return false;
+    if (state.streaming || state.recovering || voice.callActive) return false;
+    if (el.promptInput && el.promptInput.value.trim() !== "") return false;
+    if (Array.isArray(state.pendingImages) && state.pendingImages.length > 0) return false;
+    if (el.newDialog && el.newDialog.open) return false;
+    if (el.settingsDialog && el.settingsDialog.open) return false;
+    if (el.authDialog && el.authDialog.open) return false;
+    return true;
+  }
+
+  function maybeApplyPendingReload() {
+    if (!pendingShellReload || !canAutoReloadNow()) return;
+    const target = pendingShellTarget || "sw-controller";
+    try {
+      const prev = JSON.parse(sessionStorage.getItem(SHELL_RELOAD_GUARD_KEY) || "null");
+      if (prev && prev.v === target && Date.now() - Number(prev.at || 0) < 15000) {
+        pendingShellReload = false;
         return;
       }
-      refreshing = true;
-      window.location.reload();
+      sessionStorage.setItem(SHELL_RELOAD_GUARD_KEY, JSON.stringify({ v: target, at: Date.now() }));
+    } catch {
+      // ignore storage errors
+    }
+    shellReloading = true;
+    persistStoredDraftsNow(state.drafts);
+    window.location.reload();
+  }
+
+  function noteServerShell(ver) {
+    const v = String(ver || "").trim();
+    if (!v || v === CLIENT_SHELL_VERSION) return;
+    pendingShellReload = true;
+    pendingShellTarget = v;
+    if (state.swReg && typeof state.swReg.update === "function") {
+      state.swReg.update().catch(() => {});
+    }
+    maybeApplyPendingReload();
+  }
+
+  function registerSW() {
+    if (!("serviceWorker" in navigator)) return;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      pendingShellReload = true;
+      if (!pendingShellTarget) pendingShellTarget = "sw-controller";
+      maybeApplyPendingReload();
     });
     navigator.serviceWorker.register("/sw.js", { updateViaCache: "none" })
       .then((reg) => {
@@ -671,6 +713,9 @@
       credentials: "same-origin",
       ...opts,
     });
+    if (res.headers) {
+      noteServerShell(res.headers.get("X-MBX-Shell"));
+    }
     if (res.status === 401 && path !== "/api/auth/login") {
       await showAuth();
       throw new Error("Authentication required");
@@ -2923,6 +2968,9 @@
     el.btnStop.hidden = !active;
     syncComposerAvailability();
     renderQueueStrip();
+    if (!active) {
+      maybeApplyPendingReload();
+    }
   }
 
   let promptResizeRaf = 0;
@@ -5314,6 +5362,7 @@
     if (state.swReg) {
       state.swReg.update().catch(() => {});
     }
+    maybeApplyPendingReload();
     scheduleSessionsRefresh();
     if (state.liveRun && !state.liveTimer) {
       state.liveTimer = setInterval(renderLiveTick, 1000);
@@ -5560,6 +5609,9 @@
   el.promptInput.addEventListener("input", () => {
     scheduleAutoResizePrompt();
     saveCurrentDraft();
+    if (!el.promptInput.value.trim()) {
+      maybeApplyPendingReload();
+    }
   });
   el.promptInput.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
