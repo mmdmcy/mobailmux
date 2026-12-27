@@ -51,6 +51,7 @@ desktop/build.sh linux-purego   # target/desktop/mbx-app (CGO_ENABLED=0, purego 
 desktop/build.sh windows        # target/desktop/mbx-app.exe (CGO_ENABLED=0, WebView2 + embedded icon)
 desktop/build.sh macos          # target/desktop/mbx-app-darwin-arm64 (cgo on macOS, purego on Linux)
 desktop/build.sh macos-app      # target/desktop/Mobailmux.app (signed .app bundle with icon)
+desktop/build.sh macos-install  # build in a temp dir and install to /Applications/Mobailmux.app (avoids duplicate Spotlight entries)
 ```
 
 | Target | Build requirements | Runtime requirements |

@@ -7,6 +7,7 @@
 #   windows        target/desktop/mbx-app.exe         (CGO_ENABLED=0, WebView2, embedded icon)
 #   macos          target/desktop/mbx-app-darwin-arm64 (native cgo on macOS; purego from Linux)
 #   macos-app      target/desktop/Mobailmux.app       (complete macOS .app bundle)
+#   macos-install  /Applications/Mobailmux.app        (build in temp dir and install without leaving a duplicate .app)
 #
 # Without arguments, builds linux, windows, and macos.
 set -euo pipefail
@@ -123,8 +124,52 @@ PLIST
       fi
       echo "$app_dir"
       ;;
+    macos-install)
+      if [[ "$(uname -s)" != "Darwin" ]]; then
+        printf 'build.sh: macos-install must be run on macOS\n' >&2
+        exit 2
+      fi
+      tmp_inst="$(mktemp -d)"
+      trap 'rm -rf "$tmp_inst"' EXIT
+      CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "$ldflags" -o "$tmp_inst/Mobailmux" .
+      stage_app="$tmp_inst/Mobailmux.app"
+      mkdir -p "$stage_app/Contents/MacOS" "$stage_app/Contents/Resources"
+      mv -f "$tmp_inst/Mobailmux" "$stage_app/Contents/MacOS/Mobailmux"
+      chmod 0755 "$stage_app/Contents/MacOS/Mobailmux"
+      build_macos_icns "$stage_app/Contents/Resources/mobailmux.icns" "$tmp_inst"
+      cat > "$stage_app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>Mobailmux</string>
+  <key>CFBundleIdentifier</key><string>org.mobailmux.App</string>
+  <key>CFBundleName</key><string>Mobailmux</string>
+  <key>CFBundleDisplayName</key><string>Mobailmux</string>
+  <key>CFBundleVersion</key><string>${version}</string>
+  <key>CFBundleShortVersionString</key><string>${version}</string>
+  <key>CFBundleIconFile</key><string>mobailmux</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict></plist>
+PLIST
+      codesign --force --sign - "$stage_app" >/dev/null 2>&1
+      install_dest="/Applications/Mobailmux.app"
+      backup_dir="${XDG_CONFIG_HOME:-$HOME/.config}/mobailmux"
+      backup_path="$backup_dir/Mobailmux.app.bak-$(date +%Y-%m-%d)"
+      if [[ -d "$install_dest" && ! -e "$backup_path" ]]; then
+        mkdir -p "$backup_dir"
+        cp -a "$install_dest" "$backup_path"
+      fi
+      rm -rf "$install_dest"
+      cp -a "$stage_app" "$install_dest"
+      codesign --verify --deep --strict "$install_dest"
+      rm -rf "$tmp_inst"
+      trap - EXIT
+      echo "$install_dest"
+      ;;
     *)
-      printf 'build.sh: unknown target %q (expected linux, linux-purego, windows, macos, or macos-app)\n' "$target" >&2
+      printf 'build.sh: unknown target %q (expected linux, linux-purego, windows, macos, macos-app, or macos-install)\n' "$target" >&2
       exit 2
       ;;
   esac
