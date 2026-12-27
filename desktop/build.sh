@@ -92,7 +92,7 @@ for target in "$@"; do
     macos-app)
       bin_path="$out_dir/mbx-app-darwin-arm64"
       if [[ ! -x "$bin_path" ]]; then
-        "$0" macos >/dev/null
+        "$script_dir/build.sh" macos >/dev/null
       fi
       app_dir="$out_dir/Mobailmux.app"
       rm -rf "$app_dir"
