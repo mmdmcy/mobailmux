@@ -111,6 +111,7 @@ func normalizeModelLabel(rawModel string, known []modelOption) string {
 
 // Session tracks a local mbx-web chat thread and its CLI resume ID.
 type Session struct {
+	Activity         *TurnActivity `json:"activity,omitempty"`
 	ID               string    `json:"id"`
 	Harness          string    `json:"harness"` // "agy" or "codex"
 	ExternalID       string    `json:"external_id,omitempty"`

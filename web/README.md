@@ -28,6 +28,7 @@ On first start, `mbx-web` binds to loopback (`127.0.0.1:7348`) and creates a ran
 | `--token-file` | `MBX_WEB_TOKEN_FILE` | `~/.config/mobailmux/web.token` |
 | `--data-dir` | `MBX_WEB_DATA_DIR` | `~/.local/share/mbx-web` |
 | `--roots` | `MBX_WEB_ROOTS` | `~/Documents,~/Code,~` |
+| `--agent-scopes` | `MBX_WEB_AGENT_SCOPES` | Enabled on Linux when the user has installed `mbxagents.slice` as described below |
 | `--agy-bin` | `MBX_WEB_AGY_BIN` | `agy` |
 | `--codex-bin` | `MBX_WEB_CODEX_BIN` | `codex` |
 | `--host-name` | `MBX_WEB_HOST_NAME` | Short system hostname |
@@ -90,7 +91,7 @@ Repeated `SIGUSR1` signals while draining are idempotent.
 
 ### Running under systemd (user service)
 
-The server, agent CLIs and their builds share one memory budget. When concurrent builds exceed `MemoryHigh`, throttling can stall even `/api/health` and **Start session**. Size both limits for peak concurrent use, leaving room for other services. The example assumes a 16 GiB host with 6 GiB reserved for other workloads. `OOMPolicy=continue` lets surviving processes continue after an out-of-memory kill. It cannot guarantee that the server survives.
+By default the server, agent CLIs and their builds share one memory budget. When concurrent builds exceed `MemoryHigh`, throttling can stall even `/api/health` and **Start session**. Size both limits for peak concurrent use, leaving room for other services. The example assumes a 16 GiB host with 6 GiB reserved for other workloads. `OOMPolicy=continue` lets surviving processes continue after an out-of-memory kill. It cannot guarantee that the server survives.
 
 Check the live budget with `systemctl --user show mbx-web.service -p MemoryCurrent -p MemoryHigh -p MemoryMax`. On cgroup v2, inspect `memory.pressure` and the change in the `high` counter in `memory.events` under the unit’s cgroup. If the host has room, raise the limits with `systemctl --user set-property` without restarting active turns.
 
@@ -113,6 +114,28 @@ OOMPolicy=continue
 [Install]
 WantedBy=default.target
 ```
+
+### Separate the web server from builds on Linux
+
+On a host with cgroup v2, a systemd user manager and `systemd-run` supporting `--expand-environment=no`, install the supplied slice from the `web` directory. Adjust its limits to suit the host first. The example allows all agents together three CPU cores worth of time, starts reclaiming memory at 8 GiB and caps usage at 10 GiB. The web service stays outside that budget.
+
+```bash
+install -Dm644 mbxagents.slice "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/mbxagents.slice"
+systemctl --user daemon-reload
+systemctl --user reload mbx-web.service
+```
+
+With the example unit above, reload waits for active and queued turns. Check `agent_scopes` in `/api/health` after reload. Each turn gets an equally weighted scope. Stop targets that scope, including tools that started a new process group. Scoped turns default `GOMAXPROCS`, `CARGO_BUILD_JOBS` and `RUST_TEST_THREADS` to 2 unless already set. A failed scope launch reports an error without retrying the prompt. Set `--agent-scopes=false` to use direct launches.
+
+Tools that create separate systemd units can leave the budget. Prefer running builds directly. If a nested `systemd-run --user --scope` is necessary, add `--slice-inherit` to share the aggregate limits. That separate scope still has its own accounting and stop controls.
+
+### Reading turn activity
+
+The sidebar shows elapsed time, phase, tool steps and time since the last event for running chats. On Linux, CPU and memory appear in the sidebar and selected chat. Sampling runs every three seconds, and a visible client refreshes about every five seconds. CPU needs two samples and 100% means one core. Scope memory includes charged cache. Without a readable scope, process-tree estimates can count shared memory more than once. Samples stay in memory.
+
+**May need terminal input** means a task appeared to wait on a terminal across at least 15 seconds of samples. Check the tool before stopping it. This hint can miss prompts or flag an intentional read. Mobailmux never reads or answers the prompt. A quiet turn alone does not trigger the warning.
+
+For the optional integration tests, install the slice, make `playwright-core` and its matching Chromium available to Node and run `MBX_SCOPE_TEST=1 MBX_BROWSER_TEST=1 go test -race ./...`. These tests use disposable agents and a local test server.
 
 ## Remote HTTPS with Tailscale Serve
 

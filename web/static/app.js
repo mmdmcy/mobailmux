@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const CLIENT_SHELL_VERSION = "mbx-web-shell-v36";
+  const CLIENT_SHELL_VERSION = "mbx-web-shell-v37";
   const SHELL_RELOAD_GUARD_KEY = "mbx-web-reloaded-for";
   const REOPEN_SESSION_KEY = "mbx-web-reopen-session";
   const COLLAPSED_GROUPS_KEY = "mbx-web-collapsed-groups";
@@ -513,6 +513,50 @@
     return `${m}m ${rem}s`;
   }
 
+  function formatActivity(activity, compact = false) {
+    if (!activity) return "";
+    const r = activity.resources;
+    const lines = [];
+    if (!compact) {
+      const phase = activity.phase === "tool" ? activity.current_tool || "Running tool"
+        : activity.phase === "thinking" ? "Thinking"
+        : activity.phase === "streaming" ? "Writing reply" : "Starting";
+      const count = activity.tool_count;
+      const steps = count ? ` · ${count} tool ${count === 1 ? "step" : "steps"}` : "";
+      lines.push(`${phase}${steps} · ${formatElapsed(activity.elapsed_sec)}`);
+    }
+    if (r) {
+      const stats = [];
+      if (Number.isFinite(r.cpu_percent)) stats.push(`CPU ${Math.round(r.cpu_percent)}%`);
+      if (Number.isFinite(r.memory_bytes)) {
+        const mib = r.memory_bytes / 1048576;
+        stats.push(mib >= 1024 ? `${(mib / 1024).toFixed(1)} GiB` : `${Math.ceil(mib)} MiB`);
+      }
+      if (!compact && r.processes > 0) stats.push(`${r.processes} ${r.processes === 1 ? "process" : "processes"}`);
+      if (stats.length) lines.push(stats.join(" · "));
+    }
+    if (r?.input_wait) lines.push("May need terminal input");
+    else if (!compact && activity.quiet_sec >= 60) lines.push(`No new events for ${formatElapsed(activity.quiet_sec)}`);
+    return lines.join("\n");
+  }
+
+  function showActivity(node, activity, compact = false) {
+    const text = formatActivity(activity, compact);
+    if (node.textContent !== text) node.textContent = text;
+    node.hidden = !text;
+    node.classList.toggle("input-wait", Boolean(activity?.resources?.input_wait));
+    node.title = activity?.resources
+      ? `100% CPU = one core · ${activity.resources.isolated ? "Isolated scope" : "Process tree estimate"}`
+      : "";
+  }
+
+  function refreshSelectedActivity() {
+    const node = el.statusLine.querySelector(".status-activity");
+    if (!node) return;
+    const selected = state.sessions.find(s => s.id === state.activeId && s.active);
+    showActivity(node, selected?.activity, true);
+  }
+
   function formatLiveRunLabel(lr) {
     if (!lr) return "";
     const sec = Math.max(0, Math.floor((Date.now() - lr.startedAtMs) / 1000));
@@ -557,7 +601,10 @@
         dot.setAttribute("aria-hidden", "true");
         txt = document.createElement("span");
         txt.className = "status-text";
-        el.statusLine.append(dot, txt);
+        const metrics = document.createElement("span");
+        metrics.className = "status-activity";
+        el.statusLine.append(dot, txt, metrics);
+        refreshSelectedActivity();
       }
       txt.textContent = text;
     } else {
@@ -1903,6 +1950,11 @@
 
     const nextKey = computeSessionsRenderKey(q, list);
     if (!force && nextKey === state.lastRenderedSessionsKey) {
+      // Refresh changing samples in place, including the pinned copy of each row.
+      const active = new Map(list.filter(s => s.active).map(s => [s.id, s.activity]));
+      for (const node of el.sessionList.querySelectorAll(".session-activity")) {
+        showActivity(node, active.get(node.dataset.id));
+      }
       return;
     }
     state.lastRenderedSessionsKey = nextKey;
@@ -1993,6 +2045,13 @@
 
       meta.append(metaLeft, right);
       btn.append(title, meta);
+      if (s.active) {
+        const metrics = document.createElement("span");
+        metrics.className = "session-activity";
+        metrics.dataset.id = s.id;
+        showActivity(metrics, s.activity);
+        btn.appendChild(metrics);
+      }
       return btn;
     };
 
@@ -3769,6 +3828,7 @@
       if (seq !== state.sessionsLoadSeq) return;
       state.sessions = data.sessions || [];
       renderSessions();
+      refreshSelectedActivity();
     } catch (err) {
       if (seq !== state.sessionsLoadSeq) return;
       if (err && err.name !== "AbortError" && err.message !== "Authentication required") {
@@ -4889,7 +4949,7 @@
     state.detachActiveStream = detachThisStream;
     state.lastStreamActivityAt = Date.now();
     setStreaming(true);
-    patchSessionInList(targetId, { active: true, updated_at: new Date().toISOString() });
+    patchSessionInList(targetId, { active: true, activity: null, updated_at: new Date().toISOString() });
     startLiveRun({ startedAtMs: Date.now(), phase: "starting", currentTool: "", reconnecting: false });
     renderMessages();
     scrollToBottom(true);
@@ -5007,6 +5067,7 @@
         // Clear draft as soon as the server confirms 200 OK even if the user switched away
         // mid-flight (prevents ghost duplicate draft when switching back).
         confirmServerReceipt();
+        if (isStillCurrent()) loadSessions(true);
       }
 
       if (!isStillCurrent()) {

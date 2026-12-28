@@ -988,7 +988,7 @@ func TestIsAgySessionLockedAndPresenceAPI(t *testing.T) {
 func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 	checks := map[string][]string{
 		"static/sw.js": {
-			"mbx-web-shell-v36",
+			"mbx-web-shell-v37",
 			"/auth/",
 			"Response.error()",
 		},
@@ -2896,12 +2896,13 @@ while [ ! -f "$HOME/release" ]; do sleep 0.1; done
 echo '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","text_delta":"finished in '${PWD##*/}'"}}'
 echo '{"event":"result","result":{"status":"SUCCESS","response":"finished in '${PWD##*/}'"}}' `)
 	srv, ts, token, root, _ := newTestServer(t, bin, "/bin/true")
+	srv.agentScopes = os.Getenv("MBX_SCOPE_TEST") == "1"
 	for _, dir := range []string{"first", "second"} {
 		if err := os.Mkdir(filepath.Join(root, dir), 0700); err != nil {
 			t.Fatal(err)
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 65*time.Second)
 	defer cancel()
 	defer srv.runs.cancelAll()
 	cmd := exec.CommandContext(ctx, "node", "testdata/parallel.cjs", ts.URL)

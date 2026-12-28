@@ -36,6 +36,7 @@ type harnessInfo struct {
 }
 
 type server struct {
+	agentScopes        bool
 	auth               *TokenAuth
 	oidc               *OIDCManager
 	hostName           string
@@ -277,7 +278,9 @@ func defaultPaths() (tokenFile, dataDir, roots string) {
 func main() {
 	initialExecPath := resolveSelfExecutable()
 	defToken, defData, defRoots := defaultPaths()
+	configHome, _ := os.UserConfigDir()
 
+	agentScopes := flag.Bool("agent-scopes", envBool("MBX_WEB_AGENT_SCOPES", workerSliceInstalled(configHome)), "Run turns in separate Linux systemd user scopes under mbxagents.slice")
 	listen := flag.String("listen", envOr("MBX_WEB_LISTEN", "127.0.0.1:7348"), "HTTP listen address")
 	tokenFile := flag.String("token-file", envOr("MBX_WEB_TOKEN_FILE", defToken), "Path to bearer access token file (0600)")
 	initToken := flag.Bool("init-token", false, "Create token file if missing, print its path, and exit")
@@ -367,6 +370,7 @@ func main() {
 	}
 
 	srv := &server{
+		agentScopes:        *agentScopes,
 		auth:               auth,
 		oidc:               newOIDCManager(oidcCfg, auth.deriveKey(oidcFlowKeyTag)),
 		hostName:           strings.TrimSpace(*hostName),
@@ -488,6 +492,7 @@ func (s *server) handler() http.Handler {
 			"shell":          embeddedShellVersion(),
 			"version":        embeddedBuildVersion(),
 			"active_turns":   s.runs.activeCount(),
+			"agent_scopes":   s.agentScopes,
 			"reload_pending": s.reloadPending.Load(),
 		})
 	})
@@ -760,7 +765,8 @@ func (s *server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	managed := s.sessions.list()
 	seenAgy := make(map[string]bool)
 	for _, sess := range managed {
-		sess.Active = s.runs.isActive(sess.ID)
+		sess.Activity = s.runs.activity(sess.ID)
+		sess.Active = sess.Activity != nil
 		sess.QueuedCount = s.runs.queueCount(sess.ID)
 		s.markSessionPresence(sess, pres)
 		s.enrichManagedAgyTitle(sess, svcTitles)
@@ -1067,6 +1073,7 @@ func (s *server) serveManagedSession(w http.ResponseWriter, r *http.Request, ses
 		activeRun = s.runs.snapshot(sess.ID)
 	}
 	sess.Active = activeRun != nil
+	sess.Activity = s.runs.activity(sess.ID)
 	queued := s.runs.listQueue(sess.ID)
 	sess.QueuedCount = len(queued)
 	pres := s.sessionPresence(r.Context(), sess)
@@ -1332,6 +1339,7 @@ func (s *server) persistTurnStart(sess *Session, prompt, model, effort string, i
 }
 
 func (s *server) runSessionTurnAsync(runCtx context.Context, cancelRun context.CancelFunc, run *ActiveRun, sess *Session, runReq RunRequest) {
+	runReq.AgentScopes = s.agentScopes
 	s.turnWG.Add(1)
 	go func() {
 		defer s.turnWG.Done()

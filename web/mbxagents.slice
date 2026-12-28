@@ -1,0 +1,9 @@
+# Example for a four-core, 16 GiB Linux host. The budget covers all turns.
+[Unit]
+Description=Mobailmux agent workloads
+
+[Slice]
+CPUWeight=50
+CPUQuota=300%
+MemoryHigh=8G
+MemoryMax=10G

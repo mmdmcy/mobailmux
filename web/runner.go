@@ -33,6 +33,7 @@ type StreamEvent struct {
 
 // RunRequest configures a single CLI agent turn.
 type RunRequest struct {
+	AgentScopes        bool
 	SessionID          string
 	Harness            string
 	Binary             string
@@ -60,6 +61,9 @@ type ActiveRunSnapshot struct {
 
 // ActiveRun tracks a running subprocess group and broadcasts events.
 type ActiveRun struct {
+	scope       string
+	resources   *TurnResources
+	lastProgress time.Time
 	mu          sync.Mutex
 	cmd         *exec.Cmd
 	cancel      context.CancelFunc
@@ -347,6 +351,9 @@ func isTerminalToolStatus(status string) bool {
 func (r *ActiveRun) recordEvent(ev StreamEvent) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if ev.Type == "tool" || ev.Type == "delta" || ev.Type == "thinking" {
+		r.lastProgress = time.Now()
+	}
 	switch ev.Type {
 	case "delta":
 		if ev.Text != "" {
@@ -438,6 +445,7 @@ func (r *ActiveRun) setSubagents(subs []SubagentInfo) bool {
 		return false
 	}
 	r.subagents = append([]SubagentInfo(nil), subs...)
+	r.lastProgress = time.Now()
 	return true
 }
 
@@ -645,10 +653,11 @@ func (m *RunManager) activePIDs() map[int]bool {
 	return out
 }
 
-func (r *ActiveRun) setProcess(cmd *exec.Cmd) {
+func (r *ActiveRun) setProcess(cmd *exec.Cmd, scope string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.cmd = cmd
+	r.scope = scope
 	if cmd.Process != nil {
 		r.pid = cmd.Process.Pid
 		if pgid, err := syscall.Getpgid(cmd.Process.Pid); err == nil {
@@ -688,9 +697,14 @@ func (m *RunManager) cancelWithReason(sessionID string, shutdown bool) bool {
 		run.shutdownKilled = true
 	}
 	pgid := run.pgid
+	scope := run.scope
 	cancel := run.cancel
 	run.mu.Unlock()
 
+	if scope != "" {
+		// A tool may have created its own process group or controlling terminal.
+		go stopWorkerScope(scope)
+	}
 	if pgid > 0 {
 		_ = syscall.Kill(-pgid, syscall.SIGTERM)
 		go func(done <-chan struct{}, p int, c context.CancelFunc) {
@@ -835,9 +849,7 @@ func executeTurn(ctx context.Context, run *ActiveRun, req RunRequest, onEvent fu
 		return
 	}
 
-	cmd := exec.CommandContext(ctx, req.Binary, args...)
-	cmd.Dir = req.Cwd
-	cmd.Env = filteredEnv()
+	cmd, scope := workerCommand(ctx, req, args)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	stderr := &boundedBuffer{max: 8192}
@@ -855,7 +867,10 @@ func executeTurn(ctx context.Context, run *ActiveRun, req RunRequest, onEvent fu
 		onEvent(StreamEvent{Type: "error", Error: fmt.Sprintf("failed to start %s: %v", req.Harness, err)})
 		return
 	}
-	run.setProcess(cmd)
+	run.setProcess(cmd, scope)
+	monitorCtx, stopMonitor := context.WithCancel(ctx)
+	defer stopMonitor()
+	go run.monitor(monitorCtx, cmd.Process.Pid, scope)
 
 	var (
 		sawDelta     bool

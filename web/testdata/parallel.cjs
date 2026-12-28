@@ -43,9 +43,20 @@ async function test(browser) {
   await page.unroute(url + "/api/sessions");
   await send("second");
   await page.waitForFunction(async () => (await (await fetch("/api/health")).json()).active_turns === 2);
+  if (process.env.MBX_SCOPE_TEST === "1") {
+    await page.waitForFunction(() =>
+      document.querySelector(".status-activity")?.textContent.includes("CPU"), null, { timeout: 15000 });
+  }
   const sessions = await page.evaluate(async () => (await (await fetch("/api/sessions")).json()).sessions);
   assert.deepEqual(sessions.map(s => s.cwd.split("/").pop()).sort(), ["first", "second"]);
-  assert.ok(sessions.every(s => s.active));
+  assert.ok(sessions.every(s => s.active && s.activity));
+  if (process.env.MBX_SCOPE_TEST === "1") {
+    for (const { activity } of sessions) {
+      assert.ok(activity.resources.isolated);
+      assert.ok(Number.isFinite(activity.resources.cpu_percent));
+      assert.ok(activity.resources.memory_bytes > 0);
+    }
+  }
   assert.deepEqual(errors, []);
 }
 
