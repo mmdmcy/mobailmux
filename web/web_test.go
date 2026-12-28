@@ -988,7 +988,7 @@ func TestIsAgySessionLockedAndPresenceAPI(t *testing.T) {
 func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 	checks := map[string][]string{
 		"static/sw.js": {
-			"mbx-web-shell-v37",
+			"mbx-web-shell-v38",
 			"/auth/",
 			"Response.error()",
 		},
@@ -2895,9 +2895,11 @@ echo '{"event":"init","conversation_id":"test-'$$'"}'
 while [ ! -f "$HOME/release" ]; do sleep 0.1; done
 echo '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","text_delta":"finished in '${PWD##*/}'"}}'
 echo '{"event":"result","result":{"status":"SUCCESS","response":"finished in '${PWD##*/}'"}}' `)
-	srv, ts, token, root, _ := newTestServer(t, bin, "/bin/true")
+	codex := writeScript(t, tmp, "mock-codex", `echo '{"type":"thread.started","thread_id":"019afbad-1234-7777-8888-0123456789ab"}'
+exec sleep 90`)
+	srv, ts, token, root, _ := newTestServer(t, bin, codex)
 	srv.agentScopes = os.Getenv("MBX_SCOPE_TEST") == "1"
-	for _, dir := range []string{"first", "second"} {
+	for _, dir := range []string{"first", "second", "third"} {
 		if err := os.Mkdir(filepath.Join(root, dir), 0700); err != nil {
 			t.Fatal(err)
 		}
@@ -2926,9 +2928,53 @@ echo '{"event":"result","result":{"status":"SUCCESS","response":"finished in '${
 		if err != nil {
 			t.Fatal(err)
 		}
+		if sess.Harness == "codex" {
+			if len(msgs) == 0 || msgs[0].Text != "work in third" || sess.Effort != "medium" {
+				t.Fatal("Codex session lost its prompt or effort")
+			}
+			continue
+		}
 		dir := filepath.Base(sess.Cwd)
 		if len(msgs) != 2 || msgs[0].Text != "work in "+dir || msgs[1].Role != "assistant" || msgs[1].Text != "finished in "+dir {
 			t.Fatalf("unexpected history for %s: %+v", dir, msgs)
 		}
+	}
+}
+
+func TestCodexResumeIdentityAndArguments(t *testing.T) {
+	srv, _, _, root, _ := newTestServer(t, "/bin/true", "/bin/true")
+	const id = "019afbad-1234-7777-8888-0123456789ab"
+	first, err := srv.sessions.create("codex", root, "", "", "", strings.ToUpper(id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := srv.sessions.create("codex", root, "", "", "", id)
+	if err != nil || first.ID != again.ID || first.ExternalID != id {
+		t.Errorf("same thread split: %+v %+v %v", first, again, err)
+	}
+	for _, bad := range []string{"thread-name", " --last ", "--help", "bad\nname"} {
+		if _, err := srv.sessions.create("codex", root, "", "", "", bad); err == nil {
+			t.Errorf("accepted resume id %q", bad)
+		}
+	}
+	args := buildCodexArgs(RunRequest{ExternalID: id, ImagePaths: []string{"one.png", "two.png"}})
+	if !strings.HasSuffix(strings.Join(args, " "), "-i one.png -i two.png -- "+id+" -") {
+		t.Errorf("ambiguous image arguments %v", args)
+	}
+}
+
+func TestCodexOversizedEventReleasesWriter(t *testing.T) {
+	dir := t.TempDir()
+	bin := writeScript(t, dir, "oversize", "exec head -c 8388608 /dev/zero")
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	var failure string
+	executeTurn(ctx, newActiveRun(cancel), RunRequest{Harness: "codex", Cwd: dir, Binary: bin, Prompt: "hi"}, func(ev StreamEvent) {
+		if ev.Type == "error" {
+			failure = ev.Error
+		}
+	})
+	if ctx.Err() != nil || !strings.Contains(failure, "stream read error") {
+		t.Fatalf("scanner blocked the worker: %v, %q", ctx.Err(), failure)
 	}
 }

@@ -61,29 +61,29 @@ type ActiveRunSnapshot struct {
 
 // ActiveRun tracks a running subprocess group and broadcasts events.
 type ActiveRun struct {
-	scope       string
-	resources   *TurnResources
-	lastProgress time.Time
-	mu          sync.Mutex
-	cmd         *exec.Cmd
-	cancel      context.CancelFunc
+	scope          string
+	resources      *TurnResources
+	lastProgress   time.Time
+	mu             sync.Mutex
+	cmd            *exec.Cmd
+	cancel         context.CancelFunc
 	pid            int
 	pgid           int
 	killed         bool
 	shutdownKilled bool
 	done           chan struct{}
-	subs        map[chan StreamEvent]struct{}
-	closed      bool
-	started     time.Time
-	phase       string
-	currentTool string
+	subs           map[chan StreamEvent]struct{}
+	closed         bool
+	started        time.Time
+	phase          string
+	currentTool    string
 	textBuf        strings.Builder
 	thinkBuf       strings.Builder
 	needParaBreak  bool
 	tools          []ToolEntry
-	toolIdx     map[string]int
-	usage       *Usage
-	subagents   []SubagentInfo
+	toolIdx        map[string]int
+	usage          *Usage
+	subagents      []SubagentInfo
 }
 
 const maxQueuedMessagesPerSession = 20
@@ -820,6 +820,7 @@ func buildCodexArgsWithLastMessage(req RunRequest, lastMsgPath string) []string 
 	for _, img := range req.ImagePaths {
 		args = append(args, "-i", img)
 	}
+	args = append(args, "--")
 	if req.ExternalID != "" {
 		args = append(args, req.ExternalID)
 	}
@@ -911,6 +912,10 @@ func executeTurn(ctx context.Context, run *ActiveRun, req RunRequest, onEvent fu
 		}
 	}
 	scanErr := scanner.Err()
+	if scanErr != nil {
+		// A writer blocked on a full pipe cannot exit while we wait for it.
+		_ = stdout.Close()
+	}
 	waitErr := cmd.Wait()
 
 	if run.wasKilled() || errors.Is(ctx.Err(), context.Canceled) {
@@ -988,7 +993,7 @@ func parseAgyLine(line string, sawDelta bool) []StreamEvent {
 		Init           struct {
 			Model string `json:"model"`
 		} `json:"init"`
-		StepUpdate     struct {
+		StepUpdate struct {
 			ConversationID string          `json:"conversation_id"`
 			StepIndex      int             `json:"step_index"`
 			State          string          `json:"state"`

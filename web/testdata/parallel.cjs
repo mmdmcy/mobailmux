@@ -57,6 +57,35 @@ async function test(browser) {
       assert.ok(activity.resources.memory_bytes > 0);
     }
   }
+  // A Codex turn can reconnect and stop independently of both running agents.
+  await choose("third");
+  await page.locator("#harness-options button").filter({ hasText: /codex/i }).click();
+  await send("third");
+  const turns = n => page.waitForFunction(async count =>
+    (await (await fetch("/api/health")).json()).active_turns === count, n);
+  await turns(3);
+  await page.reload();
+  await page.waitForSelector("#btn-stop");
+  await page.getByText("work in third", { exact: true }).first().waitFor();
+
+  let writes = 0;
+  let completed = 0;
+  await page.route("**/api/sessions/*", async route => {
+    if (route.request().method() !== "PATCH") return route.continue();
+    if (++writes === 1) await new Promise(resolve => setTimeout(resolve, 600));
+    const response = await route.fetch();
+    await route.fulfill({ response });
+    completed++;
+  });
+  await page.click('[data-effort="high"]');
+  await page.click('[data-effort="medium"]');
+  for (let i = 0; i < 50 && completed < 2; i++) await page.waitForTimeout(100);
+  assert.equal(completed, 2);
+  await page.click("#btn-stop");
+  await turns(2);
+  const remaining = await page.evaluate(async () => (await (await fetch("/api/sessions")).json()).sessions);
+  assert.deepEqual(remaining.filter(s => s.active).map(s => s.harness), ["agy", "agy"]);
+  assert.equal(remaining.find(s => s.harness === "codex").effort, "medium");
   assert.deepEqual(errors, []);
 }
 

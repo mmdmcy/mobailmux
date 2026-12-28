@@ -892,8 +892,12 @@ func (s *server) handleUpdateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	updated, err := s.sessions.update(sess.ID, func(cur *Session) {
-		cur.Model = validModel
-		cur.Effort = validEffort
+		if req.Model != nil {
+			cur.Model = validModel
+		}
+		if req.Effort != nil {
+			cur.Effort = validEffort
+		}
 	})
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to update session"})

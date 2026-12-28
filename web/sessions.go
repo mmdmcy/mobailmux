@@ -112,21 +112,21 @@ func normalizeModelLabel(rawModel string, known []modelOption) string {
 // Session tracks a local mbx-web chat thread and its CLI resume ID.
 type Session struct {
 	Activity         *TurnActivity `json:"activity,omitempty"`
-	ID               string    `json:"id"`
-	Harness          string    `json:"harness"` // "agy" or "codex"
-	ExternalID       string    `json:"external_id,omitempty"`
-	Cwd              string    `json:"cwd"`
-	Model            string    `json:"model,omitempty"`
-	ModelLabel       string    `json:"model_label,omitempty"`
-	Effort           string    `json:"effort,omitempty"`
-	Title            string    `json:"title"`
-	Source           string    `json:"source,omitempty"` // "managed" or "agy-db"
-	CreatedAt        time.Time `json:"created_at"`
-	UpdatedAt        time.Time `json:"updated_at"`
-	Active           bool      `json:"active,omitempty"`
-	OpenInTerminal   bool      `json:"open_in_terminal,omitempty"`
-	QueuedCount      int       `json:"queued_count,omitempty"`
-	RunningSubagents int       `json:"running_subagents,omitempty"`
+	ID               string        `json:"id"`
+	Harness          string        `json:"harness"` // "agy" or "codex"
+	ExternalID       string        `json:"external_id,omitempty"`
+	Cwd              string        `json:"cwd"`
+	Model            string        `json:"model,omitempty"`
+	ModelLabel       string        `json:"model_label,omitempty"`
+	Effort           string        `json:"effort,omitempty"`
+	Title            string        `json:"title"`
+	Source           string        `json:"source,omitempty"` // "managed" or "agy-db"
+	CreatedAt        time.Time     `json:"created_at"`
+	UpdatedAt        time.Time     `json:"updated_at"`
+	Active           bool          `json:"active,omitempty"`
+	OpenInTerminal   bool          `json:"open_in_terminal,omitempty"`
+	QueuedCount      int           `json:"queued_count,omitempty"`
+	RunningSubagents int           `json:"running_subagents,omitempty"`
 }
 
 // QueuedMessage holds a follow-up user turn queued behind an active run.
@@ -511,7 +511,22 @@ func newID() string {
 	return hex.EncodeToString(b)
 }
 
+var codexUUID = regexp.MustCompile(`(?i)^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$`)
+
+func canonicalExternalID(harness, id string) string {
+	id = strings.TrimSpace(id)
+	if harness == "codex" && codexUUID.MatchString(id) {
+		return strings.ToLower(id)
+	}
+	return id
+}
+
 func (s *SessionStore) create(harness, cwd, model, effort, title, externalID string) (*Session, error) {
+	externalID = canonicalExternalID(harness, externalID)
+	// A mutable thread name could otherwise bypass the UUID's run queue.
+	if harness == "codex" && externalID != "" && !codexUUID.MatchString(externalID) {
+		return nil, errors.New("use a codex thread UUID to resume")
+	}
 	validModel, validEffort, err := validateModelAndEffort(harness, model, effort, true)
 	if err != nil {
 		return nil, err
@@ -527,7 +542,7 @@ func (s *SessionStore) create(harness, cwd, model, effort, title, externalID str
 	sess := &Session{
 		ID:         newID(),
 		Harness:    harness,
-		ExternalID: strings.TrimSpace(externalID),
+		ExternalID: externalID,
 		Cwd:        validCwd,
 		Model:      validModel,
 		Effort:     validEffort,
@@ -583,11 +598,12 @@ func (s *SessionStore) findByExternalID(harness, externalID string) (*Session, b
 }
 
 func (s *SessionStore) findByExternalIDLocked(harness, externalID string) (*Session, bool) {
+	externalID = canonicalExternalID(harness, externalID)
 	if externalID == "" {
 		return nil, false
 	}
 	for _, sess := range s.sessions {
-		if sess.Harness == harness && sess.ExternalID == externalID {
+		if sess.Harness == harness && canonicalExternalID(harness, sess.ExternalID) == externalID {
 			cp := *sess
 			return &cp, true
 		}

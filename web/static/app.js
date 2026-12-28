@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const CLIENT_SHELL_VERSION = "mbx-web-shell-v37";
+  const CLIENT_SHELL_VERSION = "mbx-web-shell-v38";
   const SHELL_RELOAD_GUARD_KEY = "mbx-web-reloaded-for";
   const REOPEN_SESSION_KEY = "mbx-web-reopen-session";
   const COLLAPSED_GROUPS_KEY = "mbx-web-collapsed-groups";
@@ -210,7 +210,6 @@
     lastTurnModel: "",
     lastTurnEffort: "",
     modelSwitchHintDismissed: false,
-    modelPatchSeq: 0,
     selectedHarness: "agy",
     selectedEffort: "medium",
     filter: "",
@@ -2238,25 +2237,40 @@
     el.modelSwitchHint.hidden = !show;
   }
 
+  // Serialize writes per conversation so a slow request cannot revert a later choice.
+  const modelWrites = new Map();
+  function withPendingSelection(session) {
+    const pending = modelWrites.get(session.id);
+    return pending ? { ...session, ...pending.selection } : session;
+  }
+
   async function persistSessionModelSelection(sessionId, patch) {
     if (!sessionId || !patch || typeof patch !== "object") return;
-    const seq = ++state.modelPatchSeq;
+    const previous = modelWrites.get(sessionId);
+    let finish;
+    const done = new Promise(resolve => { finish = resolve; });
+    const selection = { ...patch };
+    if (patch.model !== undefined) selection.model_label = state.activeSession.model_label;
+    const current = { done, selection };
+    modelWrites.set(sessionId, current);
     const myToken = state.viewToken;
     try {
+      if (previous) await previous.done;
       const res = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
         method: "PATCH",
+        signal: AbortSignal.timeout?.(15000),
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(patch),
       });
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
-        if (myToken === state.viewToken && seq === state.modelPatchSeq) {
+        if (myToken === state.viewToken && modelWrites.get(sessionId) === current) {
           setStatus(errData.error || "Could not save model choice.", true);
         }
         return;
       }
       const updated = await res.json().catch(() => null);
-      if (!updated || seq !== state.modelPatchSeq) return;
+      if (!updated || modelWrites.get(sessionId) !== current) return;
       if (updated.id && updated.id !== sessionId) {
         migrateDraft(sessionId, updated.id);
       }
@@ -2272,9 +2286,12 @@
         patchSessionInList(sessionId, updated);
       }
     } catch (err) {
-      if (myToken === state.viewToken && seq === state.modelPatchSeq && err && err.message !== "Authentication required") {
+      if (myToken === state.viewToken && modelWrites.get(sessionId) === current && err && err.message !== "Authentication required") {
         setStatus(formatFetchError(err, "Could not save model choice."), true);
       }
+    } finally {
+      finish();
+      if (modelWrites.get(sessionId) === current) modelWrites.delete(sessionId);
     }
   }
 
@@ -4003,7 +4020,7 @@
       state.loadingSession = false;
       syncComposerAvailability();
       state.activeId = data.session.id;
-      state.activeSession = data.session;
+      state.activeSession = withPendingSelection(data.session);
       state.activeSession.active = Boolean(data.active);
       if (!keepScroll) {
         syncModelSwitchBaseline(state.activeSession);
@@ -4636,7 +4653,7 @@
               migrateDraft(sessionId, data.session.id);
             }
             state.activeId = data.session.id;
-            state.activeSession = data.session;
+            state.activeSession = withPendingSelection(data.session);
             state.activeSession.active = Boolean(data.active);
             renderHeader();
 
@@ -5146,11 +5163,11 @@
             if (state.activeSession) {
               if (ev.external_id) state.activeSession.external_id = ev.external_id;
               if (ev.title) state.activeSession.title = ev.title;
-              if (ev.model) {
+              if (ev.model && !modelWrites.has(state.activeId)) {
                 state.activeSession.model = ev.model;
                 state.activeSession.model_label = ev.model_label || formatModelLabel(state.activeSession.harness, ev.model);
               }
-              if (ev.effort) state.activeSession.effort = ev.effort;
+              if (ev.effort && !modelWrites.has(state.activeId)) state.activeSession.effort = ev.effort;
               syncModelSwitchBaseline(state.activeSession);
               patchSessionInList(targetId, {
                 ...state.activeSession,
@@ -6314,6 +6331,12 @@
     handlePageResume();
   });
   window.addEventListener("pagehide", () => {
+    try {
+      if (state.activeId) sessionStorage.setItem(REOPEN_SESSION_KEY, state.activeId);
+      else sessionStorage.removeItem(REOPEN_SESSION_KEY);
+    } catch {
+      // Storage may be disabled.
+    }
     persistStoredDraftsNow(state.drafts);
   });
   window.addEventListener("pageshow", () => {
