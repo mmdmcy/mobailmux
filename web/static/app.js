@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const CLIENT_SHELL_VERSION = "mbx-web-shell-v41";
+  const CLIENT_SHELL_VERSION = "mbx-web-shell-v42";
   const SHELL_RELOAD_GUARD_KEY = "mbx-web-reloaded-for";
   const REOPEN_SESSION_KEY = "mbx-web-reopen-session";
   const COLLAPSED_GROUPS_KEY = "mbx-web-collapsed-groups";
@@ -249,6 +249,9 @@
     sidebar: document.getElementById("sidebar"),
     drawerScrim: document.getElementById("drawer-scrim"),
     sessionList: document.getElementById("session-list"),
+    folderError: document.getElementById("folder-error"),
+    sessionSort: document.getElementById("session-sort"),
+    sessionAgent: document.getElementById("session-agent"),
     sessionSearch: document.getElementById("session-search"),
     sessionStatusFilter: document.getElementById("session-status-filter"),
     statusActiveCount: document.getElementById("status-active-count"),
@@ -686,6 +689,7 @@
     el.sidebar.style.transform = "";
     el.drawerScrim.style.opacity = "";
     el.sidebar.classList.toggle("open", open);
+    if (!open) el.folderError.hidden = true;
     el.drawerScrim.hidden = !open;
   }
 
@@ -1869,7 +1873,7 @@
 
   function ensureFolderExpandedForSession(sess) {
     if (!sess) return;
-    const grp = sessionGroupName(sess);
+    const grp = sess.cwd || sessionGroupName(sess);
     if (state.collapsedGroups.has(grp)) {
       state.collapsedGroups.delete(grp);
       saveCollapsedGroups(state.collapsedGroups);
@@ -1908,8 +1912,11 @@
     if (!el.sessionStatusFilter) return;
     el.sessionStatusFilter.hidden = !state.prefs.showStatusFilter;
     if (el.statusActiveCount) {
-      el.statusActiveCount.textContent = String(activeTotal);
-      el.statusActiveCount.hidden = activeTotal === 0;
+      const count = el.sessionAgent.value
+        ? state.sessions.filter(s => s.harness === el.sessionAgent.value && isSessionRunning(s)).length
+        : activeTotal;
+      el.statusActiveCount.textContent = String(count);
+      el.statusActiveCount.hidden = count === 0;
     }
     el.sessionStatusFilter.querySelectorAll(".status-filter-btn").forEach((btn) => {
       const isSel = btn.dataset.status === state.statusFilter;
@@ -1943,7 +1950,14 @@
     renderStatusFilterControls();
     const q = state.filter.trim().toLowerCase();
     const sf = state.statusFilter || "all";
+    const order = el.sessionSort.value;
+    const compareChats = (a, b) => {
+      if (order === "title") return (a.title || "").localeCompare(b.title || "");
+      const diff = sessionTimestamp(b) - sessionTimestamp(a);
+      return order === "oldest" ? -diff : diff;
+    };
     const list = state.sessions.filter((s) => {
+      if (el.sessionAgent.value && s.harness !== el.sessionAgent.value) return false;
       if (sf === "active" && !isSessionRunning(s)) return false;
       if (sf === "done" && isSessionRunning(s)) return false;
       if (!q) return true;
@@ -2062,7 +2076,7 @@
 
     // Pinned cross-folder Active now section when enabled in Settings.
     if (state.prefs.pinActive && sf === "all" && !q) {
-      const pinnedActive = list.filter(isSessionRunning).sort((a, b) => sessionTimestamp(b) - sessionTimestamp(a));
+      const pinnedActive = list.filter(isSessionRunning).sort(compareChats);
       if (pinnedActive.length > 0) {
         const pinSec = document.createElement("div");
         pinSec.className = "pinned-active-section";
@@ -2090,39 +2104,42 @@
     }
 
     const byGroup = new Map();
+    const names = new Map();
+    for (const s of state.sessions) {
+      const name = sessionGroupName(s);
+      if (!names.has(name)) names.set(name, new Set());
+      names.get(name).add(s.cwd);
+    }
     for (const s of list) {
       const name = sessionGroupName(s);
-      const ts = sessionTimestamp(s);
-      let grp = byGroup.get(name);
-      if (!grp) {
-        grp = { name, latestTs: ts, activeCount: 0, items: [] };
-        byGroup.set(name, grp);
-      } else if (ts > grp.latestTs) {
-        grp.latestTs = ts;
+      const key = s.cwd || name;
+      if (!byGroup.has(key)) {
+        byGroup.set(key, { key, name, activeCount: 0, items: [] });
       }
-      if (isSessionRunning(s)) grp.activeCount++;
-      grp.items.push(s);
+      const group = byGroup.get(key);
+      if (isSessionRunning(s)) group.activeCount++;
+      group.items.push(s);
     }
 
-    const groups = Array.from(byGroup.values()).sort((a, b) => {
-      if (b.latestTs !== a.latestTs) return b.latestTs - a.latestTs;
-      return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+    const groups = Array.from(byGroup.values());
+    for (const group of groups) group.items.sort(compareChats);
+    groups.sort((a, b) => {
+      const byName = a.name.localeCompare(b.name);
+      return order === "title" ? byName : compareChats(a.items[0], b.items[0]) || byName;
     });
 
     for (const group of groups) {
-      group.items.sort((a, b) => sessionTimestamp(b) - sessionTimestamp(a));
-
       const det = document.createElement("details");
       det.className = "session-group";
-      const shouldOpen = q !== "" || sf === "active" || !state.collapsedGroups.has(group.name);
+      const shouldOpen = q !== "" || el.sessionAgent.value || sf !== "all" || !state.collapsedGroups.has(group.key);
       let lastOpen = shouldOpen;
       det.open = shouldOpen;
       det.addEventListener("toggle", () => {
-        if (state.filter.trim() !== "" || state.statusFilter === "active") return;
+        if (state.filter.trim() !== "" || el.sessionAgent.value || state.statusFilter !== "all") return;
         if (det.open === lastOpen) return;
         lastOpen = det.open;
-        if (det.open) state.collapsedGroups.delete(group.name);
-        else state.collapsedGroups.add(group.name);
+        if (det.open) state.collapsedGroups.delete(group.key);
+        else state.collapsedGroups.add(group.key);
         saveCollapsedGroups(state.collapsedGroups);
       });
 
@@ -2134,7 +2151,9 @@
 
       const nameEl = document.createElement("span");
       nameEl.className = "session-group-name";
-      nameEl.textContent = group.name;
+      nameEl.textContent = names.get(group.name).size > 1 ? group.key : group.name;
+      nameEl.title = group.key;
+      if (names.get(group.name).size > 1) nameEl.classList.add("full-path");
 
       left.append(buildFolderIcon(), nameEl);
 
@@ -2156,6 +2175,23 @@
       countEl.textContent = String(group.items.length);
       rightWrap.appendChild(countEl);
 
+      const latest = group.items.reduce((a, b) => sessionTimestamp(a) >= sessionTimestamp(b) ? a : b);
+      if (latest.cwd) {
+        const add = document.createElement("button");
+        add.type = "button";
+        add.className = "folder-new";
+        add.textContent = "+";
+        add.title = "New chat in " + latest.cwd + " with " + latest.harness;
+        add.setAttribute("aria-label", add.title);
+        add.addEventListener("click", event => {
+          event.preventDefault();
+          event.stopPropagation();
+          createChat({
+            cwd: latest.cwd, harness: latest.harness, ...turnSelection(latest), title: "",
+          }, add, false);
+        });
+        rightWrap.appendChild(add);
+      }
       sum.append(left, rightWrap);
       det.appendChild(sum);
 
@@ -2434,10 +2470,27 @@
     el.chatModelSelect.hidden = false;
   }
 
+  function showModelSettings(open) {
+    el.chatModelLabel.setAttribute("aria-expanded", String(open));
+    el.codexControls.hidden = !open;
+  }
+  el.chatModelLabel.addEventListener("click", () => showModelSettings(el.codexControls.hidden));
+  el.promptInput.addEventListener("focus", () => showModelSettings(false));
+  el.codexControls.addEventListener("keydown", event => {
+    if (event.key === "Escape") {
+      showModelSettings(false);
+      el.chatModelLabel.focus();
+    }
+  });
+
   function renderCodexControls() {
     const s = state.activeSession;
-    el.codexControls.hidden = s?.harness !== "codex";
-    if (el.codexControls.hidden) return;
+    if (s?.harness !== "codex" || el.codexControls.dataset.session !== s.id) {
+      showModelSettings(false);
+      el.codexControls.dataset.session = s?.id || "";
+      el.codexControls.dataset.warning = "";
+    }
+    if (s?.harness !== "codex") return;
     const h = getHarnessMeta("codex");
     fillModels(el.codexModelGroup, el.codexModelWarning, h, s.model, s.model_label);
     const { model, effort } = turnSelection(s);
@@ -2451,6 +2504,10 @@
       el.codexModelWarning.textContent = "The saved model is unavailable. Choose a model before sending.";
       el.codexModelWarning.hidden = false;
     }
+    if (!el.codexModelWarning.hidden && el.codexControls.dataset.warning !== el.codexModelWarning.textContent) {
+      showModelSettings(true);
+    }
+    el.codexControls.dataset.warning = el.codexModelWarning.textContent;
     renderEffortButtons(el.codexEffortGroup, choices, "compact-seg-btn", effort => {
       if (s === state.activeSession) handleModelOrEffortChange(model, effort);
     });
@@ -4164,7 +4221,9 @@
     };
     pendingCreate = request;
     btn.disabled = true;
-    btn.textContent = "Starting…";
+    const fromFolder = btn.classList.contains("folder-new");
+    el.folderError.hidden = true;
+    btn.textContent = fromFolder ? "…" : "Starting…";
     if (fromDialog) {
       el.newForm.querySelectorAll(".field").forEach(field => field.inert = true);
     }
@@ -4172,6 +4231,10 @@
       if (fromDialog) {
         el.newError.textContent = message;
         el.newError.hidden = false;
+        el.newError.scrollIntoView({ block: "center" });
+      } else if (fromFolder && (el.sidebar.classList.contains("open") || window.innerWidth > 820)) {
+        el.folderError.textContent = message;
+        el.folderError.hidden = false;
       } else {
         setStatus(message, true);
       }
@@ -4193,6 +4256,8 @@
       }
       request.finish();
       if (fromDialog) el.newDialog.close();
+      openDrawer(false);
+      state.filter = el.sessionSearch.value = el.sessionAgent.value = "";
       ensureFolderExpandedForSession(data);
       beginViewTransition(data.id, { session: data });
       if (!state.sessions.some((s) => s.id === data.id)) {
@@ -4248,6 +4313,7 @@
   function renderModelOptions(preferred = "") {
     const h = getHarnessMeta(state.selectedHarness);
     fillModels(el.newModelSelect, el.newModelWarning, h, preferred);
+    if (!el.newModelWarning.hidden) document.getElementById("new-options").open = true;
   }
 
   function renderEffortControls() {
@@ -4343,14 +4409,6 @@
     return recent;
   }
 
-  function workspaceLabel(item) {
-    if (!item) return "";
-    if (item.group && item.name && item.group !== item.name) {
-      return `${item.group} / ${item.name}`;
-    }
-    return item.name || basename(item.path) || item.path;
-  }
-
   function renderSelectedCwd(index) {
     const p = normalizePath(state.selectedCwd);
     el.newCwdInput.value = p;
@@ -4361,11 +4419,11 @@
       return;
     }
     const item = index ? index.get(p) : null;
-    const display = item || { name: basename(p), group: basename(dirname(p)), path: p };
-    el.newCwdSelectedName.textContent = workspaceLabel(display);
+    el.newCwdSelectedName.textContent = item?.name || basename(p);
     el.newCwdSelectedPath.textContent = p;
     el.newCwdSelectedPath.title = p;
     el.newCwdSelected.hidden = false;
+    el.newCwdSelectedPath.scrollLeft = el.newCwdSelectedPath.scrollWidth;
   }
 
   function matchesCwdTokens(item, tokens) {
@@ -4539,6 +4597,8 @@
     cancelCreate();
     el.newError.hidden = true;
     el.newTitleInput.value = "";
+    document.getElementById("new-options").open = false;
+    el.newForm.scrollTop = 0;
     state.cwdFilter = "";
     el.newCwdSearch.value = "";
     state.selectedEffort = "";
@@ -5571,21 +5631,21 @@
         if (vvShrunk) {
           const top = Math.max(0, Math.round(vv.offsetTop));
           const height = Math.max(200, Math.round(vv.height));
-          el.app.style.setProperty("--app-top", `${top}px`);
-          el.app.style.setProperty("--app-height", `${height}px`);
+          document.documentElement.style.setProperty("--app-top", `${top}px`);
+          document.documentElement.style.setProperty("--app-height", `${height}px`);
           el.app.classList.add("viewport-sized");
         } else {
           el.app.classList.remove("viewport-sized");
-          el.app.style.removeProperty("--app-top");
-          el.app.style.removeProperty("--app-height");
+          document.documentElement.style.removeProperty("--app-top");
+          document.documentElement.style.removeProperty("--app-height");
         }
       } else {
         if (window.scrollY !== 0 || window.scrollX !== 0) {
           window.scrollTo(0, 0);
         }
         el.app.classList.remove("viewport-sized");
-        el.app.style.removeProperty("--app-top");
-        el.app.style.removeProperty("--app-height");
+        document.documentElement.style.removeProperty("--app-top");
+        document.documentElement.style.removeProperty("--app-height");
         kbOpen = isTouchMobile && promptFocused;
       }
       el.app.classList.toggle("keyboard-open", kbOpen);
@@ -5620,6 +5680,19 @@
       vpTimers.push(setTimeout(syncViewport, ms));
     };
 
+    // A restored iOS tab may skip resize or report the old keyboard geometry
+    // until the foreground transition finishes.
+    const restoreViewport = () => {
+      if (document.visibilityState !== "visible") return;
+      clearVpTimers();
+      promptFocused = document.activeElement === el.promptInput;
+      syncViewport();
+      scheduleVpSync(100);
+      scheduleVpSync(400);
+    };
+    window.addEventListener("pageshow", restoreViewport);
+    window.addEventListener("focus", restoreViewport);
+    document.addEventListener("visibilitychange", restoreViewport);
     if (window.visualViewport) {
       window.visualViewport.addEventListener("resize", syncViewport);
       window.visualViewport.addEventListener("scroll", syncViewport);
@@ -6466,6 +6539,7 @@
 
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState !== "visible") {
+      persistStoredDraftsNow(state.drafts);
       pauseBackgroundTimers();
       return;
     }
@@ -6508,6 +6582,15 @@
     }
   });
 
+  try {
+    el.sessionSort.value = localStorage.getItem("mbx-session-sort") || "recent";
+    if (!el.sessionSort.value) el.sessionSort.value = "recent";
+  } catch { /* Storage is optional. */ }
+  el.sessionSort.addEventListener("change", () => {
+    try { localStorage.setItem("mbx-session-sort", el.sessionSort.value); } catch { /* optional */ }
+    renderSessions(true);
+  });
+  el.sessionAgent.addEventListener("change", () => renderSessions(true));
   let sessionSearchTimer = null;
   el.sessionSearch.addEventListener("input", () => {
     state.filter = el.sessionSearch.value;
@@ -6591,7 +6674,7 @@
     if (pendingCreate) return;
     el.newError.hidden = true;
     const cwd = el.newCwdInput.value.trim();
-    if (!cwd) {
+    if (!cwd || (state.cwdFilter.trim() && !state.cwdVisibleItems.some(item => item.path === cwd))) {
       el.newError.textContent = "Choose a workspace folder.";
       el.newError.hidden = false;
       el.newCwdSearch.focus();

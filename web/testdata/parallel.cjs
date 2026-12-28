@@ -60,6 +60,7 @@ async function test(browser) {
   // A Codex turn can reconnect and stop independently of both running agents.
   await choose("third");
   await page.locator("#harness-options button").filter({ hasText: /codex/i }).click();
+  await page.click("#new-options summary");
   assert.equal(await page.inputValue("#new-model-select"), "gpt-6-luna");
   await page.selectOption("#new-model-select", "qa-model");
   await page.click('#effort-options [data-effort="persistent"]');
@@ -75,6 +76,8 @@ async function test(browser) {
   await page.waitForSelector("#btn-stop");
   await page.getByText("work in third", { exact: true }).first().waitFor();
 
+  assert.ok(await page.isHidden("#codex-controls"));
+  await page.click("#chat-model-label");
   assert.equal(await page.inputValue("#codex-model-group"), "qa-model");
   assert.equal(await page.getAttribute('#codex-effort-group [data-effort="ultra"]', "aria-checked"), "true");
   const changed = page.waitForResponse(r => r.request().method() === "PATCH");
@@ -104,6 +107,7 @@ async function test(browser) {
   await page.reload();
   await page.getByText("work in third", { exact: true }).first().waitFor();
   await page.waitForTimeout(300); // resume debounce
+  await page.click("#chat-model-label");
   const codex = remaining.find(s => s.harness === "codex");
   let releaseRefresh;
   const gate = new Promise(resolve => { releaseRefresh = resolve; });

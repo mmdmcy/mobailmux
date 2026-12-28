@@ -4,6 +4,7 @@ const [url, harness, scenario] = process.argv.slice(2);
 
 async function test(browser) {
   const page = await browser.newPage({
+    ...(scenario === "mobile" ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true } : {}),
     serviceWorkers: "block",
     extraHTTPHeaders: { Authorization: "Bearer " + require("node:fs").readFileSync(0, "utf8") },
   });
@@ -11,12 +12,80 @@ async function test(browser) {
   const errors = [];
   page.on("pageerror", err => errors.push(err.message));
   await page.goto(url);
+  if (scenario === "mobile") await page.click("#btn-menu");
   await page.click("#btn-new-session");
   await page.locator(`[data-path$="/${harness}"]`).first().click();
   await page.locator("#harness-options button").filter({ hasText: new RegExp(harness, "i") }).click();
   await page.fill("#new-title-input", harness);
   await page.click('#new-form [type="submit"]');
   await page.waitForSelector("#new-dialog", { state: "hidden" });
+  if (scenario === "mobile") {
+    await page.fill("#prompt-input", "draft");
+    // Simulate restoring an iOS tab with no visualViewport resize event.
+    await page.waitForTimeout(500);
+    await page.evaluate(() => {
+      Object.defineProperty(visualViewport, "height", { value: 430, configurable: true });
+      window.dispatchEvent(new Event("pageshow"));
+    });
+    await page.waitForTimeout(500);
+    const input = await page.locator("#prompt-input").boundingBox();
+    assert.ok(input.y + input.height <= 430, "message field behind keyboard at " + input.y);
+    assert.ok(await page.isHidden("#codex-controls"));
+    await page.evaluate(() => {
+      document.activeElement.blur();
+      delete visualViewport.height;
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await page.waitForFunction(() => document.querySelector(".app-shell").clientHeight > 800);
+    assert.equal(await page.inputValue("#prompt-input"), "draft");
+    await page.click("#chat-model-label");
+    await page.waitForSelector("#codex-controls");
+    await page.click("#chat-model-label");
+    await page.click("#btn-menu");
+    await page.fill("#session-search", "missing");
+    await page.waitForSelector(".session-empty");
+    await page.fill("#session-search", "codex");
+    await page.selectOption("#session-sort", "title");
+    await page.selectOption("#session-agent", "agy");
+    await page.waitForSelector(".session-empty");
+    await page.selectOption("#session-agent", "codex");
+    await page.route("**/api/sessions", route => {
+      if (route.request().method() === "POST") {
+        return route.fulfill({ status: 400, json: { error: "Unavailable" } });
+      }
+      return route.continue();
+    });
+    await page.click(".folder-new");
+    await page.waitForSelector("#folder-error");
+    assert.equal(await page.innerText("#folder-error"), "Unavailable");
+    await page.unroute("**/api/sessions");
+    const created = page.waitForResponse(r => r.url().endsWith("/api/sessions") && r.request().method() === "POST");
+    await page.click(".folder-new");
+    const chat = await (await created).json();
+    assert.ok(chat.cwd.endsWith("/codex"));
+    assert.equal(chat.harness, "codex");
+    await page.waitForFunction(() => document.querySelector("#prompt-input").value === "");
+    await page.click("#btn-menu");
+    const titles = page.locator(".session-group .session-item-title");
+    await titles.nth(1).waitFor();
+    await page.selectOption("#session-sort", "oldest");
+    assert.equal(await titles.first().innerText(), "codex");
+    await page.selectOption("#session-sort", "recent");
+    assert.equal(await titles.last().innerText(), "codex");
+    await page.selectOption("#session-sort", "title");
+    assert.equal(await titles.first().innerText(), "codex");
+    await page.click("#btn-new-session");
+    await page.fill("#new-cwd-search", "codex");
+    await page.evaluate(() => {
+      Object.defineProperty(visualViewport, "height", { value: 430, configurable: true });
+      visualViewport.dispatchEvent(new Event("resize"));
+    });
+    await page.waitForFunction(() => document.querySelector(".app-shell").clientHeight === 430);
+    const start = await page.locator('#new-form [type="submit"]').boundingBox();
+    assert.ok(start.y >= 0 && start.y + start.height <= 430);
+    assert.deepEqual(errors, []);
+    return;
+  }
   // Simulate either Stop overtaking the first send or a correction overtaking Stop.
   let release;
   const pending = new Promise(resolve => { release = resolve; });

@@ -12,7 +12,7 @@
   <link rel="icon" type="image/svg+xml" href="/icon.svg">
   <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
   <link rel="apple-touch-icon" sizes="180x180" href="/icon-180.png">
-  <link rel="stylesheet" href="/style.css?v=41">
+  <link rel="stylesheet" href="/style.css?v=42">
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -25,7 +25,7 @@
           <span class="brand-name">mbx-web</span>
           <span id="sidebar-host-badge" class="host-pill" hidden></span>
         </div>
-        <button id="btn-new-session" class="btn btn-primary btn-sm" type="button">New</button>
+        <button id="btn-new-session" class="btn btn-primary btn-sm" type="button">New chat</button>
       </div>
 
       <div id="sidebar-device-bar" class="sidebar-device-bar" hidden>
@@ -34,7 +34,19 @@
       </div>
 
       <div class="sidebar-search">
-        <input id="session-search" class="input input-sm" type="search" placeholder="Filter conversations" autocomplete="off" aria-label="Filter conversations">
+        <input id="session-search" class="input input-sm" type="search" placeholder="Search chats or folders" autocomplete="off" aria-label="Filter conversations">
+        <div class="session-tools">
+          <select id="session-agent" aria-label="Filter by agent">
+            <option value="">All agents</option>
+            <option value="codex">Codex</option>
+            <option value="agy">Agy</option>
+          </select>
+          <select id="session-sort" aria-label="Sort folders and chats">
+            <option value="recent">Recent first</option>
+            <option value="oldest">Oldest first</option>
+            <option value="title">Name A–Z</option>
+          </select>
+        </div>
         <div id="session-status-filter" class="sidebar-status-filter" role="tablist" aria-label="Filter conversations by status">
           <button type="button" class="status-filter-btn selected" role="tab" aria-selected="true" data-status="all">All</button>
           <button type="button" class="status-filter-btn" role="tab" aria-selected="false" data-status="active">Active <span id="status-active-count" class="status-filter-count" hidden>0</span></button>
@@ -42,6 +54,7 @@
         </div>
       </div>
 
+      <p id="folder-error" class="form-error" role="alert" hidden></p>
       <nav id="session-list" class="session-list" aria-label="Session history"></nav>
 
       <div class="sidebar-footer">
@@ -86,7 +99,7 @@
           <span id="chat-badge" class="harness-pill" hidden></span>
           <span id="chat-terminal-badge" class="terminal-pill" hidden>In terminal</span>
           <select id="chat-model-select" class="subtitle-model-select" aria-label="Model" hidden></select>
-          <span id="chat-model-label" class="subtitle-model-pill" hidden></span>
+          <button type="button" id="chat-model-label" class="subtitle-model-pill" aria-expanded="false" aria-controls="codex-controls" hidden></button>
           <p id="chat-subtitle" class="chat-subtitle"></p>
           <button id="btn-subtitle-subagents" class="subtitle-subagents-btn" type="button" hidden></button>
         </div>
@@ -219,8 +232,8 @@
       </div>
 
       <div class="field">
-        <span class="field-label">Agent harness</span>
-        <div id="harness-options" class="segmented" role="radiogroup" aria-label="Agent harness"></div>
+        <span class="field-label">Agent</span>
+        <div id="harness-options" class="segmented" role="radiogroup" aria-label="Agent"></div>
       </div>
 
       <div class="field">
@@ -234,30 +247,29 @@
             autocomplete="off"
             autocapitalize="none"
             spellcheck="false"
-            placeholder="Search repos or folders (e.g. api, docs)..."
+            placeholder="Search folders"
             role="combobox"
             aria-expanded="true"
             aria-controls="new-cwd-list"
             aria-autocomplete="list"
           >
-          <div id="new-cwd-selected" class="cwd-selected" aria-live="polite" hidden>
-            <span id="new-cwd-selected-name" class="cwd-selected-name"></span>
-            <span id="new-cwd-selected-path" class="cwd-selected-path"></span>
-          </div>
           <div id="new-cwd-list" class="cwd-list" role="listbox" aria-label="Workspace folders"></div>
         </div>
       </div>
 
-      <label class="field" for="new-model-select">
-        <span class="field-label">Model</span>
-        <select id="new-model-select" class="input"></select>
-        <span id="new-model-warning" class="model-warning" role="status" hidden></span>
-      </label>
+      <details id="new-options">
+        <summary>Model and reasoning</summary>
+        <label class="field" for="new-model-select">
+          <span class="field-label">Model</span>
+          <select id="new-model-select" class="input"></select>
+          <span id="new-model-warning" class="model-warning" role="status" hidden></span>
+        </label>
 
-      <div id="new-effort-field" class="field" hidden>
-        <span class="field-label">Reasoning effort</span>
-        <div id="effort-options" class="segmented" role="radiogroup" aria-label="Reasoning effort"></div>
-      </div>
+        <div id="new-effort-field" class="field" hidden>
+          <span class="field-label">Reasoning effort</span>
+          <div id="effort-options" class="segmented" role="radiogroup" aria-label="Reasoning effort"></div>
+        </div>
+      </details>
 
       <label class="field" for="new-title-input">
         <span class="field-label">Title (optional)</span>
@@ -267,6 +279,10 @@
       <p id="new-error" role="alert" class="form-error" hidden></p>
 
       <div class="modal-actions">
+        <span id="new-cwd-selected" aria-live="polite" hidden>
+          <span id="new-cwd-selected-name"></span>
+          <span id="new-cwd-selected-path"></span>
+        </span>
         <button id="btn-cancel-new" class="btn btn-ghost" type="button">Cancel</button>
         <button class="btn btn-primary" type="submit">Start session</button>
       </div>
@@ -330,6 +346,6 @@
     <img id="lightbox-img" src="" alt="Attached preview">
   </div>
 
-  <script src="/app.js?v=41"></script>
+  <script src="/app.js?v=42"></script>
 </body>
 </html>

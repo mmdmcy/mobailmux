@@ -10,6 +10,13 @@ import (
 	"time"
 )
 
+func TestMobileBrowser(t *testing.T) {
+	if os.Getenv("MBX_BROWSER_TEST") != "1" {
+		t.Skip("opt-in Chromium test")
+	}
+	testStopBrowser(t, "codex", "mobile")
+}
+
 func TestStopBrowser(t *testing.T) {
 	if os.Getenv("MBX_BROWSER_TEST") != "1" {
 		t.Skip("opt-in Chromium test")
