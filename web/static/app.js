@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const CLIENT_SHELL_VERSION = "mbx-web-shell-v35";
+  const CLIENT_SHELL_VERSION = "mbx-web-shell-v36";
   const SHELL_RELOAD_GUARD_KEY = "mbx-web-reloaded-for";
   const REOPEN_SESSION_KEY = "mbx-web-reopen-session";
   const COLLAPSED_GROUPS_KEY = "mbx-web-collapsed-groups";
@@ -217,7 +217,7 @@
     statusFilter: loadStatusFilter(),
     prefs: loadPrefs(),
     sessionsRefreshTimer: null,
-    sessionsLoading: false,
+    sessionsController: null,
     scrollPositions: new Map(), // Map<sessionId, { atBottom: boolean, scrollTop: number }>
     collapsedGroups: loadCollapsedGroups(),
     selectedCwd: "",
@@ -840,9 +840,9 @@
     };
   }
 
-  async function fetchAuthInfo() {
+  async function fetchAuthInfo(signal) {
     try {
-      const res = await fetch("/api/auth/info", { credentials: "same-origin" });
+      const res = await fetch("/api/auth/info", { credentials: "same-origin", signal });
       if (res.ok) {
         const info = await res.json();
         state.authInfo = {
@@ -934,14 +934,15 @@
       noteServerShell(res.headers.get("X-MBX-Shell"));
     }
     if (res.status === 401 && path !== "/api/auth/login") {
-      await showAuth();
+      await showAuth("", opts.signal);
       throw new Error("Authentication required");
     }
     return res;
   }
 
-  async function showAuth(msg = "") {
-    await fetchAuthInfo();
+  async function showAuth(msg = "", signal) {
+    await fetchAuthInfo(signal);
+    if (signal?.aborted) throw new Error("Aborted");
     const q = currentAuthQuery();
     if (state.authInfo.oidc && state.authInfo.oidc_auto && !q.local && !q.loggedOut && !q.authError && !msg) {
       window.location.replace(state.authInfo.oidc_start || "/auth/oidc/start");
@@ -3748,12 +3749,17 @@
     }, delayMs);
   }
 
-  async function loadSessions() {
-    if (state.sessionsLoading) return;
-    state.sessionsLoading = true;
+  async function loadSessions(force = false) {
+    if (state.sessionsController) {
+      if (!force) return;
+      state.sessionsController.abort();
+    }
+    const controller = new AbortController();
+    state.sessionsController = controller;
+    const timeout = setTimeout(() => controller.abort(), 15000);
     const seq = ++state.sessionsLoadSeq;
     try {
-      const res = await apiFetch("/api/sessions");
+      const res = await apiFetch("/api/sessions", { signal: controller.signal });
       if (seq !== state.sessionsLoadSeq) return;
       if (!res.ok) {
         setStatus("Could not refresh conversations.", true);
@@ -3769,8 +3775,11 @@
         setStatus(formatFetchError(err, "Could not refresh conversations."), true);
       }
     } finally {
-      state.sessionsLoading = false;
-      scheduleSessionsRefresh();
+      clearTimeout(timeout);
+      if (state.sessionsController === controller) {
+        state.sessionsController = null;
+        scheduleSessionsRefresh();
+      }
     }
   }
 
@@ -3807,6 +3816,7 @@
   }
 
   function beginViewTransition(nextId, opts = {}) {
+    cancelCreate();
     if (state.activeId && el.messagesWrap && state.messages.length > 0) {
       state.scrollPositions.set(state.activeId, {
         atBottom: state.followBottom || isNearBottom(),
@@ -4007,53 +4017,90 @@
     }
   }
 
-  async function createNewChatInSameFolder(triggerBtn) {
-    const cur = state.activeSession;
-    const roots = state.meta.roots || [];
-    const cwd = (cur && cur.cwd) || roots[0] || "";
-    if (!cwd) {
-      openNewDialog();
-      return;
+  let pendingCreate = null;
+
+  function cancelCreate() {
+    if (!pendingCreate) return;
+    pendingCreate.controller.abort();
+    pendingCreate.finish();
+  }
+
+  async function createChat(payload, btn, fromDialog) {
+    if (pendingCreate) return;
+    const controller = new AbortController();
+    const label = btn.textContent;
+    const timer = setTimeout(() => controller.abort(), 12000);
+    const request = {
+      controller,
+      finish() {
+        clearTimeout(timer);
+        btn.disabled = false;
+        btn.textContent = label;
+        if (fromDialog) {
+          el.newForm.querySelectorAll(".field").forEach(field => field.inert = false);
+        }
+        pendingCreate = null;
+      },
+    };
+    pendingCreate = request;
+    btn.disabled = true;
+    btn.textContent = "Starting…";
+    if (fromDialog) {
+      el.newForm.querySelectorAll(".field").forEach(field => field.inert = true);
     }
-    const harness = (cur && (cur.harness === "codex" || cur.harness === "agy")) ? cur.harness : state.selectedHarness;
-    const btn = triggerBtn && typeof triggerBtn === "object" && "disabled" in triggerBtn ? triggerBtn : el.btnNewSameFolder;
-    if (btn) btn.disabled = true;
-    try {
-      const payload = {
-        harness,
-        cwd,
-        model: (cur && cur.model) || "",
-        title: "",
-      };
-      if (harness === "codex" && cur && cur.effort) {
-        payload.effort = cur.effort;
+    const showError = (message) => {
+      if (fromDialog) {
+        el.newError.textContent = message;
+        el.newError.hidden = false;
+      } else {
+        setStatus(message, true);
       }
+    };
+    try {
       const res = await apiFetch("/api/sessions", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
+        signal: controller.signal,
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setStatus(data.error || "Could not start new chat in folder.", true);
-        openNewDialog();
+      const data = await res.json().catch(() => null);
+      if (pendingCreate !== request) return;
+      if (controller.signal.aborted) throw new Error("Timeout");
+      if (!res.ok || !data || typeof data.id !== "string" || !data.id.trim()) {
+        showError(data?.error || "Could not confirm session creation. Check the chat list before retrying.");
         return;
       }
+      request.finish();
+      if (fromDialog) el.newDialog.close();
       ensureFolderExpandedForSession(data);
       beginViewTransition(data.id, { session: data });
       if (!state.sessions.some((s) => s.id === data.id)) {
         state.sessions = [data, ...state.sessions];
       }
       renderSessions(true);
-      loadSessions();
+      loadSessions(true);
       if (window.matchMedia && window.matchMedia("(pointer: fine)").matches) {
         el.promptInput.focus();
       }
-    } catch {
-      setStatus("Could not start new chat in folder.", true);
+    } catch (err) {
+      if (pendingCreate !== request || err?.message === "Authentication required") return;
+      showError(controller.signal.aborted
+        ? "Server took too long. Check the chat list before retrying."
+        : formatFetchError(err, "Could not create session."));
     } finally {
-      if (btn) btn.disabled = false;
+      if (pendingCreate === request) request.finish();
     }
+  }
+
+  function createNewChatInSameFolder(btn) {
+    const cur = state.activeSession;
+    const cwd = cur?.cwd || state.meta.roots?.[0];
+    if (!cwd) return openNewDialog();
+    const harness = cur?.harness || state.selectedHarness;
+    createChat({
+      harness, cwd, model: cur?.model || "", title: "",
+      effort: harness === "codex" ? cur?.effort || "" : "",
+    }, btn, false);
   }
 
   // --- New session dialog ---
@@ -4373,6 +4420,7 @@
   }
 
   function openNewDialog() {
+    cancelCreate();
     el.newError.hidden = true;
     el.newTitleInput.value = "";
     state.cwdFilter = "";
@@ -4419,7 +4467,17 @@
   }
 
   // --- Uploads ---
-  async function uploadImageFile(file) {
+  async function uploadImages(files) {
+    // Keep the entire batch in its original conversation, including files
+    // still waiting for the first upload when the user switches chats.
+    const token = state.viewToken;
+    for (const file of files) {
+      if (token !== state.viewToken) return;
+      await uploadImageFile(file, token);
+    }
+  }
+
+  async function uploadImageFile(file, token) {
     if (!file || !file.type.startsWith("image/")) {
       setStatus("Only image files can be attached.", true);
       return;
@@ -4430,6 +4488,7 @@
     try {
       const res = await apiFetch("/api/upload", { method: "POST", body: form });
       const data = await res.json().catch(() => ({}));
+      if (token !== state.viewToken) return;
       if (!res.ok) {
         setStatus(data.error || "Upload failed.", true);
         return;
@@ -4439,7 +4498,7 @@
       renderAttachments();
       setStatus("");
     } catch {
-      setStatus("Upload failed.", true);
+      if (token === state.viewToken) setStatus("Upload failed.", true);
     }
   }
 
@@ -4615,9 +4674,11 @@
     const prevText = useOverride ? null : el.promptInput.value;
     const prevImages = useOverride ? null : [...state.pendingImages];
 
+    let submittedDraft;
     if (!useOverride) {
       // Keep draft persisted in localStorage until the server confirms the queue request.
       saveCurrentDraft(targetId, true);
+      submittedDraft = state.drafts.get(targetId);
       el.promptInput.value = "";
       autoResizePrompt();
       state.pendingImages = [];
@@ -4625,12 +4686,12 @@
     }
 
     const restoreQueuedDraft = () => {
-      if (useOverride) return;
+      if (useOverride || (state.drafts.has(targetId) && state.drafts.get(targetId) !== submittedDraft)) return;
       if (prevText || (prevImages && prevImages.length > 0)) {
         state.drafts.set(targetId, { text: prevText || "", images: prevImages || [] });
         persistStoredDrafts(state.drafts, true);
       }
-      if (myToken === state.viewToken && state.activeId === targetId && !el.promptInput.value) {
+      if (myToken === state.viewToken && state.activeId === targetId && !el.promptInput.value && !state.pendingImages.length) {
         el.promptInput.value = prevText || "";
         state.pendingImages = prevImages || [];
         autoResizePrompt();
@@ -4661,7 +4722,7 @@
         }
         return;
       }
-      if (!useOverride) {
+      if (!useOverride && state.drafts.get(targetId) === submittedDraft) {
         clearDraft(targetId);
       }
       if (myToken !== state.viewToken) {
@@ -4781,10 +4842,12 @@
     const prevDraftImages = useOverride ? null : [...state.pendingImages];
     let serverConfirmed = false;
 
+    let submittedDraft;
     if (!useOverride) {
       // Keep the draft safely persisted in localStorage until the server confirms receipt
       // (prevents message loss on 401 OIDC redirect or transient mobile disconnect).
       saveCurrentDraft(targetId, true);
+      submittedDraft = state.drafts.get(targetId);
       el.promptInput.value = "";
       autoResizePrompt();
       state.pendingImages = [];
@@ -4903,12 +4966,12 @@
     let wasDetached = false;
 
     const restoreUnsentDraft = () => {
-      if (useOverride) return;
+      if (useOverride || (state.drafts.has(targetId) && state.drafts.get(targetId) !== submittedDraft)) return;
       if (prevDraftText || (prevDraftImages && prevDraftImages.length > 0)) {
         state.drafts.set(targetId, { text: prevDraftText || "", images: prevDraftImages || [] });
         persistStoredDrafts(state.drafts, true);
       }
-      if (isStillCurrent() && !el.promptInput.value) {
+      if (isStillCurrent() && !el.promptInput.value && !state.pendingImages.length) {
         el.promptInput.value = prevDraftText || "";
         state.pendingImages = prevDraftImages || [];
         autoResizePrompt();
@@ -4919,7 +4982,7 @@
     const confirmServerReceipt = () => {
       if (serverConfirmed) return;
       serverConfirmed = true;
-      if (!useOverride) {
+      if (!useOverride && state.drafts.get(targetId) === submittedDraft) {
         clearDraft(targetId);
       }
     };
@@ -5977,7 +6040,7 @@
   document.getElementById("btn-menu").addEventListener("click", () => openDrawer(true));
   el.drawerScrim.addEventListener("click", () => openDrawer(false));
   document.getElementById("btn-new-session").addEventListener("click", () => { openDrawer(false); openNewDialog(); });
-  document.getElementById("btn-refresh").addEventListener("click", loadSessions);
+  document.getElementById("btn-refresh").addEventListener("click", () => loadSessions(true));
   if (el.sidebarDeviceSelect) {
     el.sidebarDeviceSelect.addEventListener("change", () => handleDeviceSwitch(el.sidebarDeviceSelect));
   }
@@ -6266,8 +6329,8 @@
     }
   });
 
-  document.getElementById("btn-close-new").addEventListener("click", () => el.newDialog.close());
-  document.getElementById("btn-cancel-new").addEventListener("click", () => el.newDialog.close());
+  document.getElementById("btn-close-new").addEventListener("click", () => { cancelCreate(); el.newDialog.close(); });
+  document.getElementById("btn-cancel-new").addEventListener("click", () => { cancelCreate(); el.newDialog.close(); });
 
   el.newCwdSearch.addEventListener("input", () => {
     state.cwdFilter = el.newCwdSearch.value;
@@ -6297,10 +6360,10 @@
     }
   });
 
-  let creatingSession = false;
-  el.newForm.addEventListener("submit", async (e) => {
+  el.newDialog.addEventListener("cancel", cancelCreate);
+  el.newForm.addEventListener("submit", (e) => {
     e.preventDefault();
-    if (creatingSession) return;
+    if (pendingCreate) return;
     el.newError.hidden = true;
     const cwd = el.newCwdInput.value.trim();
     if (!cwd) {
@@ -6309,49 +6372,14 @@
       el.newCwdSearch.focus();
       return;
     }
-    const submitBtn = el.newForm.querySelector('button[type="submit"]');
-    creatingSession = true;
-    if (submitBtn) submitBtn.disabled = true;
-    try {
-      const h = getHarnessMeta(state.selectedHarness);
-      const hasEfforts = Boolean(h && Array.isArray(h.efforts) && h.efforts.length > 0);
-      const res = await apiFetch("/api/sessions", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          harness: state.selectedHarness,
-          cwd,
-          model: el.newModelSelect.value || "",
-          effort: hasEfforts ? state.selectedEffort : "",
-          title: el.newTitleInput.value.trim(),
-        }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        el.newError.textContent = data.error || "Failed to create session.";
-        el.newError.hidden = false;
-        return;
-      }
-      el.newDialog.close();
-      ensureFolderExpandedForSession(data);
-      beginViewTransition(data.id, { session: data });
-      if (!state.sessions.some((s) => s.id === data.id)) {
-        state.sessions = [data, ...state.sessions];
-      }
-      renderSessions(true);
-      loadSessions();
-      if (window.matchMedia && window.matchMedia("(pointer: fine)").matches) {
-        el.promptInput.focus();
-      }
-    } catch (err) {
-      if (err && err.message !== "Authentication required") {
-        el.newError.textContent = formatFetchError(err, "Could not create session.");
-        el.newError.hidden = false;
-      }
-    } finally {
-      creatingSession = false;
-      if (submitBtn) submitBtn.disabled = false;
-    }
+    const h = getHarnessMeta(state.selectedHarness);
+    createChat({
+      harness: state.selectedHarness,
+      cwd,
+      model: el.newModelSelect.value || "",
+      effort: h?.efforts?.length ? state.selectedEffort : "",
+      title: el.newTitleInput.value.trim(),
+    }, el.newForm.querySelector('button[type="submit"]'), true);
   });
 
   // Prevent iOS Safari / touch blur of #prompt-input when tapping composer controls,
@@ -6392,23 +6420,24 @@
   });
 
   el.btnAttach.addEventListener("click", () => el.fileInput.click());
-  el.fileInput.addEventListener("change", async () => {
-    for (const file of el.fileInput.files || []) {
-      await uploadImageFile(file);
-    }
+  el.fileInput.addEventListener("change", () => {
+    const files = Array.from(el.fileInput.files || []);
     el.fileInput.value = "";
+    uploadImages(files);
   });
 
-  document.addEventListener("paste", async (e) => {
+  document.addEventListener("paste", (e) => {
     const items = e.clipboardData && e.clipboardData.items;
     if (!items) return;
+    const files = [];
     for (const item of items) {
       if (item.kind === "file" && item.type.startsWith("image/")) {
         e.preventDefault();
         const file = item.getAsFile();
-        if (file) await uploadImageFile(file);
+        if (file) files.push(file);
       }
     }
+    uploadImages(files);
   });
 
   // Drag and drop image support
@@ -6428,15 +6457,13 @@
       e.preventDefault();
     }
   });
-  document.addEventListener("drop", async (e) => {
+  document.addEventListener("drop", (e) => {
     dragDepth = 0;
     el.dropHint.hidden = true;
     const files = e.dataTransfer && e.dataTransfer.files;
     if (!files || files.length === 0) return;
     e.preventDefault();
-    for (const file of files) {
-      if (file.type.startsWith("image/")) await uploadImageFile(file);
-    }
+    uploadImages(Array.from(files).filter((file) => file.type.startsWith("image/")));
   });
 
   el.lightbox.addEventListener("click", () => {

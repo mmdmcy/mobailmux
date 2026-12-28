@@ -90,7 +90,9 @@ Repeated `SIGUSR1` signals while draining are idempotent.
 
 ### Running under systemd (user service)
 
-When running `mbx-web` as a `systemd --user` unit, remember that spawned agent CLIs (`agy`, `codex`) and any build/test tools they invoke run inside the same cgroup. Give the unit generous memory headroom and set `OOMPolicy=continue` so a memory-heavy child process never OOM-kills the `mbx-web` server itself:
+The server, agent CLIs and their builds share one memory budget. When concurrent builds exceed `MemoryHigh`, throttling can stall even `/api/health` and **Start session**. Size both limits for peak concurrent use, leaving room for other services. The example assumes a 16 GiB host with 6 GiB reserved for other workloads. `OOMPolicy=continue` lets surviving processes continue after an out-of-memory kill. It cannot guarantee that the server survives.
+
+Check the live budget with `systemctl --user show mbx-web.service -p MemoryCurrent -p MemoryHigh -p MemoryMax`. On cgroup v2, inspect `memory.pressure` and the change in the `high` counter in `memory.events` under the unit’s cgroup. If the host has room, raise the limits with `systemctl --user set-property` without restarting active turns.
 
 ```ini
 [Unit]
@@ -104,8 +106,8 @@ ExecStart=%h/.local/bin/mbx-web --listen 127.0.0.1:7348
 ExecReload=/bin/kill -USR1 $MAINPID
 Restart=on-failure
 RestartSec=3
-MemoryHigh=4G
-MemoryMax=6G
+MemoryHigh=8G
+MemoryMax=10G
 OOMPolicy=continue
 
 [Install]

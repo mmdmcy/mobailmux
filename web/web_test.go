@@ -988,7 +988,7 @@ func TestIsAgySessionLockedAndPresenceAPI(t *testing.T) {
 func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 	checks := map[string][]string{
 		"static/sw.js": {
-			"mbx-web-shell-v35",
+			"mbx-web-shell-v36",
 			"/auth/",
 			"Response.error()",
 		},
@@ -2854,5 +2854,80 @@ assert.equal(ctx.decideDrawerSwipe({ wasOpen: true, dx: 80, elapsedMs: 200, draw
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("drawer swipe gesture test failed: %v\n%s", err, out)
+	}
+}
+
+func TestConcurrentResumeSharesSession(t *testing.T) {
+	srv, _, _, root, _ := newTestServer(t, "/bin/true", "/bin/true")
+	ids := make(chan string, 16)
+	for range cap(ids) {
+		go func() {
+			s, err := srv.sessions.create("agy", root, "", "", "", " same ")
+			if err != nil {
+				t.Error(err)
+				ids <- ""
+				return
+			}
+			ids <- s.ID
+		}()
+	}
+	first := <-ids
+	for i := 1; i < cap(ids); i++ {
+		if id := <-ids; id != first {
+			t.Errorf("resume returned %s, want %s", id, first)
+		}
+	}
+	if len(srv.sessions.list()) != 1 {
+		t.Error("duplicate managed sessions for one conversation")
+	}
+}
+
+// MBX_BROWSER_TEST=1 go test -run TestParallelBrowserSessions requires
+// playwright-core on Node's module path and its matching Chromium.
+func TestParallelBrowserSessions(t *testing.T) {
+	if os.Getenv("MBX_BROWSER_TEST") != "1" {
+		t.Skip("opt-in Chromium test")
+	}
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	bin := writeScript(t, tmp, "mock-agy", `[ "$1" = models ] && exit 0
+echo '{"event":"init","conversation_id":"test-'$$'"}'
+while [ ! -f "$HOME/release" ]; do sleep 0.1; done
+echo '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","text_delta":"finished in '${PWD##*/}'"}}'
+echo '{"event":"result","result":{"status":"SUCCESS","response":"finished in '${PWD##*/}'"}}' `)
+	srv, ts, token, root, _ := newTestServer(t, bin, "/bin/true")
+	for _, dir := range []string{"first", "second"} {
+		if err := os.Mkdir(filepath.Join(root, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	defer srv.runs.cancelAll()
+	cmd := exec.CommandContext(ctx, "node", "testdata/parallel.cjs", ts.URL)
+	cmd.Stdin = strings.NewReader(token)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("browser: %v\n%s", err, out)
+	}
+	if srv.runs.activeCount() != 2 {
+		t.Fatal("expected both turns to survive browser disconnect")
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "release"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !srv.runs.waitUntilIdle(ctx) {
+		t.Fatal("turns did not finish")
+	}
+	srv.turnWG.Wait()
+	for _, sess := range srv.sessions.list() {
+		msgs, err := srv.sessions.readHistory(sess.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := filepath.Base(sess.Cwd)
+		if len(msgs) != 2 || msgs[0].Text != "work in "+dir || msgs[1].Role != "assistant" || msgs[1].Text != "finished in "+dir {
+			t.Fatalf("unexpected history for %s: %+v", dir, msgs)
+		}
 	}
 }

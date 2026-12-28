@@ -537,6 +537,10 @@ func (s *SessionStore) create(harness, cwd, model, effort, title, externalID str
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Concurrent resumes must share the same per-session run and queue.
+	if existing, ok := s.findByExternalIDLocked(harness, sess.ExternalID); ok {
+		return existing, nil
+	}
 	s.sessions[sess.ID] = sess
 	if err := s.saveLocked(); err != nil {
 		delete(s.sessions, sess.ID)
@@ -572,11 +576,15 @@ func (s *SessionStore) get(id string) (*Session, bool) {
 }
 
 func (s *SessionStore) findByExternalID(harness, externalID string) (*Session, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.findByExternalIDLocked(harness, externalID)
+}
+
+func (s *SessionStore) findByExternalIDLocked(harness, externalID string) (*Session, bool) {
 	if externalID == "" {
 		return nil, false
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
 	for _, sess := range s.sessions {
 		if sess.Harness == harness && sess.ExternalID == externalID {
 			cp := *sess
