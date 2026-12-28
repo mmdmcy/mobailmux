@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const CLIENT_SHELL_VERSION = "mbx-web-shell-v39";
+  const CLIENT_SHELL_VERSION = "mbx-web-shell-v40";
   const SHELL_RELOAD_GUARD_KEY = "mbx-web-reloaded-for";
   const REOPEN_SESSION_KEY = "mbx-web-reopen-session";
   const COLLAPSED_GROUPS_KEY = "mbx-web-collapsed-groups";
@@ -211,7 +211,8 @@
     lastTurnEffort: "",
     modelSwitchHintDismissed: false,
     selectedHarness: "agy",
-    selectedEffort: "medium",
+    selectedEffort: "",
+    newModelEdited: false,
     filter: "",
     statusFilter: loadStatusFilter(),
     prefs: loadPrefs(),
@@ -305,6 +306,7 @@
     btnDismissModelHint: document.getElementById("btn-dismiss-model-hint"),
     attachmentStrip: document.getElementById("attachment-strip"),
     codexControls: document.getElementById("codex-controls"),
+    codexModelWarning: document.getElementById("codex-model-warning"),
     codexModelGroup: document.getElementById("codex-model-group"),
     codexEffortGroup: document.getElementById("codex-effort-group"),
     dropHint: document.getElementById("drop-hint"),
@@ -332,6 +334,7 @@
     newCwdSelectedName: document.getElementById("new-cwd-selected-name"),
     newCwdSelectedPath: document.getElementById("new-cwd-selected-path"),
     newCwdList: document.getElementById("new-cwd-list"),
+    newModelWarning: document.getElementById("new-model-warning"),
     newModelSelect: document.getElementById("new-model-select"),
     newEffortField: document.getElementById("new-effort-field"),
     effortOptions: document.getElementById("effort-options"),
@@ -2191,18 +2194,57 @@
     return raw;
   }
 
-  function formatEffortLabel(harness, rawEffort) {
-    const raw = String(rawEffort || "").trim();
-    if (!raw) return "";
-    const h = getHarnessMeta(harness);
-    const efforts = (h && Array.isArray(h.efforts)) ? h.efforts : [];
-    const lower = raw.toLowerCase();
-    for (const e of efforts) {
-      if (e && String(e.id || "").toLowerCase() === lower) {
-        return e.label || e.id || raw;
-      }
+  function effortChoices(harness, modelId, preferred) {
+    const model = harness?.models?.find(m => m.id === modelId);
+    const efforts = model?.efforts || [];
+    const configured = modelId === harness?.default_model ? harness?.default_effort : "";
+    const selected = [preferred, configured, model?.default_effort].find(
+      id => id && efforts.some(e => e.id === id)
+    ) || efforts[0]?.id || "";
+    return { efforts, selected };
+  }
+
+  // Keep the subtitle, picker and sent arguments in agreement when a saved
+  // effort disappears. Preserve explicit settings if discovery is offline.
+  function turnSelection(session) {
+    if (session?.harness !== "codex") return session?.model ? { model: session.model } : {};
+    const h = getHarnessMeta("codex");
+    const model = session.model || h?.default_model || "";
+    const effort = h?.models?.some(m => m.id === model)
+      ? effortChoices(h, model, session.effort).selected
+      : session.effort || "";
+    return { model, effort };
+  }
+
+  function renderEffortButtons(group, choices, className, onChange) {
+    group.textContent = "";
+    group.hidden = !choices.efforts.length;
+    for (const ef of choices.efforts) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const selected = ef.id === choices.selected;
+      btn.className = className + (selected ? " selected" : "");
+      btn.setAttribute("role", "radio");
+      btn.setAttribute("aria-checked", String(selected));
+      btn.dataset.effort = ef.id;
+      btn.textContent = ef.label || ef.id;
+      btn.addEventListener("click", () => onChange(ef.id));
+      group.appendChild(btn);
     }
-    return raw.charAt(0).toUpperCase() + raw.slice(1);
+  }
+
+  function fillModels(select, warning, harness, preferred, savedLabel = "") {
+    const models = harness?.models || [];
+    const current = preferred || harness?.default_model || "";
+    select.textContent = "";
+    if (current && !models.some(m => m.id === current)) {
+      select.add(new Option(savedLabel || current, current));
+    }
+    for (const model of models) select.add(new Option(model.label || model.id, model.id));
+    if (!select.length) select.add(new Option(harness?.id === "codex" ? "Codex CLI default" : "Default", ""));
+    if (current) select.value = current;
+    warning.textContent = harness?.model_warning || "";
+    warning.hidden = !warning.textContent;
   }
 
   function latestContextTokens(messages, harness) {
@@ -2271,6 +2313,7 @@
       });
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
+        refreshRejectedSelection(errData.error);
         if (myToken === state.viewToken && modelWrites.get(sessionId) === current) {
           setStatus(errData.error || "Could not save model choice.", true);
         }
@@ -2340,8 +2383,11 @@
     }
     if (s.harness === "codex") {
       el.chatModelSelect.hidden = true;
-      const mLabel = formatModelLabel("codex", s.model || "gpt-6-luna", s.model_label);
-      const eLabel = formatEffortLabel("codex", s.effort || "medium");
+      const h = getHarnessMeta("codex");
+      const { model, effort } = turnSelection(s);
+      const mLabel = formatModelLabel("codex", model, s.model_label || (model ? "" : "Codex CLI default"));
+      const { efforts } = effortChoices(h, model, effort);
+      const eLabel = efforts.find(e => e.id === effort)?.label || effort;
       const text = eLabel ? `${mLabel} · ${eLabel}` : mLabel;
       el.chatModelLabel.textContent = text;
       el.chatModelLabel.title = text;
@@ -2387,59 +2433,24 @@
 
   function renderCodexControls() {
     const s = state.activeSession;
+    el.codexControls.hidden = s?.harness !== "codex";
+    if (el.codexControls.hidden) return;
     const h = getHarnessMeta("codex");
-    const models = (h && h.models && h.models.length > 0) ? h.models : [
-      { id: "gpt-6-luna", label: "GPT-6 Luna" },
-      { id: "gpt-6.1-terra", label: "GPT-6.1 Terra" },
-    ];
-    const efforts = (h && h.efforts && h.efforts.length > 0) ? h.efforts : [
-      { id: "medium", label: "Medium" },
-      { id: "high", label: "High" },
-    ];
-    if (!s || s.harness !== "codex") {
-      el.codexControls.hidden = true;
-      return;
+    fillModels(el.codexModelGroup, el.codexModelWarning, h, s.model, s.model_label);
+    const { model, effort } = turnSelection(s);
+    const choices = effortChoices(h, model, effort);
+    if (s.effort && s.effort !== effort) {
+      el.codexModelWarning.textContent = effort
+        ? "The saved effort is unavailable. The next message will use " + effort + "."
+        : "This model no longer offers a reasoning effort. The next message will omit it.";
+      el.codexModelWarning.hidden = false;
+    } else if (model && h?.models?.length && !h.models.some(m => m.id === model)) {
+      el.codexModelWarning.textContent = "The saved model is unavailable. Choose a model before sending.";
+      el.codexModelWarning.hidden = false;
     }
-    const curModel = models.some((m) => m.id === s.model) ? s.model : models[0].id;
-    const curEffort = efforts.some((e) => e.id === s.effort) ? s.effort : efforts[0].id;
-    if (!s.model) s.model = curModel;
-    if (!s.effort) s.effort = curEffort;
-
-    el.codexModelGroup.textContent = "";
-    for (const m of models) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      const isSel = m.id === curModel;
-      btn.className = "compact-seg-btn" + (isSel ? " selected" : "");
-      btn.setAttribute("role", "radio");
-      btn.setAttribute("aria-checked", isSel ? "true" : "false");
-      btn.dataset.model = m.id;
-      btn.textContent = m.label || m.id;
-      btn.addEventListener("click", () => {
-        if (!state.activeSession || state.activeSession.harness !== "codex") return;
-        handleModelOrEffortChange(m.id, state.activeSession.effort || curEffort);
-      });
-      el.codexModelGroup.appendChild(btn);
-    }
-
-    el.codexEffortGroup.textContent = "";
-    for (const ef of efforts) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      const isSel = ef.id === curEffort;
-      btn.className = "compact-seg-btn" + (isSel ? " selected" : "");
-      btn.setAttribute("role", "radio");
-      btn.setAttribute("aria-checked", isSel ? "true" : "false");
-      btn.dataset.effort = ef.id;
-      btn.textContent = ef.label || ef.id;
-      btn.addEventListener("click", () => {
-        if (!state.activeSession || state.activeSession.harness !== "codex") return;
-        handleModelOrEffortChange(state.activeSession.model || curModel, ef.id);
-      });
-      el.codexEffortGroup.appendChild(btn);
-    }
-
-    el.codexControls.hidden = false;
+    renderEffortButtons(el.codexEffortGroup, choices, "compact-seg-btn", effort => {
+      if (s === state.activeSession) handleModelOrEffortChange(model, effort);
+    });
   }
 
   function renderHeader() {
@@ -3764,17 +3775,19 @@
     });
   }
 
+  let metaLoadedAt = 0;
   async function loadMeta() {
     const metaRes = await apiFetch("/api/meta");
     if (metaRes.ok) {
       state.meta = await metaRes.json();
+      metaLoadedAt = Date.now();
       if (state.meta.host) state.host = String(state.meta.host);
       if (state.meta.version) state.version = String(state.meta.version);
       state.devices = Array.isArray(state.meta.devices) ? state.meta.devices : [];
       renderDeviceControls();
       renderVersionInfo();
       const avail = (state.meta.harnesses || []).find((h) => h.available);
-      if (avail) state.selectedHarness = avail.id;
+      if (avail && !getHarnessMeta(state.selectedHarness)?.available) state.selectedHarness = avail.id;
       if (state.activeSession) renderHeader();
       return true;
     }
@@ -4153,6 +4166,7 @@
       if (pendingCreate !== request) return;
       if (controller.signal.aborted) throw new Error("Timeout");
       if (!res.ok || !data || typeof data.id !== "string" || !data.id.trim()) {
+        refreshRejectedSelection(data?.error);
         showError(data?.error || "Could not confirm session creation. Check the chat list before retrying.");
         return;
       }
@@ -4184,8 +4198,7 @@
     if (!cwd) return openNewDialog();
     const harness = cur?.harness || state.selectedHarness;
     createChat({
-      harness, cwd, model: cur?.model || "", title: "",
-      effort: harness === "codex" ? cur?.effort || "" : "",
+      harness, cwd, ...turnSelection(cur), title: "",
     }, btn, false);
   }
 
@@ -4199,7 +4212,10 @@
       btn.disabled = !h.available;
       btn.textContent = h.available ? h.label : `${h.label} (missing)`;
       btn.addEventListener("click", () => {
+        if (state.selectedHarness === h.id) return;
         state.selectedHarness = h.id;
+        state.selectedEffort = "";
+        state.newModelEdited = false;
         renderHarnessControls();
         renderModelOptions();
         renderEffortControls();
@@ -4208,45 +4224,21 @@
     }
   }
 
-  function renderModelOptions() {
-    el.newModelSelect.textContent = "";
+  function renderModelOptions(preferred = "") {
     const h = getHarnessMeta(state.selectedHarness);
-    const models = (h && h.models && h.models.length > 0) ? h.models : [{ id: "", label: "Default" }];
-    for (const m of models) {
-      const opt = document.createElement("option");
-      opt.value = m.id;
-      opt.textContent = m.label || m.id || "Default";
-      el.newModelSelect.appendChild(opt);
-    }
+    fillModels(el.newModelSelect, el.newModelWarning, h, preferred);
   }
 
   function renderEffortControls() {
     const h = getHarnessMeta(state.selectedHarness);
-    const efforts = (h && Array.isArray(h.efforts)) ? h.efforts : [];
-    el.effortOptions.textContent = "";
-    if (efforts.length === 0) {
-      el.newEffortField.hidden = true;
-      return;
-    }
-    if (!efforts.some((ef) => ef.id === state.selectedEffort)) {
-      state.selectedEffort = efforts[0].id;
-    }
-    for (const ef of efforts) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      const isSel = state.selectedEffort === ef.id;
-      btn.className = "seg-btn" + (isSel ? " selected" : "");
-      btn.setAttribute("role", "radio");
-      btn.setAttribute("aria-checked", isSel ? "true" : "false");
-      btn.dataset.effort = ef.id;
-      btn.textContent = ef.label || ef.id;
-      btn.addEventListener("click", () => {
-        state.selectedEffort = ef.id;
-        renderEffortControls();
-      });
-      el.effortOptions.appendChild(btn);
-    }
-    el.newEffortField.hidden = false;
+    const choices = effortChoices(h, el.newModelSelect.value, state.selectedEffort);
+    state.selectedEffort = choices.selected;
+    el.newEffortField.hidden = !choices.efforts.length;
+    renderEffortButtons(el.effortOptions, choices, "seg-btn", effort => {
+      state.selectedEffort = effort;
+      state.newModelEdited = true;
+      renderEffortControls();
+    });
   }
 
   function getWorkspaceGroups() {
@@ -4505,13 +4497,31 @@
     }
   }
 
+  function refreshNewChoices() {
+    const models = getHarnessMeta(state.selectedHarness)?.models || [];
+    const selected = state.newModelEdited && models.find(m => m.id === el.newModelSelect.value);
+    if (!selected) state.selectedEffort = "";
+    renderHarnessControls();
+    renderModelOptions(selected?.id);
+    renderEffortControls();
+  }
+
+  function refreshRejectedSelection(message) {
+    if (!/^(unsupported|invalid) codex (model|reasoning effort)/i.test(message || "")) return;
+    // Keep unsent text in the composer. Never retry a turn on a different model automatically.
+    loadMeta().then(ok => {
+      if (ok && el.newDialog.open && !pendingCreate) refreshNewChoices();
+    }).catch(() => {});
+  }
+
   function openNewDialog() {
     cancelCreate();
     el.newError.hidden = true;
     el.newTitleInput.value = "";
     state.cwdFilter = "";
     el.newCwdSearch.value = "";
-    state.selectedEffort = "medium";
+    state.selectedEffort = "";
+    state.newModelEdited = false;
 
     const populate = () => {
       renderHarnessControls();
@@ -4542,9 +4552,13 @@
 
     populate();
     if (!el.newDialog.open) el.newDialog.showModal();
-    if (!state.meta || !Array.isArray(state.meta.harnesses) || state.meta.harnesses.length === 0) {
-      loadMeta().then((ok) => {
-        if (ok && el.newDialog.open) populate();
+    // Refresh a long-lived tab without blocking New or replacing a chosen folder.
+    const empty = !state.meta.harnesses?.length;
+    if (empty || getHarnessMeta("codex")?.model_warning || Date.now() - metaLoadedAt >= 60000) {
+      loadMeta().then(ok => {
+        if (!ok || !el.newDialog.open || pendingCreate) return;
+        if (empty) return populate();
+        refreshNewChoices();
       }).catch(() => {});
     }
     if (window.matchMedia && window.matchMedia("(pointer: fine)").matches) {
@@ -4790,10 +4804,7 @@
       text,
       image_ids: images.map((i) => i.id),
     };
-    if (state.activeSession.model) payload.model = state.activeSession.model;
-    if (state.activeSession.harness === "codex" && state.activeSession.effort) {
-      payload.effort = state.activeSession.effort;
-    }
+    Object.assign(payload, turnSelection(state.activeSession));
 
     try {
       const res = await apiFetch(`/api/sessions/${encodeURIComponent(targetId)}/queue`, {
@@ -4804,6 +4815,7 @@
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         restoreQueuedDraft();
+        refreshRejectedSelection(data.error);
         if (myToken === state.viewToken) {
           setStatus(data.error || `Could not queue message (${res.status})`, true);
         }
@@ -5079,10 +5091,7 @@
         text,
         image_ids: images.map((i) => i.id),
       };
-      if (activeSess && activeSess.model) sendPayload.model = activeSess.model;
-      if (activeSess && activeSess.harness === "codex" && activeSess.effort) {
-        sendPayload.effort = activeSess.effort;
-      }
+      Object.assign(sendPayload, turnSelection(activeSess));
       const res = await apiFetch(`/api/sessions/${encodeURIComponent(targetId)}/send`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -5105,6 +5114,7 @@
       if (!res.ok) {
         httpFailed = true;
         const errData = await res.json().catch(() => ({}));
+        refreshRejectedSelection(errData.error);
         if (isStillCurrent()) {
           state.messages.pop(); // drop optimistic assistant placeholder
           if (res.status === 409) {
@@ -6210,6 +6220,17 @@
       renderModelSwitchHint();
     });
   }
+  el.newModelSelect.addEventListener("change", () => {
+    state.newModelEdited = true;
+    renderEffortControls();
+  });
+  el.codexModelGroup.addEventListener("change", () => {
+    const s = state.activeSession;
+    if (s?.harness !== "codex") return;
+    const model = el.codexModelGroup.value;
+    const choices = effortChoices(getHarnessMeta("codex"), model, s.effort);
+    handleModelOrEffortChange(model, choices.selected);
+  });
   if (el.chatModelSelect) {
     el.chatModelSelect.addEventListener("change", () => {
       if (!state.activeSession || state.activeSession.harness !== "agy") return;
@@ -6466,12 +6487,11 @@
       el.newCwdSearch.focus();
       return;
     }
-    const h = getHarnessMeta(state.selectedHarness);
     createChat({
       harness: state.selectedHarness,
       cwd,
       model: el.newModelSelect.value || "",
-      effort: h?.efforts?.length ? state.selectedEffort : "",
+      effort: state.selectedEffort,
       title: el.newTitleInput.value.trim(),
     }, el.newForm.querySelector('button[type="submit"]'), true);
   });

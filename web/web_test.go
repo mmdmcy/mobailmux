@@ -440,7 +440,7 @@ fi
 func TestMockCodexResumeOmitsCDFlag(t *testing.T) {
 	binDir := t.TempDir()
 	argsLog := filepath.Join(binDir, "codex.args")
-	mockCodex := writeScript(t, binDir, "mock-codex", `
+	mockCodex := writeScript(t, binDir, "mock-codex", mockCatalog+`
 printf 'CALL:' >> "`+argsLog+`"
 printf ' %s' "$@" >> "`+argsLog+`"
 printf '\n' >> "`+argsLog+`"
@@ -988,7 +988,7 @@ func TestIsAgySessionLockedAndPresenceAPI(t *testing.T) {
 func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 	checks := map[string][]string{
 		"static/sw.js": {
-			"mbx-web-shell-v39",
+			"mbx-web-shell-v40",
 			"/auth/",
 			"Response.error()",
 		},
@@ -1053,8 +1053,8 @@ func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 			"wakeLock",
 			"renderCodexControls",
 			"renderEffortControls",
-			"gpt-6-luna",
-			"gpt-6.1-terra",
+			"codex-model-group",
+			"codex-effort-group",
 			"loadEarlierMessages",
 			"btn-load-earlier",
 			"formatFetchError",
@@ -1136,7 +1136,7 @@ func TestHealthAndAPIIncludeShellVersionHeader(t *testing.T) {
 func TestCodexModelEffortValidationAndCLIArgs(t *testing.T) {
 	binDir := t.TempDir()
 	argsLog := filepath.Join(binDir, "codex.args")
-	mockCodex := writeScript(t, binDir, "mock-codex", `
+	mockCodex := writeScript(t, binDir, "mock-codex", mockCatalog+`
 printf 'CALL:' >> "`+argsLog+`"
 printf ' %s' "$@" >> "`+argsLog+`"
 printf '\n' >> "`+argsLog+`"
@@ -1169,7 +1169,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":2}}'
 			codexMeta = &metaPayload.Harnesses[i]
 		}
 	}
-	if codexMeta == nil || len(codexMeta.Models) != 2 || codexMeta.Models[0].ID != "gpt-6-luna" || codexMeta.Models[1].ID != "gpt-6.1-terra" {
+	if codexMeta == nil || len(codexMeta.Models) != 4 || codexMeta.Models[0].ID != "gpt-6-luna" || codexMeta.Models[1].ID != "gpt-6.1-terra" {
 		t.Fatalf("unexpected codex models in /api/meta: %+v", codexMeta)
 	}
 	if len(codexMeta.Efforts) != 2 || codexMeta.Efforts[0].ID != "medium" || codexMeta.Efforts[1].ID != "high" {
@@ -2895,7 +2895,7 @@ echo '{"event":"init","conversation_id":"test-'$$'"}'
 while [ ! -f "$HOME/release" ]; do sleep 0.1; done
 echo '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","text_delta":"finished in '${PWD##*/}'"}}'
 echo '{"event":"result","result":{"status":"SUCCESS","response":"finished in '${PWD##*/}'"}}' `)
-	codex := writeScript(t, tmp, "mock-codex", `echo '{"type":"thread.started","thread_id":"019afbad-1234-7777-8888-0123456789ab"}'
+	codex := writeScript(t, tmp, "mock-codex", mockCatalog+`echo '{"type":"thread.started","thread_id":"019afbad-1234-7777-8888-0123456789ab"}'
 exec sleep 90`)
 	srv, ts, token, root, _ := newTestServer(t, bin, codex)
 	srv.agentScopes = os.Getenv("MBX_SCOPE_TEST") == "1"

@@ -810,11 +810,11 @@ func buildCodexArgsWithLastMessage(req RunRequest, lastMsgPath string) []string 
 		args = append(args, "--output-last-message", lastMsgPath)
 	}
 	model := strings.TrimSpace(req.Model)
-	if isValidCodexModel(model) {
+	if safeModelRe.MatchString(model) {
 		args = append(args, "--model", model)
 	}
 	effort := strings.TrimSpace(req.Effort)
-	if isValidCodexEffort(effort) {
+	if safeIDRe.MatchString(effort) {
 		args = append(args, "-c", "model_reasoning_effort="+effort)
 	}
 	for _, img := range req.ImagePaths {

@@ -23,61 +23,23 @@ var (
 	safeModelRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$`)
 )
 
-const (
-	defaultCodexModel  = "gpt-6-luna"
-	defaultCodexEffort = "medium"
-)
-
 type modelOption struct {
-	ID    string `json:"id"`
-	Label string `json:"label"`
+	ID            string        `json:"id"`
+	Label         string        `json:"label"`
+	Efforts       []modelOption `json:"efforts,omitempty"`
+	DefaultEffort string        `json:"default_effort,omitempty"`
 }
 
-var (
-	codexModels = []modelOption{
-		{ID: "gpt-6-luna", Label: "GPT-6 Luna"},
-		{ID: "gpt-6.1-terra", Label: "GPT-6.1 Terra"},
-	}
-	codexEfforts = []modelOption{
-		{ID: "medium", Label: "Medium"},
-		{ID: "high", Label: "High"},
-	}
-)
-
-func isValidCodexModel(model string) bool {
-	for _, opt := range codexModels {
-		if opt.ID == model {
-			return true
-		}
-	}
-	return false
-}
-
-func isValidCodexEffort(effort string) bool {
-	for _, opt := range codexEfforts {
-		if opt.ID == effort {
-			return true
-		}
-	}
-	return false
-}
-
-func validateModelAndEffort(harness, model, effort string, applyDefaults bool) (string, string, error) {
+func validateModelAndEffort(harness, model, effort string) (string, string, error) {
 	model = strings.TrimSpace(model)
 	effort = strings.TrimSpace(effort)
 	switch harness {
 	case "codex":
-		if model == "" && applyDefaults {
-			model = defaultCodexModel
+		if model != "" && !safeModelRe.MatchString(model) {
+			return "", "", errors.New("invalid codex model")
 		}
-		if model != "" && !isValidCodexModel(model) {
-			return "", "", errors.New("unsupported codex model")
-		}
-		if effort == "" && applyDefaults {
-			effort = defaultCodexEffort
-		}
-		if effort != "" && !isValidCodexEffort(effort) {
-			return "", "", errors.New("unsupported codex reasoning effort")
+		if effort != "" && !safeIDRe.MatchString(effort) {
+			return "", "", errors.New("invalid codex reasoning effort")
 		}
 		return model, effort, nil
 	case "agy":
@@ -527,7 +489,7 @@ func (s *SessionStore) create(harness, cwd, model, effort, title, externalID str
 	if harness == "codex" && externalID != "" && !codexUUID.MatchString(externalID) {
 		return nil, errors.New("use a codex thread UUID to resume")
 	}
-	validModel, validEffort, err := validateModelAndEffort(harness, model, effort, true)
+	validModel, validEffort, err := validateModelAndEffort(harness, model, effort)
 	if err != nil {
 		return nil, err
 	}

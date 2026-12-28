@@ -60,6 +60,13 @@ async function test(browser) {
   // A Codex turn can reconnect and stop independently of both running agents.
   await choose("third");
   await page.locator("#harness-options button").filter({ hasText: /codex/i }).click();
+  assert.equal(await page.inputValue("#new-model-select"), "gpt-6-luna");
+  await page.selectOption("#new-model-select", "qa-model");
+  await page.click('#effort-options [data-effort="persistent"]');
+  await page.selectOption("#new-model-select", "qa-no-effort");
+  assert.ok(await page.isHidden("#new-effort-field"));
+  await page.selectOption("#new-model-select", "qa-model");
+  await page.click('#effort-options [data-effort="ultra"]');
   await send("third");
   const turns = n => page.waitForFunction(async count =>
     (await (await fetch("/api/health")).json()).active_turns === count, n);
@@ -68,6 +75,13 @@ async function test(browser) {
   await page.waitForSelector("#btn-stop");
   await page.getByText("work in third", { exact: true }).first().waitFor();
 
+  assert.equal(await page.inputValue("#codex-model-group"), "qa-model");
+  assert.equal(await page.getAttribute('#codex-effort-group [data-effort="ultra"]', "aria-checked"), "true");
+  const changed = page.waitForResponse(r => r.request().method() === "PATCH");
+  await page.selectOption("#codex-model-group", "gpt-6-luna");
+  const savedChoice = await (await changed).json();
+  assert.equal(savedChoice.effort, "medium");
+  assert.equal(await page.locator('#codex-effort-group [data-effort="ultra"]').count(), 0);
   let writes = 0;
   let completed = 0;
   await page.route("**/api/sessions/*", async route => {
@@ -113,6 +127,15 @@ async function test(browser) {
   await page.click('[data-effort="medium"]');
   for (let i = 0; i < 50 && completed < 4; i++) await page.waitForTimeout(100);
   assert.equal(completed, 4);
+  // An old tab may have stale choices. Refresh the picker without resending text.
+  await page.route("**/api/sessions/" + codex.id + "/send", route =>
+    route.fulfill({ status: 400, json: { error: "unsupported codex reasoning effort for this model" } }));
+  const refreshed = page.waitForResponse(r => r.url().endsWith("/api/meta"));
+  await page.fill("#prompt-input", "preserve this draft");
+  await page.click("#btn-send");
+  await refreshed;
+  await page.waitForFunction(() => document.querySelector("#prompt-input").value === "preserve this draft");
+  await turns(2);
   assert.deepEqual(errors, []);
 }
 

@@ -1555,14 +1555,37 @@ body {
 
 .codex-controls {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   min-width: 0;
 }
 
+#codex-model-group {
+  flex: 1 1 155px;
+  min-width: 0;
+  max-width: 100%;
+  text-overflow: ellipsis;
+  min-height: 34px;
+}
+
+.model-warning {
+  order: 1;
+  flex-basis: 100%;
+  color: var(--accent-amber);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+#effort-options,
+.compact-seg {
+  flex-wrap: wrap;
+}
+
 .compact-seg {
   display: inline-flex;
+  max-width: 100%;
   align-items: center;
   background: var(--bg-rail);
   border: 1px solid var(--border-hair);
@@ -1573,6 +1596,7 @@ body {
 }
 
 .compact-seg-btn {
+  flex-grow: 1;
   border: none;
   background: transparent;
   color: var(--ink-muted);
@@ -2541,7 +2565,6 @@ a:focus-visible {
 
   .codex-controls {
     gap: 6px;
-    flex-wrap: wrap;
   }
 
   .compact-seg-btn {

@@ -28,14 +28,18 @@ const reloadFlushGrace = 350 * time.Millisecond
 var staticFS embed.FS
 
 type harnessInfo struct {
-	ID        string        `json:"id"`
-	Label     string        `json:"label"`
-	Available bool          `json:"available"`
-	Models    []modelOption `json:"models"`
-	Efforts   []modelOption `json:"efforts,omitempty"`
+	DefaultModel  string        `json:"default_model,omitempty"`
+	DefaultEffort string        `json:"default_effort,omitempty"`
+	ModelWarning  string        `json:"model_warning,omitempty"`
+	ID            string        `json:"id"`
+	Label         string        `json:"label"`
+	Available     bool          `json:"available"`
+	Models        []modelOption `json:"models"`
+	Efforts       []modelOption `json:"efforts,omitempty"`
 }
 
 type server struct {
+	catalog            codexCatalog
 	agentScopes        bool
 	auth               *TokenAuth
 	oidc               *OIDCManager
@@ -700,7 +704,6 @@ func (s *server) discoverAgyModels(ctx context.Context, bin string) []modelOptio
 
 func (s *server) handleMeta(w http.ResponseWriter, r *http.Request) {
 	_, hasAgy := s.resolveBinary(s.agyBin)
-	_, hasCodex := s.resolveBinary(s.codexBin)
 
 	agyModels := []modelOption{{ID: "", Label: "Default"}}
 	if hasAgy {
@@ -710,7 +713,7 @@ func (s *server) handleMeta(w http.ResponseWriter, r *http.Request) {
 	}
 	harnesses := []harnessInfo{
 		{ID: "agy", Label: "agy", Available: hasAgy, Models: agyModels},
-		{ID: "codex", Label: "codex", Available: hasCodex, Models: codexModels, Efforts: codexEfforts},
+		s.codexInfo(r.Context()),
 	}
 	dirs, workspaceGroups := s.sessions.discoverWorkspaces()
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -814,7 +817,7 @@ func (s *server) cachedAgyModels() []modelOption {
 func (s *server) formatModelLabel(harness, rawModel string) string {
 	switch harness {
 	case "codex":
-		return normalizeModelLabel(rawModel, codexModels)
+		return normalizeModelLabel(rawModel, s.catalog.cached().Models)
 	case "agy":
 		return normalizeModelLabel(rawModel, s.cachedAgyModels())
 	default:
@@ -850,7 +853,12 @@ func (s *server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	sess, err := s.sessions.create(req.Harness, req.Cwd, req.Model, req.Effort, req.Title, req.ExternalID)
+	model, effort, err := s.validateSelection(r.Context(), req.Harness, req.Model, req.Effort)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	sess, err := s.sessions.create(req.Harness, req.Cwd, model, effort, req.Title, req.ExternalID)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -883,22 +891,31 @@ func (s *server) handleUpdateSession(w http.ResponseWriter, r *http.Request) {
 		nextModel = strings.TrimSpace(*req.Model)
 	}
 	nextEffort := sess.Effort
+	if nextModel != sess.Model {
+		nextEffort = ""
+	}
 	if req.Effort != nil {
 		nextEffort = strings.TrimSpace(*req.Effort)
 	}
-	validModel, validEffort, err := validateModelAndEffort(sess.Harness, nextModel, nextEffort, sess.Harness == "codex")
+	validModel, validEffort, err := s.validateSelection(r.Context(), sess.Harness, nextModel, nextEffort)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	// A partial update was validated against a particular pair. Do not mix
+	// it with a concurrent model change from another browser.
+	conflict := false
 	updated, err := s.sessions.update(sess.ID, func(cur *Session) {
-		if req.Model != nil {
-			cur.Model = validModel
+		if (req.Model == nil || req.Effort == nil) && (cur.Model != sess.Model || cur.Effort != sess.Effort) {
+			conflict = true
+			return
 		}
-		if req.Effort != nil {
-			cur.Effort = validEffort
-		}
+		cur.Model, cur.Effort = validModel, validEffort
 	})
+	if conflict {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "Model choice changed elsewhere. Refresh and retry."})
+		return
+	}
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to update session"})
 		return
@@ -1239,7 +1256,7 @@ type preparedTurn struct {
 	imageRefs  []ImageRef
 }
 
-func (s *server) prepareTurn(r *http.Request, sessionID, rawText string, imageIDs []string, reqModel, reqEffort string) (*preparedTurn, int, string) {
+func (s *server) prepareTurn(r *http.Request, sessionID, rawText string, imageIDs []string, reqModel string, reqEffort *string) (*preparedTurn, int, string) {
 	prompt := strings.TrimSpace(rawText)
 	if prompt == "" && len(imageIDs) == 0 {
 		return nil, http.StatusBadRequest, "message cannot be empty"
@@ -1261,10 +1278,13 @@ func (s *server) prepareTurn(r *http.Request, sessionID, rawText string, imageID
 		model = strings.TrimSpace(reqModel)
 	}
 	effort := sess.Effort
-	if strings.TrimSpace(reqEffort) != "" {
-		effort = strings.TrimSpace(reqEffort)
+	if model != sess.Model {
+		effort = ""
 	}
-	model, effort, err = validateModelAndEffort(sess.Harness, model, effort, sess.Harness == "codex")
+	if reqEffort != nil {
+		effort = strings.TrimSpace(*reqEffort)
+	}
+	model, effort, err = s.validateSelection(r.Context(), sess.Harness, model, effort)
 	if err != nil {
 		return nil, http.StatusBadRequest, err.Error()
 	}
@@ -1312,12 +1332,8 @@ func (s *server) persistTurnStart(sess *Session, prompt, model, effort string, i
 		if title != "" {
 			if updated, err := s.sessions.update(sess.ID, func(cur *Session) {
 				cur.Title = title
-				if model != "" {
-					cur.Model = model
-				}
-				if effort != "" {
-					cur.Effort = effort
-				}
+				cur.Model = model
+				cur.Effort = effort
 			}); err == nil {
 				sess = updated
 			}
@@ -1520,15 +1536,8 @@ func (s *server) startQueuedTurn(runCtx context.Context, cancelRun context.Cance
 		s.runs.finish(sessionID, run)
 		return
 	}
-	model := sess.Model
-	if strings.TrimSpace(item.Model) != "" {
-		model = strings.TrimSpace(item.Model)
-	}
-	effort := sess.Effort
-	if strings.TrimSpace(item.Effort) != "" {
-		effort = strings.TrimSpace(item.Effort)
-	}
-	validModel, validEffort, err := validateModelAndEffort(sess.Harness, model, effort, sess.Harness == "codex")
+	// The queue holds the exact pair validated at submission, including empty defaults.
+	validModel, validEffort, err := validateModelAndEffort(sess.Harness, item.Model, item.Effort)
 	if err != nil {
 		cancelRun()
 		s.runs.finish(sessionID, run)
@@ -1592,7 +1601,7 @@ func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
 		Text     string   `json:"text"`
 		ImageIDs []string `json:"image_ids"`
 		Model    string   `json:"model"`
-		Effort   string   `json:"effort"`
+		Effort   *string  `json:"effort"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&req); err != nil {
 		log.Printf("handleSend %s: invalid request body: %v", id, err)
@@ -1677,7 +1686,7 @@ func (s *server) handleEnqueueMessage(w http.ResponseWriter, r *http.Request) {
 		Text     string   `json:"text"`
 		ImageIDs []string `json:"image_ids"`
 		Model    string   `json:"model"`
-		Effort   string   `json:"effort"`
+		Effort   *string  `json:"effort"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
