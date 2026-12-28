@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const CLIENT_SHELL_VERSION = "mbx-web-shell-v32";
+  const CLIENT_SHELL_VERSION = "mbx-web-shell-v33";
   const SHELL_RELOAD_GUARD_KEY = "mbx-web-reloaded-for";
   const REOPEN_SESSION_KEY = "mbx-web-reopen-session";
   const COLLAPSED_GROUPS_KEY = "mbx-web-collapsed-groups";
@@ -2287,6 +2287,62 @@
     return `${hh}:${mm}`;
   }
 
+  const SHORT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+  function formatFullDateTime(iso) {
+    if (!iso) return "";
+    const t = Date.parse(iso);
+    if (!Number.isFinite(t)) return "";
+    const d = new Date(t);
+    const yyyy = d.getFullYear();
+    const mo = String(d.getMonth() + 1).padStart(2, "0");
+    const dd = String(d.getDate()).padStart(2, "0");
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    const ss = String(d.getSeconds()).padStart(2, "0");
+    return `${yyyy}-${mo}-${dd} ${hh}:${mm}:${ss}`;
+  }
+
+  function formatMessageTime(iso, nowDate) {
+    if (!iso) return "";
+    const t = Date.parse(iso);
+    if (!Number.isFinite(t)) return "";
+    const d = new Date(t);
+    const now = nowDate instanceof Date ? nowDate : new Date();
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    const hm = `${hh}:${mm}`;
+    const sameDay =
+      d.getFullYear() === now.getFullYear() &&
+      d.getMonth() === now.getMonth() &&
+      d.getDate() === now.getDate();
+    if (sameDay) return hm;
+    const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+    const isYesterday =
+      d.getFullYear() === yesterday.getFullYear() &&
+      d.getMonth() === yesterday.getMonth() &&
+      d.getDate() === yesterday.getDate();
+    if (isYesterday) return `Yesterday ${hm}`;
+    if (d.getFullYear() === now.getFullYear()) {
+      return `${SHORT_MONTHS[d.getMonth()]} ${d.getDate()}, ${hm}`;
+    }
+    const mo = String(d.getMonth() + 1).padStart(2, "0");
+    const dd = String(d.getDate()).padStart(2, "0");
+    return `${d.getFullYear()}-${mo}-${dd} ${hm}`;
+  }
+
+  function buildMessageTimeEl(iso) {
+    const label = formatMessageTime(iso);
+    if (!label) return null;
+    const timeEl = document.createElement("time");
+    timeEl.className = "msg-time";
+    timeEl.setAttribute("datetime", String(iso));
+    const full = formatFullDateTime(iso);
+    if (full) timeEl.title = full;
+    timeEl.textContent = label;
+    return timeEl;
+  }
+
   function isActivityOnlyAssistantMsg(msg, isStreamingLast) {
     if (!msg || msg.role !== "assistant" || isStreamingLast) return false;
     // CRITICAL INVARIANT: Any assistant message with actual reply text is NEVER collapsed!
@@ -2456,6 +2512,10 @@
         bubble.textContent = msg.text;
         wrap.appendChild(bubble);
       }
+      const userTime = buildMessageTimeEl(msg.created_at);
+      if (userTime) {
+        wrap.appendChild(userTime);
+      }
       return wrap;
     }
 
@@ -2464,6 +2524,10 @@
       bubble.className = "msg-bubble";
       bubble.textContent = msg.text;
       wrap.appendChild(bubble);
+      const errTime = buildMessageTimeEl(msg.created_at);
+      if (errTime) {
+        wrap.appendChild(errTime);
+      }
       return wrap;
     }
 
@@ -2560,13 +2624,28 @@
     wrap.appendChild(body);
 
     const usageText = formatUsage(msg.usage);
-    if (!isStreamingLast && (usageText || msg.text)) {
+    const assistantTime = !isStreamingLast ? buildMessageTimeEl(msg.created_at) : null;
+    if (!isStreamingLast && (assistantTime || usageText || msg.text)) {
       const footer = document.createElement("div");
       footer.className = "msg-footer";
-      if (usageText) {
+      if (assistantTime || usageText) {
         const meta = document.createElement("div");
         meta.className = "msg-meta";
-        meta.textContent = usageText;
+        if (assistantTime) {
+          meta.appendChild(assistantTime);
+        }
+        if (assistantTime && usageText) {
+          const sep = document.createElement("span");
+          sep.className = "msg-meta-sep";
+          sep.setAttribute("aria-hidden", "true");
+          sep.textContent = "·";
+          meta.appendChild(sep);
+        }
+        if (usageText) {
+          const usageSpan = document.createElement("span");
+          usageSpan.textContent = usageText;
+          meta.appendChild(usageSpan);
+        }
         footer.appendChild(meta);
       }
       if (msg.text) {
@@ -2628,7 +2707,7 @@
     }
     const u = m.usage;
     const usageSig = u ? `${u.input_tokens || 0}/${u.output_tokens || 0}` : "";
-    return `${m.id || ""}|${m.role || ""}|${m.live ? 1 : 0}|t${txt.length}:${txt.slice(-32)}|k${thk.length}:${thk.slice(-24)}|${toolSig}|${usageSig}`;
+    return `${m.id || ""}|${m.role || ""}|${m.live ? 1 : 0}|c${m.created_at || ""}|t${txt.length}:${txt.slice(-32)}|k${thk.length}:${thk.slice(-24)}|${toolSig}|${usageSig}`;
   }
 
   function computeMessagesRenderKey() {

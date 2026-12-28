@@ -1397,6 +1397,27 @@ body {
 
 .msg-footer .msg-meta {
   margin-top: 0;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.msg-time {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ink-subtle);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+  line-height: 1.3;
+}
+
+.msg-user > .msg-time,
+.msg-error > .msg-time {
+  margin-top: -4px;
+  padding: 0 2px;
+}
+
+.msg-meta-sep {
+  opacity: 0.55;
 }
 
 .msg-copy-btn {

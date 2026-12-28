@@ -988,7 +988,7 @@ func TestIsAgySessionLockedAndPresenceAPI(t *testing.T) {
 func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 	checks := map[string][]string{
 		"static/sw.js": {
-			"mbx-web-shell-v32",
+			"mbx-web-shell-v33",
 			"/auth/",
 			"Response.error()",
 		},
@@ -2706,5 +2706,48 @@ assert.equal(appEl.classList.contains("keyboard-open"), false, "pinch zoom must 
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("composer typing scroll invariants test failed: %v\n%s", err, out)
+	}
+}
+
+func TestMessageTimestampsFormattingAndRendering(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+	script := `
+const assert = require("assert");
+const fs = require("fs");
+const vm = require("vm");
+
+const src = fs.readFileSync("static/app.js", "utf8");
+assert.ok(src.includes("function formatMessageTime("), "formatMessageTime missing");
+assert.ok(src.includes("function buildMessageTimeEl("), "buildMessageTimeEl missing");
+assert.ok(src.includes("c${m.created_at || \"\"}"), "messageFingerprint must track created_at");
+
+// Extract and evaluate pure timestamp formatting helpers.
+const start = src.indexOf("const SHORT_MONTHS =");
+const end = src.indexOf("function buildMessageTimeEl(");
+assert.ok(start > 0 && end > start, "timestamp helper slice not found");
+const ctx = vm.createContext({});
+vm.runInContext(src.slice(start, end), ctx);
+
+const now = new Date(2026, 11, 28, 8, 30, 0); // 2026-12-28 08:30 local
+const sameDay = new Date(2026, 11, 28, 7, 14, 22).toISOString();
+const yest = new Date(2026, 11, 27, 23, 28, 0).toISOString();
+const earlier = new Date(2026, 11, 15, 9, 5, 0).toISOString();
+const prevYear = new Date(2025, 4, 3, 16, 40, 0).toISOString();
+
+assert.equal(ctx.formatMessageTime(sameDay, now), "07:14");
+assert.equal(ctx.formatMessageTime(yest, now), "Yesterday 23:28");
+assert.equal(ctx.formatMessageTime(earlier, now), "Dec 15, 09:05");
+assert.equal(ctx.formatMessageTime(prevYear, now), "2025-05-03 16:40");
+assert.equal(ctx.formatMessageTime("", now), "");
+assert.equal(ctx.formatMessageTime("not-a-date", now), "");
+assert.equal(ctx.formatFullDateTime(sameDay), "2026-12-28 07:14:22");
+`
+	cmd := exec.Command(nodeBin, "-e", script)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("timestamp test failed: %v\n%s", err, out)
 	}
 }
