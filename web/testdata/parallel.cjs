@@ -86,6 +86,33 @@ async function test(browser) {
   const remaining = await page.evaluate(async () => (await (await fetch("/api/sessions")).json()).sessions);
   assert.deepEqual(remaining.filter(s => s.active).map(s => s.harness), ["agy", "agy"]);
   assert.equal(remaining.find(s => s.harness === "codex").effort, "medium");
+  // Hold a refresh until after the next selection has been saved.
+  await page.reload();
+  await page.getByText("work in third", { exact: true }).first().waitFor();
+  await page.waitForTimeout(300); // resume debounce
+  const codex = remaining.find(s => s.harness === "codex");
+  let releaseRefresh;
+  const gate = new Promise(resolve => { releaseRefresh = resolve; });
+  let captured = false;
+  await page.route("**/api/sessions/" + codex.id + "?limit=*", async route => {
+    const data = await (await route.fetch()).json();
+    captured = true;
+    await gate;
+    data.session.title = "refresh applied";
+    await route.fulfill({ json: data });
+  }, { times: 1 });
+  await page.evaluate(() => window.dispatchEvent(new Event("pageshow")));
+  for (let i = 0; i < 50 && !captured; i++) await page.waitForTimeout(100);
+  assert.ok(captured);
+  const saved = page.waitForResponse(r => r.request().method() === "PATCH");
+  await page.click('[data-effort="high"]');
+  await (await saved).finished();
+  releaseRefresh();
+  await page.locator("#chat-title").filter({ hasText: "refresh applied" }).waitFor();
+  assert.equal(await page.getAttribute('[data-effort="high"]', "aria-checked"), "true");
+  await page.click('[data-effort="medium"]');
+  for (let i = 0; i < 50 && completed < 4; i++) await page.waitForTimeout(100);
+  assert.equal(completed, 4);
   assert.deepEqual(errors, []);
 }
 

@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const CLIENT_SHELL_VERSION = "mbx-web-shell-v38";
+  const CLIENT_SHELL_VERSION = "mbx-web-shell-v39";
   const SHELL_RELOAD_GUARD_KEY = "mbx-web-reloaded-for";
   const REOPEN_SESSION_KEY = "mbx-web-reopen-session";
   const COLLAPSED_GROUPS_KEY = "mbx-web-collapsed-groups";
@@ -2239,9 +2239,16 @@
 
   // Serialize writes per conversation so a slow request cannot revert a later choice.
   const modelWrites = new Map();
-  function withPendingSelection(session) {
+  let selectionRevision = 0;
+  function mergeSelection(session, revision) {
     const pending = modelWrites.get(session.id);
-    return pending ? { ...session, ...pending.selection } : session;
+    if (pending) return { ...session, ...pending.selection };
+    // A GET issued before a successful PATCH may arrive after it.
+    if (revision !== selectionRevision && state.activeSession?.id === session.id) {
+      const { model, model_label, effort } = state.activeSession;
+      return { ...session, model, model_label, effort };
+    }
+    return session;
   }
 
   async function persistSessionModelSelection(sessionId, patch) {
@@ -2274,7 +2281,8 @@
       if (updated.id && updated.id !== sessionId) {
         migrateDraft(sessionId, updated.id);
       }
-      if (myToken === state.viewToken && (state.activeId === sessionId || state.activeId === updated.id)) {
+      if (state.activeId === sessionId || state.activeId === updated.id) {
+        selectionRevision++;
         state.activeId = updated.id || state.activeId;
         state.activeSession = {
           ...(state.activeSession || {}),
@@ -3993,6 +4001,7 @@
 
     const ac = new AbortController();
     state.selectAbort = ac;
+    const revision = selectionRevision;
 
     try {
       const res = await apiFetch(
@@ -4020,7 +4029,7 @@
       state.loadingSession = false;
       syncComposerAvailability();
       state.activeId = data.session.id;
-      state.activeSession = withPendingSelection(data.session);
+      state.activeSession = mergeSelection(data.session, revision);
       state.activeSession.active = Boolean(data.active);
       if (!keepScroll) {
         syncModelSwitchBaseline(state.activeSession);
@@ -4632,6 +4641,7 @@
           continue;
         }
         try {
+          const revision = selectionRevision;
           const res = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}?limit=${MESSAGE_PAGE_SIZE}`);
           if (expectedToken !== state.viewToken) return "switched";
           if (!res.ok) {
@@ -4653,7 +4663,7 @@
               migrateDraft(sessionId, data.session.id);
             }
             state.activeId = data.session.id;
-            state.activeSession = withPendingSelection(data.session);
+            state.activeSession = mergeSelection(data.session, revision);
             state.activeSession.active = Boolean(data.active);
             renderHeader();
 
