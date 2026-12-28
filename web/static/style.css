@@ -2461,6 +2461,11 @@ a:focus-visible {
   inset: 0;
   background: rgba(10, 12, 16, 0.6);
   z-index: 25;
+  transition: opacity 0.18s ease-out;
+}
+
+.drawer-scrim.dragging {
+  transition: none !important;
 }
 
 @media (max-width: 820px) {
@@ -2490,6 +2495,10 @@ a:focus-visible {
 
   .sidebar.open {
     transform: translateX(0);
+  }
+
+  .sidebar.dragging {
+    transition: none !important;
   }
 
   .messages-wrap {

@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const CLIENT_SHELL_VERSION = "mbx-web-shell-v34";
+  const CLIENT_SHELL_VERSION = "mbx-web-shell-v35";
   const SHELL_RELOAD_GUARD_KEY = "mbx-web-reloaded-for";
   const REOPEN_SESSION_KEY = "mbx-web-reopen-session";
   const COLLAPSED_GROUPS_KEY = "mbx-web-collapsed-groups";
@@ -629,8 +629,177 @@
   }
 
   function openDrawer(open) {
+    el.sidebar.classList.remove("dragging");
+    el.drawerScrim.classList.remove("dragging");
+    el.sidebar.style.transform = "";
+    el.drawerScrim.style.opacity = "";
     el.sidebar.classList.toggle("open", open);
     el.drawerScrim.hidden = !open;
+  }
+
+  function decideDrawerSwipe({ wasOpen, dx, elapsedMs, drawerWidth }) {
+    const width = Math.max(200, Number(drawerWidth) || 300);
+    const dt = Math.max(1, Number(elapsedMs) || 1);
+    const vx = dx / dt; // px/ms
+    if (!wasOpen) {
+      return dx >= Math.min(72, width * 0.28) || (dx >= 32 && vx >= 0.35);
+    }
+    return !(dx <= -Math.min(64, width * 0.24) || (dx <= -28 && vx <= -0.35));
+  }
+
+  function setupDrawerSwipeGestures() {
+    if (!el.app || !el.sidebar || !el.drawerScrim) return;
+    const MOBILE_MAX_W = 820;
+    const LOCK_DIST = 12;
+    const SLOPE_RATIO = 0.75; // require clearly horizontal swipe (|dy| <= |dx| * 0.75)
+
+    let tracking = false;
+    let decided = false;
+    let dragging = false;
+    let wasOpen = false;
+    let startX = 0;
+    let startY = 0;
+    let lastX = 0;
+    let startAt = 0;
+    let drawerWidth = 300;
+    let startTarget = null;
+
+    const isBlockingOverlayOpen = () =>
+      Boolean(
+        (el.authDialog && el.authDialog.open) ||
+        (el.newDialog && el.newDialog.open) ||
+        (el.settingsDialog && el.settingsDialog.open) ||
+        (el.lightbox && !el.lightbox.hidden)
+      );
+
+    const hasHorizontalScrollRoom = (node, dx) => {
+      let cur = node;
+      while (cur && cur !== el.app && cur !== document.body) {
+        if (cur.scrollWidth && cur.clientWidth && cur.scrollWidth > cur.clientWidth + 2) {
+          if (dx > 0 && cur.scrollLeft > 1) return true;
+          if (dx < 0 && cur.scrollLeft < cur.scrollWidth - cur.clientWidth - 1) return true;
+        }
+        cur = cur.parentElement;
+      }
+      return false;
+    };
+
+    const resetDragStyles = () => {
+      el.sidebar.classList.remove("dragging");
+      el.drawerScrim.classList.remove("dragging");
+      el.sidebar.style.transform = "";
+      el.drawerScrim.style.opacity = "";
+    };
+
+    const cancelGesture = () => {
+      if (!tracking && !dragging) return;
+      const shouldStayOpen = wasOpen;
+      tracking = false;
+      decided = false;
+      if (dragging) {
+        dragging = false;
+        resetDragStyles();
+        openDrawer(shouldStayOpen);
+      }
+      startTarget = null;
+    };
+
+    el.app.addEventListener("touchstart", (e) => {
+      if (window.innerWidth > MOBILE_MAX_W) return;
+      if (!e.touches || e.touches.length !== 1) {
+        cancelGesture();
+        return;
+      }
+      if (isBlockingOverlayOpen()) return;
+      const target = e.target;
+      if (target && target.closest && target.closest("input, textarea, select, [contenteditable='true']")) {
+        return;
+      }
+      wasOpen = el.sidebar.classList.contains("open");
+      if (!wasOpen && target && target.closest && target.closest(".composer-bar")) {
+        return;
+      }
+      const touch = e.touches[0];
+      tracking = true;
+      decided = false;
+      dragging = false;
+      startX = touch.clientX;
+      startY = touch.clientY;
+      lastX = startX;
+      startAt = Date.now();
+      drawerWidth = Math.max(200, el.sidebar.offsetWidth || Math.min(300, Math.round(window.innerWidth * 0.84)));
+      startTarget = target;
+    }, { passive: true });
+
+    el.app.addEventListener("touchmove", (e) => {
+      if (!tracking) return;
+      if (!e.touches || e.touches.length !== 1) {
+        cancelGesture();
+        return;
+      }
+      const touch = e.touches[0];
+      const dx = touch.clientX - startX;
+      const dy = touch.clientY - startY;
+      lastX = touch.clientX;
+
+      if (!decided) {
+        if (Math.hypot(dx, dy) < LOCK_DIST) return;
+        decided = true;
+        // Abort if gesture is predominantly vertical or moving in the wrong direction.
+        if (Math.abs(dy) > Math.abs(dx) * SLOPE_RATIO) {
+          tracking = false;
+          return;
+        }
+        if ((!wasOpen && dx <= 0) || (wasOpen && dx >= 0)) {
+          tracking = false;
+          return;
+        }
+        if (!wasOpen && hasHorizontalScrollRoom(startTarget, dx)) {
+          tracking = false;
+          return;
+        }
+        dragging = true;
+        el.sidebar.classList.add("dragging");
+        el.drawerScrim.classList.add("dragging");
+        el.drawerScrim.hidden = false;
+      }
+
+      if (!dragging) return;
+      if (e.cancelable) e.preventDefault();
+      let offset;
+      let progress;
+      if (!wasOpen) {
+        const clamped = Math.max(0, Math.min(drawerWidth, dx));
+        offset = -drawerWidth + clamped;
+        progress = clamped / drawerWidth;
+      } else {
+        const clamped = Math.min(0, Math.max(-drawerWidth, dx));
+        offset = clamped;
+        progress = 1 + clamped / drawerWidth;
+      }
+      el.sidebar.style.transform = `translateX(${Math.round(offset)}px)`;
+      el.drawerScrim.style.opacity = String(Math.max(0, Math.min(1, progress)));
+    }, { passive: false });
+
+    el.app.addEventListener("touchend", () => {
+      if (!tracking) return;
+      const dx = lastX - startX;
+      const elapsedMs = Date.now() - startAt;
+      const wasDragging = dragging;
+      tracking = false;
+      decided = false;
+      dragging = false;
+      startTarget = null;
+      if (!wasDragging) return;
+      const nextOpen = decideDrawerSwipe({ wasOpen, dx, elapsedMs, drawerWidth });
+      resetDragStyles();
+      openDrawer(nextOpen);
+      if (nextOpen && !wasOpen && el.promptInput && document.activeElement === el.promptInput) {
+        el.promptInput.blur();
+      }
+    }, { passive: true });
+
+    el.app.addEventListener("touchcancel", cancelGesture, { passive: true });
   }
 
   function formatFetchError(err, fallback) {
@@ -4289,7 +4458,9 @@
         fn();
       }
     };
+    let deadline = Date.now() + 180000;
     state.recoveryTriggerNow = () => {
+      deadline = Date.now() + 180000;
       if (wakeWait) {
         const fn = wakeWait;
         wakeWait = null;
@@ -4313,7 +4484,6 @@
     });
 
     updateLiveRun({ reconnecting: true });
-    const deadline = Date.now() + 180000;
     let consecutiveFailures = 0;
 
     try {
@@ -4321,6 +4491,8 @@
         if (expectedToken !== state.viewToken) return "switched";
         if (document.hidden) {
           await waitMs(5000);
+          // Do not consume the recovery deadline while the phone/tab is asleep.
+          deadline = Date.now() + 180000;
           continue;
         }
         try {
@@ -5957,32 +6129,53 @@
       renderMessages(true);
       const id = state.activeId;
       const myToken = state.viewToken;
-      apiFetch(`/api/sessions/${encodeURIComponent(id)}?limit=1&lite=1`)
-        .then((r) => (r.ok ? r.json() : null))
-        .then((data) => {
-          if (!data || myToken !== state.viewToken || state.activeId !== id) return;
-          if (!data.active && state.streamAbort && state.streamSessionId === id) {
-            // Stream stalled while backgrounded and turn already completed on server.
-            detachStream();
-            selectSession(id, true);
-          } else if (data.active && data.active_run) {
-            // Detect half-open iOS TCP SSE socket (server pings every 10s; >15s silence means dead stream).
-            if (state.lastStreamActivityAt > 0 && Date.now() - state.lastStreamActivityAt > 15000 && state.streamSessionId === id) {
-              detachStream();
-              selectSession(id, true);
-              return;
-            }
-            const ar = data.active_run;
-            updateLiveRun({
-              startedAtMs: Date.now() - Math.max(0, Number(ar.elapsed_sec || 0)) * 1000,
-              phase: ar.phase || "starting",
-              currentTool: ar.current_tool || "",
-            });
-            if (Array.isArray(data.subagents)) setSubagents(data.subagents);
-            if (Array.isArray(data.queued_messages)) setQueuedMessages(data.queued_messages);
+      // If the tab/phone slept longer than 20s without SSE activity, the TCP
+      // socket is dead/half-open on iOS — detach immediately and sync state.
+      if (state.lastStreamActivityAt > 0 && Date.now() - state.lastStreamActivityAt > 20000 && state.streamSessionId === id) {
+        detachStream();
+        selectSession(id, true);
+      } else {
+        const probeStreamOnResume = (attempt = 0) => {
+          if (myToken !== state.viewToken || state.activeId !== id || !state.streamAbort || document.visibilityState !== "visible") {
+            return;
           }
-        })
-        .catch(() => {});
+          apiFetch(`/api/sessions/${encodeURIComponent(id)}?limit=1&lite=1`)
+            .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+            .then((data) => {
+              if (!data || myToken !== state.viewToken || state.activeId !== id) return;
+              if (!data.active && state.streamAbort && state.streamSessionId === id) {
+                // Stream stalled while backgrounded and turn already completed on server.
+                detachStream();
+                selectSession(id, true);
+              } else if (data.active && data.active_run) {
+                // Detect half-open iOS TCP SSE socket (server pings every 10s; >15s silence means dead stream).
+                if (state.lastStreamActivityAt > 0 && Date.now() - state.lastStreamActivityAt > 15000 && state.streamSessionId === id) {
+                  detachStream();
+                  selectSession(id, true);
+                  return;
+                }
+                const ar = data.active_run;
+                updateLiveRun({
+                  startedAtMs: Date.now() - Math.max(0, Number(ar.elapsed_sec || 0)) * 1000,
+                  phase: ar.phase || "starting",
+                  currentTool: ar.current_tool || "",
+                });
+                if (Array.isArray(data.subagents)) setSubagents(data.subagents);
+                if (Array.isArray(data.queued_messages)) setQueuedMessages(data.queued_messages);
+              }
+            })
+            .catch(() => {
+              // iOS Wi-Fi / Tailscale often needs 1-3s after wake before sockets come up.
+              if (attempt < 3 && myToken === state.viewToken && state.activeId === id && state.streamAbort && document.visibilityState === "visible") {
+                setTimeout(() => probeStreamOnResume(attempt + 1), 1500);
+              } else if (myToken === state.viewToken && state.activeId === id && state.streamAbort && state.streamSessionId === id) {
+                detachStream();
+                selectSession(id, true);
+              }
+            });
+        };
+        probeStreamOnResume(0);
+      }
     }
     if (voice.callActive) {
       acquireWakeLock();
@@ -6325,6 +6518,7 @@
   applyDisplayPrefs();
   registerSW();
   setupViewportHandling();
+  setupDrawerSwipeGestures();
   updateVoiceAvailability();
   renderCallLangButtons();
   startContextTimer();

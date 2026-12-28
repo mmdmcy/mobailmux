@@ -988,7 +988,7 @@ func TestIsAgySessionLockedAndPresenceAPI(t *testing.T) {
 func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 	checks := map[string][]string{
 		"static/sw.js": {
-			"mbx-web-shell-v34",
+			"mbx-web-shell-v35",
 			"/auth/",
 			"Response.error()",
 		},
@@ -2814,5 +2814,45 @@ func TestApplyAgyFinishTime(t *testing.T) {
 	applyAgyFinishTime(&histWin, finish, false)
 	if !histWin.Messages[0].CreatedAt.Equal(base) {
 		t.Fatalf("historical window modified unexpectedly: %v", histWin.Messages[0].CreatedAt)
+	}
+}
+
+func TestDrawerSwipeGestureDecisionsAndWakeRecovery(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+	script := `
+const assert = require("assert");
+const fs = require("fs");
+const vm = require("vm");
+
+const src = fs.readFileSync("static/app.js", "utf8");
+assert.ok(src.includes("function setupDrawerSwipeGestures("), "setupDrawerSwipeGestures missing");
+assert.ok(src.includes("setupDrawerSwipeGestures();"), "setupDrawerSwipeGestures must be wired at init");
+assert.ok(src.includes("probeStreamOnResume"), "wake resume retry helper missing");
+
+const start = src.indexOf("function decideDrawerSwipe(");
+const end = src.indexOf("function setupDrawerSwipeGestures(");
+assert.ok(start > 0 && end > start, "decideDrawerSwipe slice not found");
+const ctx = vm.createContext({});
+vm.runInContext(src.slice(start, end), ctx);
+
+// Opening (left -> right): short drag cancels, >72px opens, quick flick >=32px opens.
+assert.equal(ctx.decideDrawerSwipe({ wasOpen: false, dx: 20, elapsedMs: 200, drawerWidth: 300 }), false);
+assert.equal(ctx.decideDrawerSwipe({ wasOpen: false, dx: 85, elapsedMs: 300, drawerWidth: 300 }), true);
+assert.equal(ctx.decideDrawerSwipe({ wasOpen: false, dx: 40, elapsedMs: 80, drawerWidth: 300 }), true);
+assert.equal(ctx.decideDrawerSwipe({ wasOpen: false, dx: -90, elapsedMs: 200, drawerWidth: 300 }), false);
+
+// Closing (right -> left): short drag stays open, >64px closes, quick flick <=-28px closes.
+assert.equal(ctx.decideDrawerSwipe({ wasOpen: true, dx: -20, elapsedMs: 200, drawerWidth: 300 }), true);
+assert.equal(ctx.decideDrawerSwipe({ wasOpen: true, dx: -80, elapsedMs: 300, drawerWidth: 300 }), false);
+assert.equal(ctx.decideDrawerSwipe({ wasOpen: true, dx: -36, elapsedMs: 80, drawerWidth: 300 }), false);
+assert.equal(ctx.decideDrawerSwipe({ wasOpen: true, dx: 80, elapsedMs: 200, drawerWidth: 300 }), true);
+`
+	cmd := exec.Command(nodeBin, "-e", script)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("drawer swipe gesture test failed: %v\n%s", err, out)
 	}
 }
