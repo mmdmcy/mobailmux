@@ -32,12 +32,22 @@ async function test(browser) {
     assert.ok(input.y + input.height <= 430, "message field behind keyboard at " + input.y);
     assert.ok(await page.isHidden("#codex-controls"));
     await page.evaluate(() => {
-      document.activeElement.blur();
-      delete visualViewport.height;
+      Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
+      document.dispatchEvent(new Event("visibilitychange"));
+      delete document.visibilityState;
+      // WebKit can keep reporting the old keyboard height after unlock.
+      visualViewport.dispatchEvent(new Event("resize"));
       document.dispatchEvent(new Event("visibilitychange"));
     });
     await page.waitForFunction(() => document.querySelector(".app-shell").clientHeight > 800);
     assert.equal(await page.inputValue("#prompt-input"), "draft");
+    await page.focus("#prompt-input");
+    await page.waitForFunction(() => document.querySelector(".app-shell").clientHeight === 430);
+    await page.evaluate(() => {
+      delete visualViewport.height;
+      document.activeElement.blur();
+      visualViewport.dispatchEvent(new Event("resize"));
+    });
     await page.click("#chat-model-label");
     await page.waitForSelector("#codex-controls");
     await page.click("#chat-model-label");
@@ -83,6 +93,30 @@ async function test(browser) {
     await page.waitForFunction(() => document.querySelector(".app-shell").clientHeight === 430);
     const start = await page.locator('#new-form [type="submit"]').boundingBox();
     assert.ok(start.y >= 0 && start.y + start.height <= 430);
+    await page.click("#btn-cancel-new");
+    await page.evaluate(() => { delete visualViewport.height; visualViewport.dispatchEvent(new Event("resize")); });
+    // Drop the reply stream after the real server accepts the turn.
+    await page.evaluate(() => {
+      const fetch = window.fetch.bind(window);
+      window.fetch = async (...args) => {
+        const response = await fetch(...args);
+        return response.url.endsWith("/send") ? new Response("") : response;
+      };
+    });
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    await page.route("**/api/sessions/" + chat.id + "?limit=*", async route => {
+      await gate;
+      await route.continue();
+    });
+    await page.fill("#prompt-input", "Keep working");
+    await page.click("#btn-send");
+    const status = page.locator("#status-line.running");
+    await status.filter({ hasText: "Reconnecting" }).waitFor();
+    release();
+    await status.filter({ hasNotText: "Reconnecting" }).waitFor();
+    assert.ok(await page.isVisible("#btn-stop"));
+    assert.equal(await page.locator(".live-run-indicator").count(), 0);
     assert.deepEqual(errors, []);
     return;
   }

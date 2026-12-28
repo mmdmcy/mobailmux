@@ -977,29 +977,6 @@ body {
   font-style: italic;
 }
 
-.live-run-indicator {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  margin-top: 6px;
-  padding: 4px 10px;
-  border-radius: 999px;
-  background: rgba(217, 155, 67, 0.12);
-  border: 1px solid rgba(217, 155, 67, 0.34);
-  color: #f3d29b;
-  font-size: 12px;
-  font-weight: 550;
-  font-variant-numeric: tabular-nums;
-  max-width: 100%;
-}
-
-.live-run-indicator[data-phase="streaming"] {
-  background: rgba(114, 179, 155, 0.14);
-  border-color: rgba(114, 179, 155, 0.4);
-  color: #b9e5d4;
-}
-
-.live-dot,
 .status-dot {
   width: 7px;
   height: 7px;
@@ -1010,17 +987,9 @@ body {
   animation: live-pulse 1.35s ease-in-out infinite;
 }
 
-.live-run-indicator[data-phase="streaming"] .live-dot,
 .status-line.running[data-phase="streaming"] .status-dot {
   background: var(--badge-codex);
   animation-name: live-pulse-teal;
-}
-
-.live-run-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
 }
 
 @keyframes live-pulse {
@@ -3687,7 +3656,6 @@ a:focus-visible {
     transition: none;
   }
   .stream-cursor,
-  .live-dot,
   .status-dot,
   .subagents-dot,
   .subagent-status-dot,

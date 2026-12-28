@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const CLIENT_SHELL_VERSION = "mbx-web-shell-v42";
+  const CLIENT_SHELL_VERSION = "mbx-web-shell-v43";
   const SHELL_RELOAD_GUARD_KEY = "mbx-web-reloaded-for";
   const REOPEN_SESSION_KEY = "mbx-web-reopen-session";
   const COLLAPSED_GROUPS_KEY = "mbx-web-collapsed-groups";
@@ -632,12 +632,6 @@
     if (Date.now() >= state.statusErrorUntil) {
       setStatus(label, false, phase);
     }
-    const indicators = el.messages.querySelectorAll(".live-run-indicator");
-    indicators.forEach((ind) => {
-      ind.dataset.phase = phase;
-      const lbl = ind.querySelector(".live-run-label");
-      if (lbl) lbl.textContent = label;
-    });
   }
 
   function startLiveRun(opts = {}) {
@@ -2914,17 +2908,6 @@
         const target = body.lastElementChild && body.lastElementChild.tagName === "P" ? body.lastElementChild : body;
         target.appendChild(cur);
       }
-      const liveInd = document.createElement("div");
-      liveInd.className = "live-run-indicator";
-      liveInd.dataset.phase = (state.liveRun && state.liveRun.phase) || "starting";
-      const dot = document.createElement("span");
-      dot.className = "live-dot";
-      dot.setAttribute("aria-hidden", "true");
-      const lbl = document.createElement("span");
-      lbl.className = "live-run-label";
-      lbl.textContent = state.liveRun ? formatLiveRunLabel(state.liveRun) : "Working…";
-      liveInd.append(dot, lbl);
-      body.appendChild(liveInd);
     } else if (msg.stop_reason === "cancelled") {
       const note = document.createElement("p");
       note.className = "msg-empty-done";
@@ -4043,7 +4026,7 @@
     return myToken;
   }
 
-  function buildMessagesWithActiveRun(data, reconnecting = false) {
+  function buildMessagesWithActiveRun(data) {
     const serverMsgs = Array.isArray(data.messages) ? data.messages.slice() : [];
     if (data.active) {
       const ar = data.active_run || null;
@@ -4064,7 +4047,6 @@
         startedAtMs,
         phase: (ar && ar.phase) || "starting",
         currentTool: (ar && ar.current_tool) || "",
-        reconnecting,
       });
     } else {
       stopLiveRun();
@@ -4130,7 +4112,7 @@
 
       setQueuedMessages(data.queued_messages || []);
       if (data.active) {
-        state.messages = buildMessagesWithActiveRun(data, false);
+        state.messages = buildMessagesWithActiveRun(data);
         setStreaming(true);
       } else {
         stopLiveRun();
@@ -4740,6 +4722,7 @@
           const res = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}?limit=${MESSAGE_PAGE_SIZE}`);
           if (expectedToken !== state.viewToken) return "switched";
           if (!res.ok) {
+            updateLiveRun({ reconnecting: true });
             consecutiveFailures++;
             if (consecutiveFailures > 10) {
               stopLiveRun();
@@ -4795,7 +4778,7 @@
               return "done";
             }
 
-            state.messages = buildMessagesWithActiveRun(data, true);
+            state.messages = buildMessagesWithActiveRun(data);
             setStreaming(true);
             renderMessages(true);
             scrollToBottom(false);
@@ -4806,6 +4789,7 @@
             stopLiveRun();
             return "error";
           }
+          updateLiveRun({ reconnecting: true });
           consecutiveFailures++;
           if (consecutiveFailures > 10) {
             stopLiveRun();
@@ -5602,6 +5586,7 @@
   // --- Viewport & mobile keyboard handling ---
   function setupViewportHandling() {
     let promptFocused = false;
+    let dismissedKeyboard = false;
     let wasKeyboardOpen = false;
     let rafId = 0;
     const vv0 = window.visualViewport;
@@ -5615,7 +5600,7 @@
       const isTouchMobile = window.innerWidth <= 820 && hasCoarsePointer;
       const isPinchZoomed = Boolean(vv && typeof vv.scale === "number" && vv.scale > 1.05);
       let kbOpen = false;
-      const vvShrunk = Boolean(vv && vv.height > 0 && !isPinchZoomed && window.innerHeight - vv.height > 110);
+      const vvShrunk = Boolean(!dismissedKeyboard && vv && vv.height > 0 && !isPinchZoomed && window.innerHeight - vv.height > 110);
       if (vv && vv.height > 0) {
         kbOpen = vvShrunk || (isTouchMobile && promptFocused);
         // Safari and WKWebView can scroll the layout viewport when focusing or typing
@@ -5692,7 +5677,27 @@
     };
     window.addEventListener("pageshow", restoreViewport);
     window.addEventListener("focus", restoreViewport);
-    document.addEventListener("visibilitychange", restoreViewport);
+    // iOS may dismiss the keyboard while backgrounded without changing
+    // visualViewport.height. Ignore that stale height until an editor refocuses.
+    const dismissKeyboard = () => {
+      if (!window.matchMedia("(pointer: coarse)").matches) return;
+      dismissedKeyboard = true;
+      const editor = document.activeElement;
+      if (editor?.matches("input, textarea, [contenteditable]")) editor.blur();
+      promptFocused = false;
+      clearVpTimers();
+    };
+    document.addEventListener("focusin", event => {
+      if (event.target.matches("input, textarea, [contenteditable]")) {
+        dismissedKeyboard = false;
+        syncViewport();
+      }
+    });
+    window.addEventListener("pagehide", dismissKeyboard);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") dismissKeyboard();
+      else restoreViewport();
+    });
     if (window.visualViewport) {
       window.visualViewport.addEventListener("resize", syncViewport);
       window.visualViewport.addEventListener("scroll", syncViewport);
