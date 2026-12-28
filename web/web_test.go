@@ -988,18 +988,19 @@ func TestIsAgySessionLockedAndPresenceAPI(t *testing.T) {
 func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 	checks := map[string][]string{
 		"static/sw.js": {
-			"mbx-web-shell-v33",
+			"mbx-web-shell-v34",
 			"/auth/",
 			"Response.error()",
 		},
 		"static/style.css": {
 			"--app-top",
 			"--app-height",
+			".app-shell.viewport-sized",
 			"overscroll-behavior: none;",
 			"keyboard-open",
 			".app-shell.keyboard-open .chat-header",
 			".app-shell.keyboard-open .terminal-notice",
-			"max(8px, calc(env(safe-area-inset-bottom) - 18px))",
+			"max(6px, calc(env(safe-area-inset-bottom) - 22px))",
 			".live-run-indicator",
 			".live-dot",
 			".status-dot",
@@ -2504,12 +2505,19 @@ Object.defineProperties(messagesWrap, {
 let windowScrollY = 0;
 let windowScrollX = 0;
 let windowScrollToCalls = 0;
+const vvListeners = new Map();
 const visualViewport = {
   width: viewportWidth,
   height: viewportHeight,
   offsetTop: 0,
   scale: 1,
-  addEventListener() {},
+  addEventListener(type, fn) {
+    if (!vvListeners.has(type)) vvListeners.set(type, []);
+    vvListeners.get(type).push(fn);
+  },
+  dispatchEvent(ev) {
+    for (const fn of vvListeners.get(ev.type) || []) fn(ev);
+  },
 };
 
 const document = {
@@ -2695,11 +2703,26 @@ promptInput.dispatchEvent({ type: "focusin" });
 assert.equal(windowScrollY, 0, "focusin on desktop must reset stray document scrollY");
 assert.ok(windowScrollToCalls >= 1);
 assert.equal(appEl.classList.contains("keyboard-open"), false);
+assert.equal(appEl.classList.contains("viewport-sized"), false, "idle viewport must rely on CSS inset:0 without pinning --app-height");
 
 visualViewport.scale = 1.5;
 visualViewport.height = 500;
 promptInput.dispatchEvent({ type: "focusin" });
 assert.equal(appEl.classList.contains("keyboard-open"), false, "pinch zoom must not toggle keyboard-open");
+assert.equal(appEl.classList.contains("viewport-sized"), false, "pinch zoom must not pin viewport-sized height");
+
+// 7. Software keyboard shrinking visualViewport activates viewport-sized and clears cleanly on dismiss.
+visualViewport.scale = 1;
+visualViewport.height = 460;
+promptInput.dispatchEvent({ type: "focusin" });
+assert.equal(appEl.classList.contains("keyboard-open"), true, "keyboard shrink must toggle keyboard-open");
+assert.equal(appEl.classList.contains("viewport-sized"), true, "keyboard shrink must activate viewport-sized");
+
+visualViewport.height = 800;
+visualViewport.dispatchEvent({ type: "resize" });
+promptInput.dispatchEvent({ type: "focusout" });
+flushEventsAndFrames();
+assert.equal(appEl.classList.contains("viewport-sized"), false, "dismissing keyboard must release viewport-sized back to inset:0");
 `
 
 	cmd := exec.Command(nodeBin, "-e", harness)
@@ -2723,6 +2746,7 @@ const src = fs.readFileSync("static/app.js", "utf8");
 assert.ok(src.includes("function formatMessageTime("), "formatMessageTime missing");
 assert.ok(src.includes("function buildMessageTimeEl("), "buildMessageTimeEl missing");
 assert.ok(src.includes("c${m.created_at || \"\"}"), "messageFingerprint must track created_at");
+assert.ok(src.includes("assistantMsg.created_at = new Date().toISOString()"), "SSE done must stamp assistant completion time");
 
 // Extract and evaluate pure timestamp formatting helpers.
 const start = src.indexOf("const SHORT_MONTHS =");
@@ -2749,5 +2773,46 @@ assert.equal(ctx.formatFullDateTime(sameDay), "2026-12-28 07:14:22");
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("timestamp test failed: %v\n%s", err, out)
+	}
+}
+
+func TestApplyAgyFinishTime(t *testing.T) {
+	base := time.Date(2026, 12, 28, 7, 29, 27, 0, time.UTC)
+	finish := base.Add(5 * time.Second)
+	win := messageWindow{
+		Total: 2,
+		End:   2,
+		Messages: []Message{
+			{Role: "user", Text: "hi", CreatedAt: base.Add(-10 * time.Second)},
+			{Role: "assistant", Text: "done", CreatedAt: base},
+		},
+	}
+	// Active run must not overwrite timestamp.
+	applyAgyFinishTime(&win, finish, true)
+	if !win.Messages[1].CreatedAt.Equal(base) {
+		t.Fatalf("active run unexpectedly modified timestamp: %v", win.Messages[1].CreatedAt)
+	}
+	// Idle run updates last assistant message to finish time.
+	applyAgyFinishTime(&win, finish, false)
+	if !win.Messages[1].CreatedAt.Equal(finish) {
+		t.Fatalf("expected finish time %v, got %v", finish, win.Messages[1].CreatedAt)
+	}
+	// Unrelated much-later metadata touch (>15m) must not overwrite an older reply.
+	later := finish.Add(30 * time.Minute)
+	applyAgyFinishTime(&win, later, false)
+	if !win.Messages[1].CreatedAt.Equal(finish) {
+		t.Fatalf("stale >15m timestamp should not overwrite reply time: got %v", win.Messages[1].CreatedAt)
+	}
+	// Non-tail historical window must not be modified.
+	histWin := messageWindow{
+		Total: 10,
+		End:   5,
+		Messages: []Message{
+			{Role: "assistant", Text: "older", CreatedAt: base},
+		},
+	}
+	applyAgyFinishTime(&histWin, finish, false)
+	if !histWin.Messages[0].CreatedAt.Equal(base) {
+		t.Fatalf("historical window modified unexpectedly: %v", histWin.Messages[0].CreatedAt)
 	}
 }

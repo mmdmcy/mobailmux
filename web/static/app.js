@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const CLIENT_SHELL_VERSION = "mbx-web-shell-v33";
+  const CLIENT_SHELL_VERSION = "mbx-web-shell-v34";
   const SHELL_RELOAD_GUARD_KEY = "mbx-web-reloaded-for";
   const REOPEN_SESSION_KEY = "mbx-web-reopen-session";
   const COLLAPSED_GROUPS_KEY = "mbx-web-collapsed-groups";
@@ -4942,6 +4942,7 @@
             break;
           case "done":
             sawDone = true;
+            assistantMsg.created_at = new Date().toISOString();
             if (ev.cancelled) {
               sawCancelled = true;
             }
@@ -5114,22 +5115,36 @@
       const isTouchMobile = window.innerWidth <= 820 && hasCoarsePointer;
       const isPinchZoomed = Boolean(vv && typeof vv.scale === "number" && vv.scale > 1.05);
       let kbOpen = false;
+      const vvShrunk = Boolean(vv && vv.height > 0 && !isPinchZoomed && window.innerHeight - vv.height > 110);
       if (vv && vv.height > 0) {
-        kbOpen = (!isPinchZoomed && window.innerHeight - vv.height > 110) || (isTouchMobile && promptFocused);
+        kbOpen = vvShrunk || (isTouchMobile && promptFocused);
         // Safari and WKWebView can scroll the layout viewport when focusing or typing
         // in a bottom textarea; reset document scroll when not pinch-zoomed.
         if (!isPinchZoomed && (window.scrollY !== 0 || window.scrollX !== 0)) {
           window.scrollTo(0, 0);
         }
-        const top = Math.max(0, Math.round(vv.offsetTop));
-        const height = Math.max(200, Math.round(vv.height));
-        el.app.style.setProperty("--app-top", `${top}px`);
-        el.app.style.setProperty("--app-height", `${height}px`);
+        // Only pin explicit visualViewport height while a virtual keyboard shrinks
+        // the viewport. When idle (especially in iOS standalone PWAs with
+        // viewport-fit=cover), visualViewport.height can under-report the full
+        // screen height by the status-bar inset and leave dead empty space below
+        // the composer; letting CSS `inset: 0` size `.app-shell` avoids that gap.
+        if (vvShrunk) {
+          const top = Math.max(0, Math.round(vv.offsetTop));
+          const height = Math.max(200, Math.round(vv.height));
+          el.app.style.setProperty("--app-top", `${top}px`);
+          el.app.style.setProperty("--app-height", `${height}px`);
+          el.app.classList.add("viewport-sized");
+        } else {
+          el.app.classList.remove("viewport-sized");
+          el.app.style.removeProperty("--app-top");
+          el.app.style.removeProperty("--app-height");
+        }
       } else {
         if (window.scrollY !== 0 || window.scrollX !== 0) {
           window.scrollTo(0, 0);
         }
-        el.app.style.setProperty("--app-top", "0px");
+        el.app.classList.remove("viewport-sized");
+        el.app.style.removeProperty("--app-top");
         el.app.style.removeProperty("--app-height");
         kbOpen = isTouchMobile && promptFocused;
       }

@@ -84,7 +84,7 @@ kill -USR1 $(pgrep -x mbx-web)
 
 When `SIGUSR1` arrives, `mbx-web` sets `reload_pending` to `true` on `GET /api/health` and waits until no active turns or queued follow-up messages remain.
 After reaching idle, it waits a 350 ms grace window so open SSE clients receive the final `done` event; if another turn starts during that window, it waits until idle again.
-It then closes the HTTP listener, waits for turn persistence to finish, and calls `syscall.Exec` on the binary path captured at startup (from `os.Executable()` with any trailing ` (deleted)` removed, falling back to `os.Args[0]` via `exec.LookPath`), preserving the PID.
+It then closes the HTTP listener, waits for turn persistence to finish, and calls `syscall.Exec` on the binary path captured at startup (preferring `os.Args[0]` without dereferencing symlinks so symlinked launchers pick up upgraded binaries, falling back to `os.Executable()` with any trailing ` (deleted)` removed), preserving the PID.
 Sending `SIGINT` or `SIGTERM` aborts a pending reload and shuts down immediately without re-executing.
 Repeated `SIGUSR1` signals while draining are idempotent.
 

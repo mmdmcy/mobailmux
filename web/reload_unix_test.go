@@ -427,6 +427,68 @@ func TestGracefulReloadWhileIdle(t *testing.T) {
 	}
 }
 
+func TestGracefulReloadFollowsUpdatedSymlink(t *testing.T) {
+	dir := t.TempDir()
+	optV1 := filepath.Join(dir, "opt", "v1", "mbx-web")
+	optV2 := filepath.Join(dir, "opt", "v2", "mbx-web")
+	binLink := filepath.Join(dir, "bin", "mbx-web")
+	for _, p := range []string{filepath.Dir(optV1), filepath.Dir(optV2), filepath.Dir(binLink)} {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	built := buildTempMBXWeb(t)
+	data, err := os.ReadFile(built)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(optV1, data, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(optV2, data, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(optV1, binLink); err != nil {
+		t.Fatal(err)
+	}
+	v1Inode := fileInode(t, optV1)
+	v2Inode := fileInode(t, optV2)
+	if v1Inode == v2Inode {
+		t.Fatalf("expected distinct inodes for v1 and v2 binaries")
+	}
+
+	fakeAgy := writeScript(t, dir, "fake-agy-symlink", `exit 0`)
+	cmd, logs, baseURL, _, _ := startMBXWebSubprocess(t, binLink, fakeAgy)
+	pid := cmd.Process.Pid
+
+	// Simulate tool update replacing the launcher symlink with a new binary (or symlink to v2).
+	tmpLink := binLink + ".new"
+	if err := os.Symlink(optV2, tmpLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmpLink, binLink); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := syscall.Kill(pid, syscall.SIGUSR1); err != nil {
+		t.Fatalf("kill SIGUSR1: %v", err)
+	}
+
+	waitForCondition(t, 5*time.Second, "symlink re-exec log and second startup", func() bool {
+		s := logs.String()
+		return strings.Contains(s, fmt.Sprintf("re-executing %s in place (pid=%d)", binLink, pid)) &&
+			strings.Count(s, "mbx-web listening on http://") >= 2
+	})
+	waitForHealth(t, baseURL, 5*time.Second, func(h healthResponse) bool {
+		return h.OK && !h.ReloadPending && h.ActiveTurns == 0
+	})
+	if v2Inode != 0 {
+		if exeIno, ok := procExeInode(pid); ok && exeIno != v2Inode {
+			t.Fatalf("expected /proc/%d/exe inode %d (v2) after symlink reload, got %d (v1=%d)", pid, v2Inode, exeIno, v1Inode)
+		}
+	}
+}
+
 func TestSIGTERMOverridesPendingSIGUSR1Reload(t *testing.T) {
 	binPath := buildTempMBXWeb(t)
 	fakeAgy := writeScript(t, t.TempDir(), "fake-agy-block", `

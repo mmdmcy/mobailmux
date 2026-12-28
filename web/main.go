@@ -66,20 +66,52 @@ type server struct {
 	turnWG        sync.WaitGroup
 }
 
-func resolveSelfExecutable() string {
-	if p, err := os.Executable(); err == nil && p != "" {
-		return strings.TrimSuffix(p, " (deleted)")
-	}
-	if len(os.Args) > 0 && os.Args[0] != "" {
-		if p, err := exec.LookPath(os.Args[0]); err == nil && p != "" {
-			return p
+func isExecutableFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir() && info.Mode()&0o111 != 0
+}
+
+func resolveSelfExecutableFrom(arg0 string, osExec func() (string, error), lookPath func(string) (string, error)) string {
+	// Prefer os.Args[0] without dereferencing symlinks so launcher symlinks
+	// (e.g. ~/.local/bin/mbx-web -> ~/.local/opt/mbx-web/<ver>/bin/mbx-web)
+	// pick up newly installed versions on SIGUSR1 in-place reload instead of
+	// re-executing the old symlink target returned by /proc/self/exe.
+	if arg0 != "" {
+		if strings.ContainsRune(arg0, os.PathSeparator) {
+			if abs, err := filepath.Abs(arg0); err == nil && isExecutableFile(abs) {
+				return abs
+			}
+		} else if lookPath != nil {
+			if p, err := lookPath(arg0); err == nil && p != "" {
+				if abs, err := filepath.Abs(p); err == nil && isExecutableFile(abs) {
+					return abs
+				}
+				if isExecutableFile(p) {
+					return p
+				}
+			}
 		}
-		if abs, err := filepath.Abs(os.Args[0]); err == nil {
+	}
+	if osExec != nil {
+		if p, err := osExec(); err == nil && p != "" {
+			return strings.TrimSuffix(p, " (deleted)")
+		}
+	}
+	if arg0 != "" {
+		if abs, err := filepath.Abs(arg0); err == nil {
 			return abs
 		}
-		return os.Args[0]
+		return arg0
 	}
 	return ""
+}
+
+func resolveSelfExecutable() string {
+	var arg0 string
+	if len(os.Args) > 0 {
+		arg0 = os.Args[0]
+	}
+	return resolveSelfExecutableFrom(arg0, os.Executable, exec.LookPath)
 }
 
 // drainForReload waits until runs stays idle continuously across grace.
@@ -1003,6 +1035,30 @@ func writeSessionWindow(w http.ResponseWriter, sess any, active bool, activeRun 
 	writeJSON(w, http.StatusOK, payload)
 }
 
+// applyAgyFinishTime refines the latest assistant message timestamp on an idle
+// agy conversation using the session's completion timestamp (conversation_summaries
+// last_modified_time or managed turn finish time) when it falls shortly after
+// the final PLANNER_RESPONSE created_at.
+func applyAgyFinishTime(win *messageWindow, updatedAt time.Time, active bool) {
+	if active || win == nil || updatedAt.IsZero() || len(win.Messages) == 0 {
+		return
+	}
+	if win.Total > 0 && win.End < win.Total {
+		return
+	}
+	last := &win.Messages[len(win.Messages)-1]
+	if last.Role != "assistant" {
+		return
+	}
+	if last.CreatedAt.IsZero() {
+		last.CreatedAt = updatedAt
+		return
+	}
+	if updatedAt.After(last.CreatedAt) && updatedAt.Sub(last.CreatedAt) <= 15*time.Minute {
+		last.CreatedAt = updatedAt
+	}
+}
+
 func (s *server) serveManagedSession(w http.ResponseWriter, r *http.Request, sess *Session, svcTitles map[string]agyServiceMeta, limit int, hasBefore bool, before int, lite bool) {
 	var activeRun *ActiveRunSnapshot
 	if lite {
@@ -1022,6 +1078,13 @@ func (s *server) serveManagedSession(w http.ResponseWriter, r *http.Request, ses
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to read history"})
 		return
+	}
+	if sess.Harness == "agy" {
+		finishAt := sess.UpdatedAt
+		if sm, ok := svcTitles[sess.ExternalID]; ok && sm.UpdatedAt.After(finishAt) {
+			finishAt = sm.UpdatedAt
+		}
+		applyAgyFinishTime(&win, finishAt, sess.Active)
 	}
 	if sess.Model == "" && win.Model != "" {
 		sess.Model = win.Model
@@ -1089,6 +1152,7 @@ func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		s.populateModelLabel(&meta)
 		pres := s.currentPresence(r.Context())
 		s.markSessionPresence(&meta, pres)
+		applyAgyFinishTime(&win, meta.UpdatedAt, meta.Active)
 		subagents := s.listSessionSubagents(r.Context(), &meta, nil, pres)
 		meta.RunningSubagents = countRunningSubagents(subagents)
 		writeSessionWindow(w, meta, false, nil, win, nil, subagents)
@@ -1274,14 +1338,14 @@ func (s *server) runSessionTurnAsync(runCtx context.Context, cancelRun context.C
 		defer cancelRun()
 
 		var (
-			lastErr      string
-			extMu        sync.Mutex
-			savedExtID   = sess.ExternalID
-			savedModel   = sess.Model
-			doneEv       *StreamEvent
-			subPollStop  = make(chan struct{})
-			subPollDone  = make(chan struct{})
-			subPollWake  = make(chan struct{}, 1)
+			lastErr     string
+			extMu       sync.Mutex
+			savedExtID  = sess.ExternalID
+			savedModel  = sess.Model
+			doneEv      *StreamEvent
+			subPollStop = make(chan struct{})
+			subPollDone = make(chan struct{})
+			subPollWake = make(chan struct{}, 1)
 		)
 
 		if sess.Harness == "agy" {

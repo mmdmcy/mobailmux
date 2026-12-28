@@ -48,15 +48,17 @@ body {
 
 .app-shell {
   position: fixed;
-  left: 0;
-  right: 0;
-  top: var(--app-top, 0px);
+  inset: 0;
   display: grid;
   grid-template-columns: 268px minmax(0, 1fr);
-  height: 100vh;
-  height: var(--app-height, 100dvh);
   overflow: hidden;
   background: var(--bg-canvas);
+}
+
+.app-shell.viewport-sized {
+  top: var(--app-top, 0px);
+  bottom: auto;
+  height: var(--app-height, 100dvh);
 }
 
 .sidebar {
@@ -1501,7 +1503,7 @@ body {
   position: relative;
   border-top: 1px solid var(--border-hair);
   background: var(--bg-canvas);
-  padding: 10px 14px calc(12px + env(safe-area-inset-bottom));
+  padding: 8px 14px calc(8px + env(safe-area-inset-bottom));
 }
 
 .drop-hint {
@@ -2472,12 +2474,18 @@ a:focus-visible {
 
   .sidebar {
     position: fixed;
-    top: var(--app-top, 0px);
+    top: 0;
+    bottom: 0;
     left: 0;
-    height: var(--app-height, 100dvh);
     width: min(300px, 84vw);
     transform: translateX(-102%);
     transition: transform 0.18s ease-out;
+  }
+
+  .app-shell.viewport-sized .sidebar {
+    top: var(--app-top, 0px);
+    bottom: auto;
+    height: var(--app-height, 100dvh);
   }
 
   .sidebar.open {
@@ -2493,7 +2501,7 @@ a:focus-visible {
   }
 
   .composer-bar {
-    padding: 7px 10px max(8px, calc(env(safe-area-inset-bottom) - 18px));
+    padding: 7px 10px max(6px, calc(env(safe-area-inset-bottom) - 22px));
   }
 
   .codex-controls {
@@ -3590,7 +3598,8 @@ a:focus-visible {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  min-height: 16px;
+  margin-top: -4px;
+  min-height: 12px;
 }
 
 .app-version-tag {
@@ -3600,7 +3609,7 @@ a:focus-visible {
   padding: 0 2px;
   font-family: var(--font-mono);
   font-size: 10.5px;
-  line-height: 1.2;
+  line-height: 1.15;
   color: var(--ink-subtle);
   opacity: 0.62;
   cursor: pointer;
@@ -3615,6 +3624,10 @@ a:focus-visible {
 }
 
 .app-shell.keyboard-open .app-version-tag {
+  display: none;
+}
+
+.app-shell.keyboard-open .composer-footer-row:not(:has(.status-line:not([hidden]))) {
   display: none;
 }
 
