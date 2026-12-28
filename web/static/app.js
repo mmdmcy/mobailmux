@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const CLIENT_SHELL_VERSION = "mbx-web-shell-v40";
+  const CLIENT_SHELL_VERSION = "mbx-web-shell-v41";
   const SHELL_RELOAD_GUARD_KEY = "mbx-web-reloaded-for";
   const REOPEN_SESSION_KEY = "mbx-web-reopen-session";
   const COLLAPSED_GROUPS_KEY = "mbx-web-collapsed-groups";
@@ -173,6 +173,9 @@
     loadingSession: false,
     streaming: false,
     streamAbort: null,
+    streamStart: null,
+    turnId: "",
+    stops: new Map(),
     streamSessionId: null,
     detachActiveStream: null,
     lastStreamActivityAt: 0,
@@ -355,7 +358,7 @@
 
   function canAutoReloadNow() {
     if (shellReloading) return false;
-    if (state.streaming || state.recovering || voice.callActive) return false;
+    if (state.stops.size || state.streaming || state.recovering || voice.callActive) return false;
     if (state.activeId && !state.followBottom) return false;
     if (el.promptInput && el.promptInput.value.trim() !== "") return false;
     if (Array.isArray(state.pendingImages) && state.pendingImages.length > 0) return false;
@@ -618,7 +621,7 @@
   }
 
   function renderLiveTick() {
-    if (document.hidden) return;
+    if (document.hidden || state.stops.has(state.activeId)) return;
     const lr = state.liveRun;
     if (!lr) return;
     const label = formatLiveRunLabel(lr);
@@ -2865,9 +2868,14 @@
       lbl.textContent = state.liveRun ? formatLiveRunLabel(state.liveRun) : "Working…";
       liveInd.append(dot, lbl);
       body.appendChild(liveInd);
+    } else if (msg.stop_reason === "cancelled") {
+      const note = document.createElement("p");
+      note.className = "msg-empty-done";
+      note.textContent = "Stopped";
+      body.appendChild(note);
     } else if (!msg.text && msg.tools && msg.tools.length > 0 && !(nextMsg && (nextMsg.role === "error" || nextMsg.role === "assistant"))) {
       const stopReason = String(msg.stop_reason || "").toLowerCase();
-      const stopped = stopReason === "cancelled" || stopReason === "server_restart" || msg.tools.some((t) => {
+      const stopped = stopReason === "server_restart" || msg.tools.some((t) => {
         const st = String((t && t.status) || "").toLowerCase();
         return st === "stopped" || st === "cancelled" || st === "canceled";
       });
@@ -2972,7 +2980,7 @@
     }
     const u = m.usage;
     const usageSig = u ? `${u.input_tokens || 0}/${u.output_tokens || 0}` : "";
-    return `${m.id || ""}|${m.role || ""}|${m.live ? 1 : 0}|c${m.created_at || ""}|t${txt.length}:${txt.slice(-32)}|k${thk.length}:${thk.slice(-24)}|${toolSig}|${usageSig}`;
+    return `${m.id || ""}|${m.role || ""}|${m.live ? 1 : 0}|${m.stop_reason || ""}|c${m.created_at || ""}|t${txt.length}:${txt.slice(-32)}|k${thk.length}:${thk.slice(-24)}|${toolSig}|${usageSig}`;
   }
 
   function computeMessagesRenderKey() {
@@ -3017,11 +3025,13 @@
       state.messages[state.messages.length - 1].role === "assistant"
     ) {
       const lastNode = el.messages.lastElementChild;
-      if (lastNode && lastNode.classList.contains("msg-assistant")) {
+      if (lastNode && lastNode.classList.contains("msg-assistant") &&
+          lastNode.dataset.liveFor === state.messages.at(-2)?.id && state.messages.at(-2)?.id) {
         const idx = state.messages.length - 1;
         const msg = state.messages[idx];
         const msgKey = msg.id || (msg.live ? "live" : `idx-${idx}`);
         const updated = buildMessageEl(msg, true, null, msgKey, false);
+        updated.dataset.liveFor = lastNode.dataset.liveFor;
         withScrollPreserved(() => {
           el.messages.replaceChild(updated, lastNode);
         });
@@ -3083,7 +3093,9 @@
         const streamingCursor = isLast && state.streaming && item.msg.role === "assistant";
         const nextMsg = i + 1 < state.messages.length ? state.messages[i + 1] : null;
         const msgKey = item.msg.id || (item.msg.live ? "live" : `idx-${i}`);
-        frag.appendChild(buildMessageEl(item.msg, streamingCursor, nextMsg, msgKey, Boolean(item.compactTools)));
+        const node = buildMessageEl(item.msg, streamingCursor, nextMsg, msgKey, Boolean(item.compactTools));
+        if (streamingCursor && state.messages[i - 1]?.id) node.dataset.liveFor = state.messages[i - 1].id;
+        frag.appendChild(node);
       }
     }
     withScrollPreserved(() => {
@@ -3623,6 +3635,7 @@
   // --- Queued follow-up messages UI ---
   function setQueuedMessages(items) {
     state.queuedMessages = Array.isArray(items) ? items.slice() : [];
+    if (!state.queuedMessages.length && state.activeSession) state.activeSession.queue_paused = false;
     renderQueueStrip();
   }
 
@@ -3638,12 +3651,12 @@
     const header = document.createElement("div");
     header.className = "queue-strip-header";
     const title = document.createElement("span");
-    title.textContent = state.streaming
+    title.textContent = state.streaming && !state.stops.has(state.activeId) && !state.activeSession?.queue_paused
       ? `Queued (${items.length}) — sends automatically when current turn finishes`
       : `Queued (${items.length}) — paused`;
     header.appendChild(title);
 
-    if (!state.streaming && state.activeSession) {
+    if (!state.streaming && state.activeSession && !state.stops.has(state.activeId)) {
       const drainBtn = document.createElement("button");
       drainBtn.type = "button";
       drainBtn.className = "btn btn-primary btn-queue-drain";
@@ -3699,21 +3712,24 @@
 
   function syncComposerAvailability() {
     if (el.btnSend) {
-      el.btnSend.disabled = Boolean(state.loadingSession);
+      el.btnSend.disabled = Boolean(state.loadingSession || state.stops.get(state.activeId)?.sending);
     }
   }
 
   function setStreaming(active) {
     state.streaming = active;
+    // A correction submitted during Stop is the next turn, never a queue item.
+    const stopping = state.stops.get(state.activeId);
+    const queue = active && !stopping;
     if (el.composerRow) {
-      el.composerRow.classList.toggle("streaming-mode", active);
+      el.composerRow.classList.toggle("streaming-mode", queue);
     }
     el.btnSend.hidden = false;
-    el.btnSend.textContent = active ? "Queue" : "Send";
-    el.btnSend.classList.toggle("queue-mode", active);
-    el.btnSend.setAttribute("aria-label", active ? "Queue follow-up message" : "Send message");
-    el.promptInput.placeholder = active ? "Queue a follow-up message…" : "Message...";
-    el.btnStop.hidden = !active;
+    el.btnSend.textContent = stopping?.sending ? "Waiting…" : queue ? "Queue" : "Send";
+    el.btnSend.classList.toggle("queue-mode", queue);
+    el.btnSend.setAttribute("aria-label", queue ? "Queue follow-up message" : "Send message");
+    el.promptInput.placeholder = queue ? "Queue a follow-up message…" : "Message...";
+    el.btnStop.hidden = !queue;
     syncComposerAvailability();
     renderQueueStrip();
     if (!active) {
@@ -3889,6 +3905,7 @@
   }
 
   function detachStream() {
+    state.streamStart = null;
     if (state.detachActiveStream) {
       const fn = state.detachActiveStream;
       state.detachActiveStream = null;
@@ -3937,6 +3954,7 @@
     stopSubagentTimer();
     state.loadingEarlier = false;
     state.loadingSession = Boolean(opts.loading && nextId);
+    state.turnId = "";
     state.activeId = nextId || null;
     const previewSession = opts.session !== undefined
       ? opts.session
@@ -3972,6 +3990,7 @@
     const serverMsgs = Array.isArray(data.messages) ? data.messages.slice() : [];
     if (data.active) {
       const ar = data.active_run || null;
+      state.turnId = ar?.turn_id || "";
       serverMsgs.push({
         role: "assistant",
         text: (ar && ar.text) || "",
@@ -4015,13 +4034,14 @@
     const ac = new AbortController();
     state.selectAbort = ac;
     const revision = selectionRevision;
+    const timeout = setTimeout(() => ac.abort(), 15000);
 
     try {
       const res = await apiFetch(
         `/api/sessions/${encodeURIComponent(id)}?limit=${MESSAGE_PAGE_SIZE}`,
         { signal: ac.signal }
       );
-      if (myToken !== state.viewToken) return;
+      if (ac.signal.aborted || myToken !== state.viewToken) return;
       if (!res.ok) {
         state.loadingSession = false;
         syncComposerAvailability();
@@ -4030,7 +4050,7 @@
         return;
       }
       const data = await res.json();
-      if (myToken !== state.viewToken) return;
+      if (ac.signal.aborted || myToken !== state.viewToken) return;
       if (keepScroll && state.activeId && state.activeId !== id && state.activeId !== data.session.id) {
         return;
       }
@@ -4100,9 +4120,9 @@
       } else if ((!data.active && keepScroll) || idChanged) {
         loadSessions();
       }
+      return true;
     } catch (err) {
-      if (err && err.name === "AbortError") return;
-      if (myToken !== state.viewToken) return;
+      if (state.selectAbort !== ac || myToken !== state.viewToken) return;
       state.loadingSession = false;
       syncComposerAvailability();
       renderMessages();
@@ -4110,6 +4130,7 @@
         setStatus(formatFetchError(err, "Could not load conversation."), true);
       }
     } finally {
+      clearTimeout(timeout);
       if (state.selectAbort === ac) {
         state.selectAbort = null;
       }
@@ -4910,6 +4931,25 @@
       setStatus("Still loading conversation…", false);
       return;
     }
+    const stop = state.stops.get(state.activeId);
+    if (stop) {
+      if (stop.sending) return;
+      const token = state.viewToken;
+      const draft = el.promptInput.value;
+      const images = state.pendingImages.slice();
+      if (!(overrideText ?? draft).trim() && !images.length) return;
+      if (overrideText === null) saveCurrentDraft(state.activeId, true);
+      stop.sending = true;
+      setStreaming(state.streaming);
+      setStatus("Stopping… Your message will send next.");
+      if (!await stop.finished || token !== state.viewToken) return;
+      // Do not submit a later edit or an attachment that arrived while waiting.
+      if (overrideText === null && (el.promptInput.value !== draft ||
+          images.length !== state.pendingImages.length || images.some((img, i) => img !== state.pendingImages[i]))) {
+        setStatus("Draft changed. Press Send when ready.");
+        return;
+      }
+    }
     if (state.streaming) {
       await enqueueMessage(overrideText);
       return;
@@ -4979,9 +5019,13 @@
     state.followBottom = true;
     const ac = new AbortController();
     let streamDetached = false;
+    let start = null;
+    state.turnId = "";
     const detachThisStream = () => {
       streamDetached = true;
-      ac.abort();
+      // A pending Stop needs the accepted turn ID even if the user switches chats.
+      if (state.stops.has(targetId) && start) start.then(() => ac.abort(), () => ac.abort());
+      else ac.abort();
     };
     state.streamAbort = ac;
     state.streamSessionId = targetId;
@@ -5009,7 +5053,7 @@
         clearTimeout(renderTimer);
         renderTimer = null;
       }
-      if (!isStillCurrent()) return;
+      if (!isStillCurrent() || state.streamAbort !== ac) return;
       lastStreamRenderAt = performance.now();
       const nodes = el.messages.children;
       const last = nodes[nodes.length - 1];
@@ -5092,14 +5136,17 @@
         image_ids: images.map((i) => i.id),
       };
       Object.assign(sendPayload, turnSelection(activeSess));
-      const res = await apiFetch(`/api/sessions/${encodeURIComponent(targetId)}/send`, {
+      start = apiFetch(`/api/sessions/${encodeURIComponent(targetId)}/send`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(sendPayload),
         signal: ac.signal,
       });
 
+      state.streamStart = start;
+      const res = await start;
       if (res.ok) {
+        if (isStillCurrent()) state.turnId = res.headers.get("X-Mbx-Turn-Id") || "";
         // Clear draft as soon as the server confirms 200 OK even if the user switched away
         // mid-flight (prevents ghost duplicate draft when switching back).
         confirmServerReceipt();
@@ -5169,6 +5216,8 @@
                 migrateDraft(targetId, ev.session_id);
               }
               recoveryTargetId = ev.session_id;
+              const stop = state.stops.get(targetId);
+              if (stop) state.stops.set(recoveryTargetId, stop);
               if (state.streamAbort === ac) {
                 state.streamSessionId = ev.session_id;
               }
@@ -5358,6 +5407,7 @@
         renderTimer = null;
       }
       if (state.streamAbort === ac) {
+        state.streamStart = null;
         state.streamAbort = null;
         state.streamSessionId = null;
       }
@@ -5373,7 +5423,7 @@
 
     if (needsRecovery && !httpFailed) {
       const outcome = await recoverActiveTurn(recoveryTargetId, preSendTotal, myToken, restoreUnsentDraft);
-      if (outcome !== "still_active" && outcome !== "switched" && myToken === state.viewToken) {
+      if (outcome !== "cancelled" && outcome !== "still_active" && outcome !== "switched" && myToken === state.viewToken) {
         stopLiveRun();
         setStreaming(false);
         renderMessages();
@@ -5387,10 +5437,11 @@
     stopLiveRun();
     setStreaming(false);
     if (sawCancelled || ac.signal.aborted) {
+      assistantMsg.stop_reason = "cancelled";
       setStatus("Stopped.");
     }
     // Drop empty placeholder assistant turn if only an error came back.
-    if (!assistantMsg.text && !assistantMsg.thinking && assistantMsg.tools.length === 0) {
+    if (!assistantMsg.stop_reason && !assistantMsg.text && !assistantMsg.thinking && assistantMsg.tools.length === 0) {
       const idx = state.messages.indexOf(assistantMsg);
       if (idx >= 0) state.messages.splice(idx, 1);
     } else {
@@ -5409,26 +5460,82 @@
     }
   }
 
-  async function stopTurn() {
-    if (!state.activeSession || state.loadingSession) return;
-    const id = state.activeSession.id;
-    const myToken = state.viewToken;
-    stopLiveRun();
+  function stopTurn() {
+    const id = state.activeId;
+    if (!id || !state.streaming || state.loadingSession || state.stops.has(id)) return;
+    const stop = { sending: false };
+    state.stops.set(id, stop);
+    setStreaming(true);
     setStatus("Stopping…");
-    stopPoll();
-    cancelRecovery();
+    stop.finished = finishStop(id, state.streamStart, state.streamAbort, state.turnId, stop);
+  }
+
+  async function finishStop(id, start, stream, turnId, stop) {
+    const current = () => state.stops.get(state.activeId) === stop;
+    let timer;
     try {
-      await apiFetch(`/api/sessions/${encodeURIComponent(id)}/cancel`, { method: "POST" });
+      if (start) {
+        // Stop can be tapped before /send reaches the server. Wait for headers
+        // instead of cancelling an idle session or a different browser's turn.
+        const accepted = await Promise.race([start, new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("Send not confirmed")), 12000);
+        })]);
+        clearTimeout(timer);
+        if (!accepted.ok) return false;
+        id = accepted.headers.get("X-Mbx-Session-Id") || id;
+        turnId = accepted.headers.get("X-Mbx-Turn-Id") || turnId;
+        state.stops.set(id, stop);
+      }
+      const res = await apiFetch(`/api/sessions/${encodeURIComponent(id)}/cancel`, {
+        method: "POST",
+        headers: turnId ? { "X-Mbx-Turn-Id": turnId } : {},
+        signal: AbortSignal.timeout?.(10000),
+      });
+      if (!res.ok) throw new Error("Stop failed");
+      const data = await res.json();
+      if (typeof data.cancelled !== "boolean") throw new Error("Stop not confirmed");
+      if (!current()) return false;
+      // The server either released this turn or no longer owns it. A late
+      // response must never detach another turn, even in the same chat.
+      if (stream && state.streamAbort === stream) detachStream();
+      stopPoll();
+      cancelRecovery();
+      if (!turnId || state.turnId === turnId) {
+        stopLiveRun();
+        const last = state.messages.at(-1);
+        if (last?.live) {
+          last.live = false;
+          if (data.cancelled) last.stop_reason = "cancelled";
+          finalizeToolStatuses(last.tools, data.cancelled);
+        }
+        setStreaming(false);
+        renderMessages();
+      }
+      // Retry the read only. Repeating Stop could affect a later turn.
+      let synced = await selectSession(state.activeId, true);
+      if (!synced && current()) {
+        await new Promise(resolve => setTimeout(resolve, 300));
+        if (current()) synced = await selectSession(state.activeId, true);
+      }
+      if (!current()) return false;
+      if (!synced || state.streaming) {
+        setStatus(synced ? "Another turn is running. Your draft is saved."
+          : "Could not refresh the chat. Reload before sending. Your draft is saved.", true);
+        return false;
+      }
+      if (data.cancelled) setStatus("Stopped.");
+      return true;
     } catch {
-      // ignore
-    }
-    if (myToken !== state.viewToken) return;
-    if (state.streamAbort && state.streamSessionId === id) {
-      state.streamAbort.abort();
-    } else {
-      setTimeout(() => {
-        if (state.viewToken === myToken && state.activeId === id) selectSession(id, true);
-      }, 350);
+      if (current()) setStatus("Could not confirm Stop. Check the turn and try again. Your draft is saved.", true);
+      return false;
+    } finally {
+      clearTimeout(timer);
+      const visible = current();
+      for (const [key, pending] of state.stops) {
+        if (pending === stop) state.stops.delete(key);
+      }
+      if (visible) setStreaming(state.streaming);
+      loadSessions(true);
     }
   }
 
@@ -6293,6 +6400,7 @@
       state.subagentTimer = setInterval(tickSubagentElapsed, 1000);
       tickSubagentElapsed();
     }
+    if (state.stops.has(state.activeId)) return;
     if (state.recoveryTriggerNow) {
       state.recoveryTriggerNow();
     } else if (state.activeId && !state.streamAbort) {
@@ -6307,14 +6415,15 @@
         detachStream();
         selectSession(id, true);
       } else {
+        const originalStream = state.streamAbort;
         const probeStreamOnResume = (attempt = 0) => {
-          if (myToken !== state.viewToken || state.activeId !== id || !state.streamAbort || document.visibilityState !== "visible") {
+          if (myToken !== state.viewToken || state.activeId !== id || state.streamAbort !== originalStream || document.visibilityState !== "visible") {
             return;
           }
           apiFetch(`/api/sessions/${encodeURIComponent(id)}?limit=1&lite=1`)
             .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
             .then((data) => {
-              if (!data || myToken !== state.viewToken || state.activeId !== id) return;
+              if (state.streamAbort !== originalStream || !data || myToken !== state.viewToken || state.activeId !== id) return;
               if (!data.active && state.streamAbort && state.streamSessionId === id) {
                 // Stream stalled while backgrounded and turn already completed on server.
                 detachStream();
@@ -6337,6 +6446,7 @@
               }
             })
             .catch(() => {
+              if (state.streamAbort !== originalStream) return;
               // iOS Wi-Fi / Tailscale often needs 1-3s after wake before sockets come up.
               if (attempt < 3 && myToken === state.viewToken && state.activeId === id && state.streamAbort && document.visibilityState === "visible") {
                 setTimeout(() => probeStreamOnResume(attempt + 1), 1500);

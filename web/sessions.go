@@ -87,6 +87,7 @@ type Session struct {
 	UpdatedAt        time.Time     `json:"updated_at"`
 	Active           bool          `json:"active,omitempty"`
 	OpenInTerminal   bool          `json:"open_in_terminal,omitempty"`
+	QueuePaused      bool          `json:"queue_paused,omitempty"`
 	QueuedCount      int           `json:"queued_count,omitempty"`
 	RunningSubagents int           `json:"running_subagents,omitempty"`
 }
@@ -141,14 +142,20 @@ type Message struct {
 	CreatedAt  time.Time   `json:"created_at"`
 }
 
-// SessionStore persists sessions.json and per-session history JSONL files.
+type historySpan struct {
+	byteSpan
+	userAt, stoppedAt int64 // Unix nanoseconds for merging stopped turns into AGY history.
+	promptHash        uint64
+}
+
 type historyIndexEntry struct {
 	size          int64
 	modNano       int64
-	spans         []byteSpan
+	spans         []historySpan
 	subagentTools []ToolEntry
 }
 
+// SessionStore persists sessions.json and per-session history JSONL files.
 type SessionStore struct {
 	mu          sync.RWMutex
 	dataDir     string
@@ -656,7 +663,7 @@ func extractSubagentToolsFromLine(line []byte) []ToolEntry {
 	return out
 }
 
-func (s *SessionStore) getOrBuildHistoryIndex(sessionID string) (string, []byteSpan, []ToolEntry, error) {
+func (s *SessionStore) getOrBuildHistoryIndex(sessionID string) (string, []historySpan, []ToolEntry, error) {
 	path, err := s.historyPath(sessionID)
 	if err != nil {
 		return "", nil, nil, err
@@ -678,7 +685,7 @@ func (s *SessionStore) getOrBuildHistoryIndex(sessionID string) (string, []byteS
 	s.histMu.Lock()
 	if cached, ok := s.histIndex[path]; ok {
 		if cached.size == size && cached.modNano == modNano {
-			spansCopy := append([]byteSpan(nil), cached.spans...)
+			spansCopy := append([]historySpan(nil), cached.spans...)
 			toolsCopy := append([]ToolEntry(nil), cached.subagentTools...)
 			s.histMu.Unlock()
 			return path, spansCopy, toolsCopy, nil
@@ -688,7 +695,7 @@ func (s *SessionStore) getOrBuildHistoryIndex(sessionID string) (string, []byteS
 			baseEntry = &historyIndexEntry{
 				size:          cached.size,
 				modNano:       cached.modNano,
-				spans:         append([]byteSpan(nil), cached.spans...),
+				spans:         append([]historySpan(nil), cached.spans...),
 				subagentTools: append([]ToolEntry(nil), cached.subagentTools...),
 			}
 		}
@@ -706,7 +713,7 @@ func (s *SessionStore) getOrBuildHistoryIndex(sessionID string) (string, []byteS
 
 	var (
 		offset int64
-		spans  []byteSpan
+		spans  []historySpan
 		tools  []ToolEntry
 	)
 	if baseEntry != nil {
@@ -727,7 +734,14 @@ func (s *SessionStore) getOrBuildHistoryIndex(sessionID string) (string, []byteS
 		if lineLen > 0 {
 			trimmed := bytes.TrimSpace(raw)
 			if len(trimmed) > 0 && trimmed[0] == '{' {
-				spans = append(spans, byteSpan{off: offset, length: lineLen})
+				sp := historySpan{byteSpan: byteSpan{off: offset, length: lineLen}}
+				if extractTopLevelJSONString(trimmed, "role") == "user" {
+					sp.promptHash = agyPromptHash(extractTopLevelJSONString(trimmed, "text"))
+					sp.userAt = parseAgyTime(extractTopLevelJSONString(trimmed, "created_at")).UnixNano()
+				} else if bytes.Contains(trimmed, []byte(`"stop_reason"`)) && extractTopLevelJSONString(trimmed, "stop_reason") == "cancelled" {
+					sp.stoppedAt = parseAgyTime(extractTopLevelJSONString(trimmed, "created_at")).UnixNano()
+				}
+				spans = append(spans, sp)
 				if sub := extractSubagentToolsFromLine(trimmed); len(sub) > 0 {
 					tools = append(tools, sub...)
 				}
@@ -763,7 +777,7 @@ func (s *SessionStore) getOrBuildHistoryIndex(sessionID string) (string, []byteS
 	s.histIndex[path] = &historyIndexEntry{
 		size:          offset,
 		modNano:       modNano,
-		spans:         append([]byteSpan(nil), spans...),
+		spans:         append([]historySpan(nil), spans...),
 		subagentTools: append([]ToolEntry(nil), tools...),
 	}
 	s.histMu.Unlock()
@@ -784,6 +798,10 @@ func (s *SessionStore) readHistoryWindow(sessionID string, limit int, hasBefore 
 	if err != nil {
 		return messageWindow{}, err
 	}
+	return readLocalWindow(path, spans, limit, hasBefore, before)
+}
+
+func readLocalWindow(path string, spans []historySpan, limit int, hasBefore bool, before int) (messageWindow, error) {
 	total := len(spans)
 	start, end, hasMore, nextBefore := computeWindowBounds(total, limit, hasBefore, before)
 	win := messageWindow{

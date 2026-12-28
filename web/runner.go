@@ -48,6 +48,7 @@ type RunRequest struct {
 
 // ActiveRunSnapshot captures live in-progress turn state for polling or reconnecting clients.
 type ActiveRunSnapshot struct {
+	TurnID      string         `json:"turn_id"`
 	StartedAt   time.Time      `json:"started_at"`
 	ElapsedSec  int            `json:"elapsed_sec"`
 	Phase       string         `json:"phase"` // "starting", "thinking", "tool", "streaming"
@@ -61,6 +62,7 @@ type ActiveRunSnapshot struct {
 
 // ActiveRun tracks a running subprocess group and broadcasts events.
 type ActiveRun struct {
+	id             string
 	scope          string
 	resources      *TurnResources
 	lastProgress   time.Time
@@ -93,6 +95,7 @@ type RunManager struct {
 	mu     sync.Mutex
 	runs   map[string]*ActiveRun
 	queues map[string][]QueuedMessage
+	paused map[string]bool
 	idleCh chan struct{}
 }
 
@@ -100,11 +103,13 @@ func newRunManager() *RunManager {
 	return &RunManager{
 		runs:   make(map[string]*ActiveRun),
 		queues: make(map[string][]QueuedMessage),
+		paused: make(map[string]bool),
 	}
 }
 
 func newActiveRun(cancel context.CancelFunc) *ActiveRun {
 	return &ActiveRun{
+		id:      newID(),
 		cancel:  cancel,
 		done:    make(chan struct{}),
 		subs:    make(map[chan StreamEvent]struct{}),
@@ -233,6 +238,12 @@ func (m *RunManager) listQueue(sessionID string) []QueuedMessage {
 	return append([]QueuedMessage(nil), q...)
 }
 
+func (m *RunManager) queuePaused(sessionID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.paused[sessionID]
+}
+
 func (m *RunManager) queueCount(sessionID string) int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -260,6 +271,7 @@ func (m *RunManager) removeQueued(sessionID, msgID string) (bool, []QueuedMessag
 	q = append(q[:idx], q[idx+1:]...)
 	if len(q) == 0 {
 		delete(m.queues, sessionID)
+		delete(m.paused, sessionID)
 		q = []QueuedMessage{}
 	} else {
 		m.queues[sessionID] = q
@@ -277,6 +289,7 @@ func (m *RunManager) clearQueue(sessionID string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.queues, sessionID)
+	delete(m.paused, sessionID)
 	if m.isIdleLocked() {
 		m.notifyIdleLocked()
 	}
@@ -294,6 +307,7 @@ func (m *RunManager) drainNextIfIdle(sessionID string) (item *QueuedMessage, rem
 	if len(q) == 0 {
 		return nil, []QueuedMessage{}, nil, nil, nil, nil
 	}
+	delete(m.paused, sessionID)
 	first := q[0]
 	rest := q[1:]
 	if len(rest) == 0 {
@@ -496,6 +510,7 @@ func (r *ActiveRun) snapshotMode(lite bool) *ActiveRunSnapshot {
 		thinking = r.thinkBuf.String()
 	}
 	return &ActiveRunSnapshot{
+		TurnID:      r.id,
 		StartedAt:   r.started,
 		ElapsedSec:  elapsed,
 		Phase:       phase,
@@ -542,7 +557,12 @@ func (m *RunManager) finish(sessionID string, run *ActiveRun) {
 func (m *RunManager) finishAndPopNext(sessionID string, run *ActiveRun, allowDrain bool, doneEv *StreamEvent) (next *QueuedMessage, nextRun *ActiveRun, nextCtx context.Context, nextCancel context.CancelFunc) {
 	m.mu.Lock()
 	if m.runs[sessionID] == run {
-		if allowDrain {
+		// An explicit Stop holds pending messages across corrections until
+		// the user resumes the queue or removes the last item.
+		if (run.wasKilled() || (doneEv != nil && doneEv.Cancelled)) && len(m.queues[sessionID]) > 0 {
+			m.paused[sessionID] = true
+		}
+		if allowDrain && !m.paused[sessionID] {
 			q := m.queues[sessionID]
 			if len(q) > 0 {
 				first := q[0]
@@ -653,19 +673,22 @@ func (m *RunManager) activePIDs() map[int]bool {
 	return out
 }
 
-func (r *ActiveRun) setProcess(cmd *exec.Cmd, scope string) {
+// Publish the group in the same critical section as Start. A Stop either
+// prevents launch or sees the whole group, including child processes.
+func (r *ActiveRun) startProcess(cmd *exec.Cmd, scope string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.killed {
+		return context.Canceled
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
 	r.cmd = cmd
 	r.scope = scope
-	if cmd.Process != nil {
-		r.pid = cmd.Process.Pid
-		if pgid, err := syscall.Getpgid(cmd.Process.Pid); err == nil {
-			r.pgid = pgid
-		} else {
-			r.pgid = cmd.Process.Pid
-		}
-	}
+	r.pid = cmd.Process.Pid
+	r.pgid = r.pid // Setpgid with Pgid=0 creates a new group led by the child.
+	return nil
 }
 
 func (r *ActiveRun) wasKilled() bool {
@@ -681,17 +704,22 @@ func (r *ActiveRun) wasShutdownKilled() bool {
 }
 
 func (m *RunManager) cancel(sessionID string) bool {
-	return m.cancelWithReason(sessionID, false)
+	return m.cancelTurn(sessionID, "", false) != nil
 }
 
-func (m *RunManager) cancelWithReason(sessionID string, shutdown bool) bool {
+func (m *RunManager) cancelTurn(sessionID, turnID string, shutdown bool) *ActiveRun {
 	m.mu.Lock()
-	run, ok := m.runs[sessionID]
-	m.mu.Unlock()
-	if !ok {
-		return false
+	run := m.runs[sessionID]
+	if run == nil || (turnID != "" && run.id != turnID) {
+		m.mu.Unlock()
+		return nil
 	}
 	run.mu.Lock()
+	m.mu.Unlock()
+	if run.killed {
+		run.mu.Unlock()
+		return run
+	}
 	run.killed = true
 	if shutdown {
 		run.shutdownKilled = true
@@ -719,7 +747,7 @@ func (m *RunManager) cancelWithReason(sessionID string, shutdown bool) bool {
 	} else {
 		cancel()
 	}
-	return true
+	return run
 }
 
 func (m *RunManager) cancelAll() {
@@ -738,7 +766,7 @@ func (m *RunManager) cancelAllMode(shutdown bool) int {
 	}
 	m.mu.Unlock()
 	for _, id := range ids {
-		m.cancelWithReason(id, shutdown)
+		m.cancelTurn(id, "", shutdown)
 	}
 	return len(ids)
 }
@@ -864,11 +892,14 @@ func executeTurn(ctx context.Context, run *ActiveRun, req RunRequest, onEvent fu
 	if stdinText != "" {
 		cmd.Stdin = strings.NewReader(stdinText + "\n")
 	}
-	if err := cmd.Start(); err != nil {
+	if err := run.startProcess(cmd, scope); err != nil {
+		if errors.Is(err, context.Canceled) {
+			onEvent(StreamEvent{Type: "done", Cancelled: true})
+			return
+		}
 		onEvent(StreamEvent{Type: "error", Error: fmt.Sprintf("failed to start %s: %v", req.Harness, err)})
 		return
 	}
-	run.setProcess(cmd, scope)
 	monitorCtx, stopMonitor := context.WithCancel(ctx)
 	defer stopMonitor()
 	go run.monitor(monitorCtx, cmd.Process.Pid, scope)
@@ -883,6 +914,11 @@ func executeTurn(ctx context.Context, run *ActiveRun, req RunRequest, onEvent fu
 			sawDelta = true
 		}
 		if ev.Type == "error" {
+			// AGY reports SIGTERM as an error. On explicit Stop the cancelled
+			// done event is authoritative for both SSE and saved history.
+			if req.Harness == "agy" && strings.EqualFold(strings.TrimSpace(ev.Error), "interrupted") && run.wasKilled() && !run.wasShutdownKilled() {
+				return
+			}
 			sawError = true
 		}
 		if ev.Type == "done" && ev.Cancelled {
@@ -917,6 +953,9 @@ func executeTurn(ctx context.Context, run *ActiveRun, req RunRequest, onEvent fu
 		_ = stdout.Close()
 	}
 	waitErr := cmd.Wait()
+	run.mu.Lock()
+	run.pgid, run.pid = 0, 0
+	run.mu.Unlock()
 
 	if run.wasKilled() || errors.Is(ctx.Err(), context.Canceled) {
 		onEvent(StreamEvent{Type: "done", Cancelled: true})

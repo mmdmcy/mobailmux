@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"net"
 	"net/http"
@@ -71,8 +72,11 @@ type byteSpan struct {
 }
 
 type transcriptMsgSpan struct {
-	main     byteSpan
-	generics []byteSpan
+	userAt     int64
+	promptHash uint64
+	local      bool
+	main       byteSpan
+	generics   []byteSpan
 }
 
 type transcriptIndexEntry struct {
@@ -1082,8 +1086,10 @@ func getOrBuildTranscriptIndex(path string) ([]transcriptMsgSpan, error) {
 				clonedSpans := make([]transcriptMsgSpan, len(entry.spans))
 				for i, sp := range entry.spans {
 					clonedSpans[i] = transcriptMsgSpan{
-						main:     sp.main,
-						generics: append([]byteSpan(nil), sp.generics...),
+						main:       sp.main,
+						userAt:     sp.userAt,
+						promptHash: sp.promptHash,
+						generics:   append([]byteSpan(nil), sp.generics...),
 					}
 				}
 				baseEntry = &transcriptIndexEntry{
@@ -1128,11 +1134,14 @@ func getOrBuildTranscriptIndex(path string) ([]transcriptMsgSpan, error) {
 				switch typ {
 				case "USER_INPUT":
 					var rec struct {
-						Content string `json:"content"`
+						CreatedAt string `json:"created_at"`
+						Content   string `json:"content"`
 					}
 					if json.Unmarshal(trimmed, &rec) == nil && strings.TrimSpace(unwrapUserRequest(rec.Content)) != "" {
 						spans = append(spans, transcriptMsgSpan{
-							main: byteSpan{off: offset, length: lineLen},
+							promptHash: agyPromptHash(unwrapUserRequest(rec.Content)),
+							userAt:     parseAgyTime(rec.CreatedAt).UnixNano(),
+							main:       byteSpan{off: offset, length: lineLen},
 						})
 						lastHasTools = false
 					}
@@ -1182,8 +1191,10 @@ func getOrBuildTranscriptIndex(path string) ([]transcriptMsgSpan, error) {
 	cachedSpans := make([]transcriptMsgSpan, len(spans))
 	for i, sp := range spans {
 		cachedSpans[i] = transcriptMsgSpan{
-			main:     sp.main,
-			generics: append([]byteSpan(nil), sp.generics...),
+			main:       sp.main,
+			userAt:     sp.userAt,
+			promptHash: sp.promptHash,
+			generics:   append([]byteSpan(nil), sp.generics...),
 		}
 	}
 	entry := transcriptIndexEntry{
@@ -1333,6 +1344,60 @@ func decodeTranscriptSpan(f *os.File, sp transcriptMsgSpan, buf *[]byte) (Messag
 }
 
 func readAgyTranscriptWindowFromBase(base, conversationID string, limit int, hasBefore bool, before int) (messageWindow, error) {
+	return readManagedAgyWindow(base, conversationID, limit, hasBefore, before, "", nil)
+}
+
+// Match prompts in the two in-memory indexes without retaining their text.
+var promptSeed = maphash.MakeSeed()
+
+func agyPromptHash(text string) uint64 {
+	text, _, _ = strings.Cut(text, "Attached image file(s) — inspect using read_file:")
+	return maphash.String(promptSeed, strings.TrimSpace(text))
+}
+
+// The CLI may omit an interrupted turn entirely, or leave partial steps
+// without a stop marker. Merge before pagination so page offsets stay stable.
+// Keep other CLI turns, including work done outside the web app.
+func mergeStoppedTurns(agy []transcriptMsgSpan, history []historySpan) []transcriptMsgSpan {
+	var merged []transcriptMsgSpan
+	pos := 0
+	for i, sp := range history {
+		if i == 0 || sp.stoppedAt == 0 || history[i-1].userAt == 0 {
+			continue
+		}
+		start := history[i-1].userAt
+		for pos < len(agy) && agy[pos].userAt <= sp.stoppedAt {
+			// Other clients can add a prompt while this turn is running.
+			// Replace only our own interrupted prompt and its partial steps.
+			if agy[pos].userAt >= start && agy[pos].promptHash == history[i-1].promptHash {
+				pos++
+				for pos < len(agy) && agy[pos].userAt == 0 {
+					pos++
+				}
+				break
+			}
+			merged = append(merged, agy[pos])
+			pos++
+		}
+		end := i + 1
+		if pos == len(agy) {
+			// The transcript has not caught up with a correction yet.
+			end = len(history)
+		}
+		for _, h := range history[i-1 : end] {
+			merged = append(merged, transcriptMsgSpan{main: h.byteSpan, local: true})
+		}
+		if end == len(history) {
+			break
+		}
+	}
+	if merged == nil {
+		return agy
+	}
+	return append(merged, agy[pos:]...)
+}
+
+func readManagedAgyWindow(base, conversationID string, limit int, hasBefore bool, before int, localPath string, history []historySpan) (messageWindow, error) {
 	path, err := fullTranscriptPathForBase(base, conversationID)
 	if err != nil {
 		return messageWindow{}, err
@@ -1341,6 +1406,7 @@ func readAgyTranscriptWindowFromBase(base, conversationID string, limit int, has
 	if err != nil {
 		return messageWindow{}, err
 	}
+	spans = mergeStoppedTurns(spans, history)
 	total := len(spans)
 	start, end, hasMore, nextBefore := computeWindowBounds(total, limit, hasBefore, before)
 	win := messageWindow{
@@ -1360,8 +1426,25 @@ func readAgyTranscriptWindowFromBase(base, conversationID string, limit int, has
 	}
 	defer f.Close()
 
+	var local *os.File
 	var buf []byte
 	for i := start; i < end; i++ {
+		if spans[i].local {
+			if local == nil {
+				local, err = os.Open(localPath)
+				if err != nil {
+					return win, err
+				}
+				defer local.Close()
+			}
+			var msg Message
+			sp := spans[i].main
+			if err = json.NewDecoder(io.NewSectionReader(local, sp.off, int64(sp.length))).Decode(&msg); err != nil {
+				return win, err
+			}
+			win.Messages = append(win.Messages, msg)
+			continue
+		}
 		msg, model, ok, err := decodeTranscriptSpan(f, spans[i], &buf)
 		if err != nil {
 			return win, err
@@ -1375,6 +1458,9 @@ func readAgyTranscriptWindowFromBase(base, conversationID string, limit int, has
 	}
 	if win.Model == "" && start > 0 {
 		for i := start - 1; i >= 0; i-- {
+			if spans[i].local {
+				continue
+			}
 			_, model, _, err := decodeTranscriptSpan(f, spans[i], &buf)
 			if err != nil {
 				break

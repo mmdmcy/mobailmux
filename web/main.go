@@ -960,7 +960,7 @@ func trimInProgressAgyTail(win messageWindow, activeRun *ActiveRunSnapshot) mess
 	end := len(win.Messages)
 	for end > 0 {
 		m := win.Messages[end-1]
-		if m.Role == "user" {
+		if m.Role == "user" || m.StopReason != "" {
 			break
 		}
 		if !m.CreatedAt.IsZero() && m.CreatedAt.Before(cutoff) {
@@ -983,19 +983,19 @@ func trimInProgressAgyTail(win messageWindow, activeRun *ActiveRunSnapshot) mess
 }
 
 func (s *server) loadSessionWindow(sess *Session, limit int, hasBefore bool, before int, activeRun *ActiveRunSnapshot) (messageWindow, error) {
-	localWin, err := s.sessions.readHistoryWindow(sess.ID, limit, hasBefore, before)
+	localPath, history, _, err := s.sessions.getOrBuildHistoryIndex(sess.ID)
 	if err != nil {
 		return messageWindow{}, err
 	}
 	if sess.Harness == "agy" && sess.ExternalID != "" {
-		if agyWin, agyErr := readAgyTranscriptWindowFromBase(s.agyBaseDir(), sess.ExternalID, limit, hasBefore, before); agyErr == nil && agyWin.Total > localWin.Total {
+		if agyWin, agyErr := readManagedAgyWindow(s.agyBaseDir(), sess.ExternalID, limit, hasBefore, before, localPath, history); agyErr == nil && agyWin.Total > len(history) {
 			if !hasBefore && activeRun != nil {
 				agyWin = trimInProgressAgyTail(agyWin, activeRun)
 			}
 			return agyWin, nil
 		}
 	}
-	return localWin, nil
+	return readLocalWindow(localPath, history, limit, hasBefore, before)
 }
 
 func (s *server) listSessionSubagents(ctx context.Context, sess *Session, activeRun *ActiveRunSnapshot, pres presenceSnapshot) []SubagentInfo {
@@ -1097,6 +1097,7 @@ func (s *server) serveManagedSession(w http.ResponseWriter, r *http.Request, ses
 	sess.Activity = s.runs.activity(sess.ID)
 	queued := s.runs.listQueue(sess.ID)
 	sess.QueuedCount = len(queued)
+	sess.QueuePaused = s.runs.queuePaused(sess.ID)
 	pres := s.sessionPresence(r.Context(), sess)
 	s.markSessionPresence(sess, pres)
 	s.enrichManagedAgyTitle(sess, svcTitles)
@@ -1208,8 +1209,20 @@ func (s *server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) handleCancel(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	cancelled := s.runs.cancel(id)
-	writeJSON(w, http.StatusOK, map[string]bool{"cancelled": cancelled})
+	run := s.runs.cancelTurn(id, r.Header.Get("X-Mbx-Turn-Id"), false)
+	if run != nil {
+		// Wait for this turn's history and slot release, including SIGKILL
+		// escalation after three seconds. Never wait for a later turn.
+		select {
+		case <-run.done:
+		case <-r.Context().Done():
+			return
+		case <-time.After(6 * time.Second):
+			writeJSON(w, http.StatusGatewayTimeout, map[string]string{"error": "Turn is still stopping. Refresh the session before sending again."})
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"cancelled": run != nil})
 }
 
 func (s *server) ensureManagedSession(r *http.Request, id string) (*Session, error) {
@@ -1472,7 +1485,7 @@ func (s *server) runSessionTurnAsync(runCtx context.Context, cancelRun context.C
 		extMu.Unlock()
 
 		// Final subagent snapshot refresh for agy turns before emitting done.
-		if sess.Harness == "agy" && finalExtID != "" && !run.wasShutdownKilled() {
+		if sess.Harness == "agy" && finalExtID != "" && !run.wasKilled() {
 			tools, startedAt := run.toolsSnapshot()
 			locks := s.currentProcLocks()
 			if subs := listAgySubagents(context.Background(), s.agyBaseDir(), finalExtID, tools, startedAt, locks); len(subs) > 0 {
@@ -1493,8 +1506,9 @@ func (s *server) runSessionTurnAsync(runCtx context.Context, cancelRun context.C
 			}
 		} else if cancelled {
 			stopReason = "cancelled"
+			doneEv = &StreamEvent{Type: "done", Cancelled: true}
 		}
-		if finalText != "" || finalThinking != "" || len(finalTools) > 0 {
+		if cancelled || finalText != "" || finalThinking != "" || len(finalTools) > 0 {
 			if err := s.sessions.appendMessage(sess.ID, Message{
 				Role:       "assistant",
 				Text:       finalText,
@@ -1658,6 +1672,8 @@ func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Send initial session meta event immediately before streaming CLI output.
+	w.Header().Set("X-Mbx-Session-Id", sess.ID)
+	w.Header().Set("X-Mbx-Turn-Id", run.id)
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
