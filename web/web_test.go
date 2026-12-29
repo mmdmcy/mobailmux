@@ -1101,14 +1101,14 @@ func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 		t.Errorf("static/style.css .latest-pill must be position: absolute outside scroll flow to prevent scroll oscillation")
 	}
 
-	// Ensure embedded shell version uses major.minor.<7hex> and app.js carries the matching placeholder.
+	// Ensure embedded shell and build versions use MAJOR.MINOR.PATCH.<7hex> and app.js carries the placeholder.
 	shellVer := embeddedShellVersion()
-	if !regexp.MustCompile(`^mbx-web-shell-\d+\.\d+\.[0-9a-f]{7}$`).MatchString(shellVer) {
-		t.Fatalf("embeddedShellVersion() = %q, want mbx-web-shell-MAJOR.MINOR.7HEX", shellVer)
+	if !regexp.MustCompile(`^mbx-web-shell-\d+\.\d+\.\d+\.[0-9a-f]{7}$`).MatchString(shellVer) {
+		t.Fatalf("embeddedShellVersion() = %q, want mbx-web-shell-MAJOR.MINOR.PATCH.7HEX", shellVer)
 	}
 	buildVer := embeddedBuildVersion()
-	if !regexp.MustCompile(`^\d+\.\d+\.[0-9a-f]{7}\*?$`).MatchString(buildVer) {
-		t.Fatalf("embeddedBuildVersion() = %q, want MAJOR.MINOR.7HEX", buildVer)
+	if !regexp.MustCompile(`^\d+\.\d+\.\d+\.[0-9a-f]{7}\*?$`).MatchString(buildVer) {
+		t.Fatalf("embeddedBuildVersion() = %q, want MAJOR.MINOR.PATCH.7HEX", buildVer)
 	}
 	appRaw, err := staticFS.ReadFile("static/app.js")
 	if err != nil {

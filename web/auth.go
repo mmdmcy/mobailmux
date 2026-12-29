@@ -232,8 +232,10 @@ func (a *TokenAuth) handleLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 const (
-	// webAppVersion is major.minor; bump only on intentional feature or breaking milestones.
-	webAppVersion         = "1.0"
+	// webAppVersion uses MAJOR.MINOR.PATCH (SemVer / Minecraft style):
+	// bump PATCH on fixes/small tweaks, MINOR on feature milestones, MAJOR on breaking overhauls.
+	// The 7-char git hash is appended automatically (e.g. 1.0.51.abc1234).
+	webAppVersion         = "1.0.51"
 	shellTokenPlaceholder = "__MBX_SHELL__"
 )
 
