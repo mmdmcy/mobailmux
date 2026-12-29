@@ -490,6 +490,82 @@ async function test(browser) {
     assert.equal(await oldGroup.locator(".session-item").count(), 1);
     await page.unroute("**/api/sessions");
 
+    // In-session subagent switcher: inspect subagent transcripts and switch cleanly back to Main chat.
+    await page.click("#btn-refresh");
+    await page.route("**/api/sessions/" + agyChat.id + "?limit=*", route => route.fulfill({
+      status: 200,
+      json: {
+        session: agyChat,
+        active: false,
+        total_messages: 2,
+        has_more: false,
+        next_before: 0,
+        messages: [
+          { id: "m-u1", role: "user", text: "Run two audits", created_at: nowIso },
+          { id: "m-a1", role: "assistant", text: "Mother conversation reply stays intact.", created_at: nowIso },
+        ],
+        subagents: [
+          { id: "sub-audit-1", role: "QA Auditor", type_name: "research", model: "Gemini Helium (High)", status: "done", step_count: 3, current_activity: "Audit complete" },
+          { id: "sub-audit-2", role: "Transcript Checker", type_name: "research", model: "Gemini Helium (High)", status: "done", step_count: 2, current_activity: "Verified" },
+        ],
+      },
+    }));
+    await page.route("**/api/sessions/" + agyChat.id + "/subagents/sub-audit-1?*", route => route.fulfill({
+      status: 200,
+      json: {
+        subagent: { id: "sub-audit-1", role: "QA Auditor", model: "Gemini Helium (High)", status: "done", step_count: 3 },
+        messages: [
+          { id: "sa-u1", role: "user", text: "Check edge cases", created_at: nowIso },
+          { id: "sa-a1", role: "assistant", tools: [{ id: "st1", name: "read_file", status: "done", input: '{"Path":"web/main.go"}' }], text: "QA Auditor found 0 blockers.", created_at: nowIso },
+        ],
+        total_messages: 2,
+        has_more: false,
+        next_before: 0,
+      },
+    }));
+    await page.route("**/api/sessions/" + agyChat.id + "/subagents/sub-audit-2?*", route => route.fulfill({
+      status: 200,
+      json: {
+        subagent: { id: "sub-audit-2", role: "Transcript Checker", model: "Gemini Helium (High)", status: "done", step_count: 2 },
+        messages: [
+          { id: "sb-a1", role: "assistant", text: "Transcript Checker verified caching.", created_at: nowIso },
+        ],
+        total_messages: 1,
+        has_more: false,
+        next_before: 0,
+      },
+    }));
+    // Open the agy chat from sidebar (it's in the codex folder, created earlier).
+    await page.fill("#session-search", "");
+    await page.locator(".session-group .session-item", { hasText: "Archive target chat" }).waitFor();
+    // Directly select agyChat via a seeded sidebar entry or click its row after expanding if needed.
+    await page.route("**/api/sessions", route => {
+      if (route.request().method() === "GET") {
+        return route.fulfill({ status: 200, json: { sessions: [agyChat] } });
+      }
+      return route.continue();
+    });
+    await page.click("#btn-refresh");
+    await page.locator(".session-group .session-item").first().click();
+    await page.waitForSelector("#subagent-switcher .thread-tab");
+    assert.equal(await page.locator("#subagent-switcher .thread-tab").count(), 3);
+    assert.equal(await page.getByText("Mother conversation reply stays intact.").isVisible(), true);
+    // Switch to subagent 1.
+    await page.locator('#subagent-switcher .thread-tab[data-thread="sub-audit-1"]').click();
+    await page.waitForSelector(".subagent-view-banner");
+    assert.equal(await page.getByText("QA Auditor found 0 blockers.").isVisible(), true);
+    // Switch to sibling subagent 2.
+    await page.locator('#subagent-switcher .thread-tab[data-thread="sub-audit-2"]').click();
+    await page.getByText("Transcript Checker verified caching.").waitFor();
+    // Switch back to mother conversation via Back button.
+    await page.click(".subagent-back-btn");
+    await page.getByText("Mother conversation reply stays intact.").waitFor();
+    assert.equal(await page.locator(".subagent-view-banner").count(), 0);
+    await page.unroute("**/api/sessions");
+    await page.unroute("**/api/sessions/" + agyChat.id + "?limit=*");
+    await page.unroute("**/api/sessions/" + agyChat.id + "/subagents/sub-audit-1?*");
+    await page.unroute("**/api/sessions/" + agyChat.id + "/subagents/sub-audit-2?*");
+
     assert.deepEqual(errors, []);
     return;
   }

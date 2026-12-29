@@ -716,3 +716,116 @@ func TestSessionArchiveRestoreAndEmptyFlag(t *testing.T) {
 		t.Fatalf("expected restored non-empty session, got %+v", restored)
 	}
 }
+
+func TestGetSessionSubagentTranscriptAndScoping(t *testing.T) {
+	srv, _, token, ws, _ := newTestServer(t, "/bin/true", "/bin/true")
+	agyBase := srv.agyBase
+	parentExt := "parent-conv-9001"
+	childReady := "child-ready-1001"
+	childFresh := "child-fresh-1002"
+	unrelated := "unrelated-conv-9999"
+
+	writeLines := func(convID string, content string) string {
+		dir := filepath.Join(agyBase, "brain", convID, ".system_generated", "logs")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(dir, "transcript.jsonl")
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	// Parent session with two spawned subagents recorded in its transcript.
+	writeLines(parentExt, strings.Join([]string{
+		fmt.Sprintf(`{"step_index":0,"type":"USER_INPUT","created_at":"%s","content":"<USER_REQUEST>Audit everything</USER_REQUEST>"}`, now),
+		fmt.Sprintf(`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"%s","tool_calls":[{"name":"invoke_subagent","args":{"Role":"\"QA Auditor\"","TypeName":"\"research\"","Prompt":"\"Check edge cases\""}},{"name":"invoke_subagent","args":{"Role":"\"Fresh Worker\"","TypeName":"\"self\"","Prompt":"\"Start soon\""}}]}`, now),
+		fmt.Sprintf(`{"step_index":2,"type":"GENERIC","created_at":"%s","content":"Created the following subagent:\n{\"conversationId\":\"%s\"}"}`, now, childReady),
+		fmt.Sprintf(`{"step_index":3,"type":"GENERIC","created_at":"%s","content":"Created the following subagent:\n{\"conversationId\":\"%s\"}"}`, now, childFresh),
+	}, "\n")+"\n")
+
+	// Child 1 has a transcript with a partial trailing line (simulating concurrent write).
+	partialLine := fmt.Sprintf(`{"step_index":2,"type":"PLANNER_RESPONSE","created_at":"%s","content":"Final audit reply`, now)
+	childPath := writeLines(childReady,
+		fmt.Sprintf(`{"step_index":0,"type":"USER_INPUT","created_at":"%s","content":"<USER_REQUEST>Check edge cases</USER_REQUEST>"}`+"\n", now)+
+			fmt.Sprintf(`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"%s","thinking":"Inspecting files","content":"Found 2 findings."}`+"\n", now)+
+			partialLine)
+
+	// Unrelated conversation must NOT be accessible via parent's subagent endpoint.
+	writeLines(unrelated, fmt.Sprintf(`{"step_index":0,"type":"USER_INPUT","created_at":"%s","content":"Private other chat"}`+"\n", now))
+
+	sess, err := srv.sessions.create("agy", ws, "", "", "Mother session", parentExt)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Child with transcript returns 200 and parsed messages (ignoring incomplete trailing line without losing it).
+	res1 := authedRequest(t, srv, token, http.MethodGet, "/api/sessions/"+sess.ID+"/subagents/"+childReady+"?limit=40", nil)
+	if res1.Code != http.StatusOK {
+		t.Fatalf("GET ready subagent: %d %s", res1.Code, res1.Body.String())
+	}
+	var body1 struct {
+		Subagent SubagentInfo `json:"subagent"`
+		Messages []Message    `json:"messages"`
+	}
+	if err := json.Unmarshal(res1.Body.Bytes(), &body1); err != nil {
+		t.Fatal(err)
+	}
+	if body1.Subagent.ID != childReady || body1.Subagent.Role != "QA Auditor" || len(body1.Messages) != 2 {
+		t.Fatalf("unexpected ready subagent response: %+v", body1)
+	}
+
+	// Finish writing the previously partial trailing line -> next read must include it (incremental cache must not drop it!).
+	f, err := os.OpenFile(childPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(` complete."}` + "\n"); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+	res1b := authedRequest(t, srv, token, http.MethodGet, "/api/sessions/"+sess.ID+"/subagents/"+childReady+"?limit=40", nil)
+	if res1b.Code != http.StatusOK {
+		t.Fatalf("GET updated subagent: %d %s", res1b.Code, res1b.Body.String())
+	}
+	var body1b struct {
+		Messages []Message `json:"messages"`
+	}
+	if err := json.Unmarshal(res1b.Body.Bytes(), &body1b); err != nil {
+		t.Fatal(err)
+	}
+	if len(body1b.Messages) != 3 || !strings.Contains(body1b.Messages[2].Text, "Final audit reply complete.") {
+		t.Fatalf("partial trailing JSONL line was dropped after flush: %+v", body1b.Messages)
+	}
+
+	// 2. Fresh child with no transcript file yet returns 200 with empty messages and running status.
+	res2 := authedRequest(t, srv, token, http.MethodGet, "/api/sessions/"+sess.ID+"/subagents/"+childFresh, nil)
+	if res2.Code != http.StatusOK {
+		t.Fatalf("GET fresh subagent: %d %s", res2.Code, res2.Body.String())
+	}
+	var body2 struct {
+		Subagent SubagentInfo `json:"subagent"`
+		Messages []Message    `json:"messages"`
+	}
+	if err := json.Unmarshal(res2.Body.Bytes(), &body2); err != nil {
+		t.Fatal(err)
+	}
+	if body2.Subagent.ID != childFresh || body2.Subagent.Status != "running" || len(body2.Messages) != 0 {
+		t.Fatalf("unexpected fresh subagent response: %+v", body2)
+	}
+
+	// 3. Unrelated conversation is rejected with 404 (strict parent-child scoping).
+	resUnrel := authedRequest(t, srv, token, http.MethodGet, "/api/sessions/"+sess.ID+"/subagents/"+unrelated, nil)
+	if resUnrel.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unrelated conversation, got %d %s", resUnrel.Code, resUnrel.Body.String())
+	}
+
+	// 4. Path traversal inside subid is rejected with 400.
+	resBad := authedRequest(t, srv, token, http.MethodGet, "/api/sessions/"+sess.ID+"/subagents/foo..bar", nil)
+	if resBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for '..' in subagent id, got %d %s", resBad.Code, resBad.Body.String())
+	}
+}

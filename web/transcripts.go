@@ -1128,6 +1128,10 @@ func getOrBuildTranscriptIndex(path string) ([]transcriptMsgSpan, error) {
 		raw, readErr := reader.ReadBytes('\n')
 		lineLen := len(raw)
 		if lineLen > 0 {
+			// Never advance cached offset past a partial trailing line being flushed concurrently.
+			if readErr != nil && errors.Is(readErr, io.EOF) && raw[lineLen-1] != '\n' {
+				break
+			}
 			trimmed := bytes.TrimSpace(raw)
 			if len(trimmed) > 0 {
 				typ := extractTopLevelJSONString(trimmed, "type")

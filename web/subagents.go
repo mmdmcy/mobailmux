@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -356,7 +357,7 @@ func queryAgySubagentsSQLite(ctx context.Context, base, parentExternalID string)
 		"COALESCE(spawner_conversation_id, '') AS spawner_id " +
 		"FROM conversation_summaries " +
 		"WHERE parent_conversation_id = '" + parentExternalID + "' OR spawner_conversation_id = '" + parentExternalID + "' " +
-		"ORDER BY last_modified_time ASC LIMIT 50;"
+		"ORDER BY last_modified_time DESC LIMIT 50;"
 
 	cmd := exec.CommandContext(qctx, sqliteBin, "-readonly", "-cmd", ".timeout 1000", "-json", dbPath, query)
 	out, err := cmd.Output()
@@ -555,6 +556,9 @@ func readChildTranscriptSummary(base, childID string) (childTranscriptSummary, b
 	reader := bufio.NewReaderSize(f, 64*1024)
 	for {
 		raw, readErr := reader.ReadBytes('\n')
+		if len(raw) > 0 && readErr != nil && errors.Is(readErr, io.EOF) && raw[len(raw)-1] != '\n' {
+			break
+		}
 		offset += int64(len(raw))
 		line := bytes.TrimSpace(raw)
 		if len(line) > 0 {
@@ -803,7 +807,7 @@ func listAgySubagents(ctx context.Context, base, parentExternalID string, active
 	// 3. SQLite conversation_summaries.db rows.
 	if parentExternalID != "" {
 		for _, r := range queryAgySubagentsSQLite(ctx, base, parentExternalID) {
-			if !safeIDRe.MatchString(r.ConversationID) {
+			if !safeIDRe.MatchString(r.ConversationID) || strings.Contains(r.ConversationID, "..") || r.ConversationID == parentExternalID {
 				continue
 			}
 			c := ensure(r.ConversationID)
@@ -888,8 +892,8 @@ func listAgySubagents(ctx context.Context, base, parentExternalID string, active
 			info.Status = "waiting"
 		case hasTranscript && sum.LastRecordType == "ERROR_MESSAGE" && info.Error != "":
 			info.Status = "error"
-		case !c.hasDB && (!hasTranscript || sum.PendingTool):
-			// Newly spawned subagent before DB row or final transcript flush.
+		case !c.hasDB && (!hasTranscript || sum.StepCount == 0 || sum.LastRecordType == "" || sum.LastRecordType == "USER_INPUT" || sum.PendingTool):
+			// Newly spawned subagent before DB row or first planner response flush.
 			info.Status = "running"
 		default:
 			info.Status = "done"

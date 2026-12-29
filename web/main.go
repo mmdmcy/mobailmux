@@ -510,6 +510,7 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("GET /api/sessions", s.auth.require(s.handleListSessions))
 	mux.HandleFunc("POST /api/sessions", s.auth.require(s.handleCreateSession))
 	mux.HandleFunc("GET /api/sessions/{id}", s.auth.require(s.handleGetSession))
+	mux.HandleFunc("GET /api/sessions/{id}/subagents/{subid}", s.auth.require(s.handleGetSessionSubagent))
 	mux.HandleFunc("PATCH /api/sessions/{id}", s.auth.require(s.handleUpdateSession))
 	mux.HandleFunc("DELETE /api/sessions/{id}", s.auth.require(s.handleDeleteSession))
 	mux.HandleFunc("POST /api/sessions/{id}/send", s.auth.require(s.handleSend))
@@ -782,8 +783,8 @@ func (s *server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	for _, sess := range managed {
 		sess.Activity = s.runs.activity(sess.ID)
 		sess.Active = sess.Activity != nil
-		sess.Empty = !sess.Active && s.sessions.isEmpty(sess)
 		sess.QueuedCount = s.runs.queueCount(sess.ID)
+		sess.Empty = !sess.Active && sess.QueuedCount == 0 && s.sessions.isEmpty(sess)
 		s.markSessionPresence(sess, pres)
 		s.enrichManagedAgyTitle(sess, svcTitles)
 		if sess.Harness == "agy" {
@@ -912,7 +913,8 @@ func (s *server) handleUpdateSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		updated.Active = s.runs.isActive(updated.ID)
-		updated.Empty = !updated.Active && s.sessions.isEmpty(updated)
+		updated.QueuedCount = s.runs.queueCount(updated.ID)
+		updated.Empty = !updated.Active && updated.QueuedCount == 0 && s.sessions.isEmpty(updated)
 		s.populateModelLabel(updated)
 		writeJSON(w, http.StatusOK, updated)
 		return
@@ -955,7 +957,8 @@ func (s *server) handleUpdateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	updated.Active = s.runs.isActive(updated.ID)
-	updated.Empty = !updated.Active && s.sessions.isEmpty(updated)
+	updated.QueuedCount = s.runs.queueCount(updated.ID)
+	updated.Empty = !updated.Active && updated.QueuedCount == 0 && s.sessions.isEmpty(updated)
 	updated.QueuedCount = s.runs.queueCount(updated.ID)
 	s.populateModelLabel(updated)
 	writeJSON(w, http.StatusOK, updated)
@@ -1139,10 +1142,10 @@ func (s *server) serveManagedSession(w http.ResponseWriter, r *http.Request, ses
 		activeRun = s.runs.snapshot(sess.ID)
 	}
 	sess.Active = activeRun != nil
-	sess.Empty = !sess.Active && s.sessions.isEmpty(sess)
 	sess.Activity = s.runs.activity(sess.ID)
 	queued := s.runs.listQueue(sess.ID)
 	sess.QueuedCount = len(queued)
+	sess.Empty = !sess.Active && sess.QueuedCount == 0 && s.sessions.isEmpty(sess)
 	sess.QueuePaused = s.runs.queuePaused(sess.ID)
 	pres := s.sessionPresence(r.Context(), sess)
 	s.markSessionPresence(sess, pres)
@@ -1234,6 +1237,95 @@ func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
+}
+
+func (s *server) handleGetSessionSubagent(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	subID := r.PathValue("subid")
+	if !safeIDRe.MatchString(subID) || strings.Contains(subID, "..") {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid subagent id"})
+		return
+	}
+	limit, hasBefore, before, qerr := parseMessageWindowQuery(r)
+	if qerr != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": qerr.Error()})
+		return
+	}
+
+	var (
+		sess      *Session
+		activeRun *ActiveRunSnapshot
+	)
+	if managed, ok := s.sessions.get(id); ok {
+		sess = managed
+		activeRun = s.runs.snapshot(managed.ID)
+	} else if strings.HasPrefix(id, agySessionPrefix) {
+		extID := strings.TrimPrefix(id, agySessionPrefix)
+		if !safeIDRe.MatchString(extID) || strings.Contains(extID, "..") {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
+			return
+		}
+		if existing, ok := s.sessions.findByExternalID("agy", extID); ok {
+			sess = existing
+			activeRun = s.runs.snapshot(existing.ID)
+		} else {
+			sess = &Session{
+				ID:         id,
+				Harness:    "agy",
+				ExternalID: extID,
+				Source:     "agy-db",
+			}
+		}
+	}
+	if sess == nil || sess.Harness != "agy" {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "subagent not found"})
+		return
+	}
+
+	pres := s.sessionPresence(r.Context(), sess)
+	subs := s.listSessionSubagents(r.Context(), sess, activeRun, pres)
+	var matched *SubagentInfo
+	for i := range subs {
+		if subs[i].ID == subID {
+			cp := subs[i]
+			matched = &cp
+			break
+		}
+	}
+	if matched == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "subagent not found"})
+		return
+	}
+
+	win, err := readAgyTranscriptWindowFromBase(s.agyBaseDir(), subID, limit, hasBefore, before)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"subagent":       matched,
+				"messages":       []Message{},
+				"total_messages": 0,
+				"has_more":       false,
+				"next_before":    0,
+			})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to read subagent transcript"})
+		return
+	}
+	if matched.Status != "running" && matched.Status != "waiting" {
+		applyAgyFinishTime(&win, matched.UpdatedAt, false)
+	}
+	msgs := win.Messages
+	if msgs == nil {
+		msgs = []Message{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"subagent":       matched,
+		"messages":       msgs,
+		"total_messages": win.Total,
+		"has_more":       win.HasMore,
+		"next_before":    win.Start,
+	})
 }
 
 func (s *server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {

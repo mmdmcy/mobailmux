@@ -7,7 +7,7 @@
   const FOLDER_LOAD_MORE_STEP = 10;
   const RECENT_SESSION_WINDOW_MS = 24 * 60 * 60 * 1000;
   const VALID_SESSION_SORTS = new Set(["recent", "done", "oldest", "title"]);
-  const DICTATION_START_TIMEOUT_MS = 6000;
+  const DICTATION_START_TIMEOUT_MS = 15000;
   const DICTATION_IDLE_TIMEOUT_MS = 15000;
   const SHELL_RELOAD_GUARD_KEY = "mbx-web-reloaded-for";
   const REOPEN_SESSION_KEY = "mbx-web-reopen-session";
@@ -218,8 +218,22 @@
     subagentsDismissed: false,
     subagentsSawRunningInView: false,
     subagentTimer: null,
+    viewingSubagentId: null,
+    subagentViewSeq: 0,
+    subagentViewAbort: null,
+    subagentViewPollTimer: null,
+    subagentViewInfo: null,
+    subagentViewMessages: [],
+    subagentViewTotal: 0,
+    subagentViewHasMore: false,
+    subagentViewNextBefore: 0,
+    subagentViewLoading: false,
+    subagentViewError: "",
+    subagentViewLastKey: "",
+    motherScrollSnapshot: null,
     queuedMessages: [],
     editingQueueId: null,
+    editingQueueDraft: "",
     savingQueueId: null,
     removingQueueIds: new Set(),
     lastRenderedQueueKey: "",
@@ -308,6 +322,7 @@
     btnCall: document.getElementById("btn-call"),
     btnArchiveSession: document.getElementById("btn-archive-session"),
     btnDeleteSession: document.getElementById("btn-delete-session"),
+    subagentSwitcher: document.getElementById("subagent-switcher"),
     messagesWrap: document.getElementById("messages-wrap"),
     messages: document.getElementById("messages"),
     btnLatest: document.getElementById("btn-latest"),
@@ -388,7 +403,7 @@
 
   function canAutoReloadNow() {
     if (shellReloading) return false;
-    if (state.stops.size || state.streaming || state.recovering || voice.callActive || voice.dictating) return false;
+    if (state.stops.size || state.streaming || state.recovering || voice.callActive || voice.dictating || state.editingQueueId) return false;
     if (state.activeId && !state.followBottom) return false;
     if (el.promptInput && el.promptInput.value.trim() !== "") return false;
     if (Array.isArray(state.pendingImages) && state.pendingImages.length > 0) return false;
@@ -2034,7 +2049,7 @@
     }
   }
 
-  async function deleteSession(sess, { skipConfirm = false } = {}) {
+  async function deleteSession(sess, { skipConfirm = false, skipReload = false } = {}) {
     if (!sess || sess.source !== "managed") return false;
     const isEmpty = Boolean(sess.empty);
     if (!skipConfirm && !isEmpty) {
@@ -2066,7 +2081,9 @@
         renderHeader();
         renderMessages();
       }
-      await loadSessions(true);
+      if (!skipReload) {
+        await loadSessions(true);
+      }
       return true;
     } catch (err) {
       if (err && err.message !== "Authentication required") {
@@ -2083,7 +2100,7 @@
       btn.textContent = "Cleaning…";
     }
     for (const s of emptyList) {
-      await deleteSession(s, { skipConfirm: true });
+      await deleteSession(s, { skipConfirm: true, skipReload: true });
     }
     await loadSessions(true);
   }
@@ -2385,6 +2402,34 @@
     }
 
     if (order === "done") {
+      if (!renderedPinnedActive && sf === "all" && !q) {
+        const runningItems = list.filter(isSessionRunning).sort(compareChats);
+        if (runningItems.length > 0) {
+          renderedPinnedActive = true;
+          const pinSec = document.createElement("div");
+          pinSec.className = "pinned-active-section";
+          const pinHdr = document.createElement("div");
+          pinHdr.className = "pinned-active-header";
+          const pinLeft = document.createElement("span");
+          pinLeft.className = "pinned-active-header-left";
+          const pinDot = document.createElement("span");
+          pinDot.className = "session-group-running-dot";
+          pinDot.setAttribute("aria-hidden", "true");
+          pinLeft.append(pinDot, document.createTextNode("Active now"));
+          const pinCount = document.createElement("span");
+          pinCount.className = "session-group-running";
+          pinCount.textContent = String(runningItems.length);
+          pinHdr.append(pinLeft, pinCount);
+          pinSec.appendChild(pinHdr);
+          const pinItems = document.createElement("div");
+          pinItems.className = "session-group-items";
+          for (const s of runningItems) {
+            pinItems.appendChild(buildSessionRow(s, true));
+          }
+          pinSec.appendChild(pinItems);
+          el.sessionList.appendChild(pinSec);
+        }
+      }
       const doneItems = list
         .filter((s) => !isSessionRunning(s))
         .sort((a, b) => sessionTimestamp(b) - sessionTimestamp(a));
@@ -2999,8 +3044,12 @@
     if (el.btnArchiveSession) {
       el.btnArchiveSession.hidden = false;
       const isArch = Boolean(s.archived);
+      const isBusy = isSessionRunning(s) && !isArch;
+      el.btnArchiveSession.disabled = isBusy;
       el.btnArchiveSession.classList.toggle("archived", isArch);
-      const archLabel = isArch ? "Restore conversation" : "Archive conversation";
+      const archLabel = isBusy
+        ? "Stop the running turn before archiving"
+        : (isArch ? "Restore conversation" : "Archive conversation");
       el.btnArchiveSession.title = archLabel;
       el.btnArchiveSession.setAttribute("aria-label", archLabel);
     }
@@ -3568,6 +3617,12 @@
   }
 
   function renderMessages(incremental = false) {
+    if (state.viewingSubagentId) {
+      state.lastRenderedKey = "";
+      renderContextNotice();
+      renderSubagentSwitcher();
+      return;
+    }
     const nextKey = computeMessagesRenderKey();
     if (incremental && nextKey === state.lastRenderedKey) {
       return;
@@ -3941,8 +3996,336 @@
       }
     }
     renderSubagents();
+    renderSubagentSwitcher();
+    if (state.viewingSubagentId) {
+      const liveMatch = state.subagents.find((s) => s.id === state.viewingSubagentId);
+      if (liveMatch) {
+        state.subagentViewInfo = { ...(state.subagentViewInfo || {}), ...liveMatch };
+      }
+    }
     if (prevRunning !== nextRunning) {
       loadSessions();
+    }
+  }
+
+  function stopSubagentViewPoll() {
+    if (state.subagentViewPollTimer) {
+      clearTimeout(state.subagentViewPollTimer);
+      state.subagentViewPollTimer = null;
+    }
+  }
+
+  function renderSubagentSwitcher() {
+    if (!el.subagentSwitcher) return;
+    const subs = state.subagents || [];
+    if (!state.activeSession || (subs.length === 0 && !state.viewingSubagentId)) {
+      el.subagentSwitcher.hidden = true;
+      el.subagentSwitcher.textContent = "";
+      return;
+    }
+    el.subagentSwitcher.hidden = false;
+    el.subagentSwitcher.textContent = "";
+
+    const mainBtn = document.createElement("button");
+    mainBtn.type = "button";
+    mainBtn.className = "thread-tab" + (!state.viewingSubagentId ? " active" : "");
+    mainBtn.dataset.thread = "main";
+    mainBtn.setAttribute("aria-pressed", !state.viewingSubagentId ? "true" : "false");
+    const mainDot = document.createElement("span");
+    mainDot.className = "thread-tab-dot" + (state.streaming ? " running" : " done");
+    mainDot.setAttribute("aria-hidden", "true");
+    const mainLbl = document.createElement("span");
+    mainLbl.className = "thread-tab-label";
+    mainLbl.textContent = state.viewingSubagentId ? "← Main chat" : "Main chat";
+    mainBtn.append(mainDot, mainLbl);
+    mainBtn.addEventListener("click", () => {
+      if (state.viewingSubagentId) closeSubagentView();
+    });
+    el.subagentSwitcher.appendChild(mainBtn);
+
+    for (const sub of subs) {
+      if (!sub || !sub.id) continue;
+      const isActive = state.viewingSubagentId === sub.id;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "thread-tab" + (isActive ? " active" : "");
+      btn.dataset.thread = sub.id;
+      btn.setAttribute("aria-pressed", isActive ? "true" : "false");
+      btn.title = sub.role || sub.type_name || sub.id;
+      const dot = document.createElement("span");
+      const st = String(sub.status || "done").toLowerCase();
+      dot.className = "thread-tab-dot " + (isSubagentActiveStatus(st) ? "running" : (st === "error" ? "error" : "done"));
+      dot.setAttribute("aria-hidden", "true");
+      const lbl = document.createElement("span");
+      lbl.className = "thread-tab-label";
+      lbl.textContent = sub.role || sub.type_name || "Subagent";
+      btn.append(dot, lbl);
+      btn.addEventListener("click", () => {
+        if (state.viewingSubagentId === sub.id) return;
+        openSubagentView(sub.id);
+      });
+      el.subagentSwitcher.appendChild(btn);
+    }
+  }
+
+  function renderSubagentMessages(incremental = false) {
+    if (!state.viewingSubagentId) return;
+    if (incremental && hasActiveMessageSelection()) return;
+
+    const sub = state.subagentViewInfo || state.subagents.find((s) => s.id === state.viewingSubagentId) || { id: state.viewingSubagentId };
+    const msgs = state.subagentViewMessages || [];
+    const last = msgs.length > 0 ? msgs[msgs.length - 1] : null;
+    const renderKey = [
+      state.viewingSubagentId,
+      state.subagentViewLoading ? "1" : "0",
+      state.subagentViewError || "",
+      sub.status || "",
+      sub.current_activity || "",
+      String(msgs.length),
+      state.subagentViewHasMore ? "1" : "0",
+      state.prefs.groupActivity ? "1" : "0",
+      last ? messageFingerprint(last) : "",
+    ].join("|");
+    if (incremental && renderKey === state.subagentViewLastKey) return;
+    state.subagentViewLastKey = renderKey;
+
+    const frag = document.createDocumentFragment();
+    const banner = document.createElement("div");
+    banner.className = "subagent-view-banner";
+    const meta = document.createElement("div");
+    meta.className = "subagent-view-meta";
+    const title = document.createElement("div");
+    title.className = "subagent-view-title";
+    title.textContent = `Subagent · ${sub.role || sub.type_name || sub.id}`;
+    const subParts = [];
+    if (sub.model) subParts.push(sub.model);
+    if (sub.status) subParts.push(sub.status);
+    if (sub.step_count > 0) subParts.push(`${sub.step_count} steps`);
+    if (sub.current_activity && isSubagentActiveStatus(sub.status)) subParts.push(sub.current_activity);
+    const subLine = document.createElement("div");
+    subLine.className = "subagent-view-sub";
+    subLine.textContent = subParts.join(" · ") || "Read-only subagent view (composer sends to main chat)";
+    meta.append(title, subLine);
+
+    const backBtn = document.createElement("button");
+    backBtn.type = "button";
+    backBtn.className = "subagent-back-btn";
+    backBtn.textContent = "← Main chat";
+    backBtn.addEventListener("click", () => closeSubagentView());
+    banner.append(meta, backBtn);
+    frag.appendChild(banner);
+
+    if (state.subagentViewError) {
+      const errDiv = document.createElement("div");
+      errDiv.className = "empty-state";
+      const p = document.createElement("p");
+      p.textContent = state.subagentViewError;
+      errDiv.appendChild(p);
+      frag.appendChild(errDiv);
+    } else if (state.subagentViewLoading && msgs.length === 0) {
+      const ld = document.createElement("div");
+      ld.className = "empty-state";
+      const p = document.createElement("p");
+      p.textContent = "Loading subagent conversation…";
+      ld.appendChild(p);
+      frag.appendChild(ld);
+    } else if (msgs.length === 0) {
+      const em = document.createElement("div");
+      em.className = "empty-state";
+      const p = document.createElement("p");
+      p.textContent = isSubagentActiveStatus(sub.status)
+        ? "Subagent is starting… updates appear automatically."
+        : "No transcript messages recorded for this subagent yet.";
+      em.appendChild(p);
+      frag.appendChild(em);
+    } else {
+      if (state.subagentViewHasMore && state.subagentViewNextBefore > 0) {
+        const moreWrap = document.createElement("div");
+        moreWrap.className = "load-earlier-wrap";
+        const moreBtn = document.createElement("button");
+        moreBtn.type = "button";
+        moreBtn.className = "btn btn-ghost btn-sm load-earlier-btn";
+        moreBtn.textContent = `Load earlier (${state.subagentViewNextBefore} more)`;
+        moreBtn.addEventListener("click", () => loadEarlierSubagentMessages());
+        moreWrap.appendChild(moreBtn);
+        frag.appendChild(moreWrap);
+      }
+      const displayItems = groupDisplayItems(msgs, isSubagentActiveStatus(sub.status), state.prefs.groupActivity);
+      for (let di = 0; di < displayItems.length; di++) {
+        const item = displayItems[di];
+        if (item.kind === "activity") {
+          frag.appendChild(buildActivityGroupEl(item.items));
+        } else {
+          const i = item.index;
+          const isLast = i === msgs.length - 1;
+          const streamingCursor = isLast && isSubagentActiveStatus(sub.status) && item.msg.role === "assistant";
+          const nextMsg = i + 1 < msgs.length ? msgs[i + 1] : null;
+          const msgKey = `sub:${state.viewingSubagentId}:${item.msg.id || `idx-${i}`}`;
+          const leading = item.leadingActivity || [];
+          frag.appendChild(buildMessageEl(item.msg, streamingCursor, nextMsg, msgKey, Boolean(item.compactTools), leading));
+        }
+      }
+    }
+
+    withScrollPreserved(() => {
+      el.messages.replaceChildren(frag);
+    });
+  }
+
+  async function fetchSubagentTranscript(subId, { poll = false, keepScroll = false } = {}) {
+    if (!state.activeSession || !subId || state.viewingSubagentId !== subId) return;
+    if (state.subagentViewAbort) {
+      state.subagentViewAbort.abort();
+      state.subagentViewAbort = null;
+    }
+    const ac = new AbortController();
+    state.subagentViewAbort = ac;
+    const seq = ++state.subagentViewSeq;
+    const viewSeq = state.viewToken;
+    const motherId = state.activeSession.id;
+
+    try {
+      const res = await apiFetch(
+        `/api/sessions/${encodeURIComponent(motherId)}/subagents/${encodeURIComponent(subId)}?limit=${MESSAGE_PAGE_SIZE}`,
+        { signal: ac.signal }
+      );
+      if (seq !== state.subagentViewSeq || viewSeq !== state.viewToken || state.viewingSubagentId !== subId) return;
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        state.subagentViewLoading = false;
+        state.subagentViewError = data.error || "Could not load subagent conversation.";
+        renderSubagentMessages(false);
+        return;
+      }
+      state.subagentViewLoading = false;
+      state.subagentViewError = "";
+      if (data.subagent) state.subagentViewInfo = data.subagent;
+      state.subagentViewMessages = Array.isArray(data.messages) ? data.messages : [];
+      state.subagentViewTotal = Number(data.total_messages || state.subagentViewMessages.length);
+      state.subagentViewHasMore = Boolean(data.has_more);
+      state.subagentViewNextBefore = Number(data.next_before || 0);
+      renderSubagentSwitcher();
+      renderSubagentMessages(poll);
+      if (!keepScroll && !poll) {
+        state.followBottom = true;
+        scrollToBottom(true);
+      }
+      const st = state.subagentViewInfo && state.subagentViewInfo.status;
+      if (isSubagentActiveStatus(st) && !document.hidden) {
+        stopSubagentViewPoll();
+        state.subagentViewPollTimer = setTimeout(() => {
+          state.subagentViewPollTimer = null;
+          if (state.viewingSubagentId === subId && viewSeq === state.viewToken && !document.hidden) {
+            fetchSubagentTranscript(subId, { poll: true, keepScroll: true });
+          }
+        }, 2000);
+      }
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      if (seq !== state.subagentViewSeq || viewSeq !== state.viewToken || state.viewingSubagentId !== subId) return;
+      state.subagentViewLoading = false;
+      if (!poll) {
+        state.subagentViewError = formatFetchError(err, "Could not load subagent conversation.");
+        renderSubagentMessages(false);
+      }
+    } finally {
+      if (state.subagentViewAbort === ac) state.subagentViewAbort = null;
+    }
+  }
+
+  async function loadEarlierSubagentMessages() {
+    const subId = state.viewingSubagentId;
+    if (!state.activeSession || !subId || !state.subagentViewHasMore || state.subagentViewNextBefore <= 0) return;
+    const motherId = state.activeSession.id;
+    const viewSeq = state.viewToken;
+    const before = state.subagentViewNextBefore;
+    try {
+      const res = await apiFetch(
+        `/api/sessions/${encodeURIComponent(motherId)}/subagents/${encodeURIComponent(subId)}?limit=${MESSAGE_PAGE_SIZE}&before=${before}`
+      );
+      if (viewSeq !== state.viewToken || state.viewingSubagentId !== subId || !res.ok) return;
+      const data = await res.json().catch(() => ({}));
+      const older = Array.isArray(data.messages) ? data.messages : [];
+      const prevH = el.messagesWrap.scrollHeight;
+      const prevTop = el.messagesWrap.scrollTop;
+      state.subagentViewMessages = older.concat(state.subagentViewMessages);
+      state.subagentViewHasMore = Boolean(data.has_more);
+      state.subagentViewNextBefore = Number(data.next_before || 0);
+      state.subagentViewLastKey = "";
+      state.followBottom = false;
+      renderSubagentMessages(false);
+      setScrollTopSafely(prevTop + (el.messagesWrap.scrollHeight - prevH));
+      updateLatestPill();
+    } catch {
+      // ignore
+    }
+  }
+
+  function openSubagentView(subId) {
+    if (!state.activeSession || !subId) return;
+    if (!state.viewingSubagentId) {
+      state.motherScrollSnapshot = {
+        scrollTop: el.messagesWrap.scrollTop,
+        atBottom: state.followBottom,
+      };
+    }
+    stopSubagentViewPoll();
+    if (state.subagentViewAbort) {
+      state.subagentViewAbort.abort();
+      state.subagentViewAbort = null;
+    }
+    state.viewingSubagentId = subId;
+    state.subagentViewInfo = state.subagents.find((s) => s.id === subId) || { id: subId };
+    state.subagentViewMessages = [];
+    state.subagentViewTotal = 0;
+    state.subagentViewHasMore = false;
+    state.subagentViewNextBefore = 0;
+    state.subagentViewLoading = true;
+    state.subagentViewError = "";
+    state.subagentViewLastKey = "";
+    // Tuck the bottom dock out of the way on narrow viewports so the transcript gets full height.
+    if (window.innerWidth <= 820 && state.subagentsExpanded) {
+      state.subagentsExpanded = false;
+      state.subagentsUserToggled = true;
+    }
+    renderSubagentSwitcher();
+    renderSubagents(true);
+    renderSubagentMessages(false);
+    fetchSubagentTranscript(subId, { poll: false, keepScroll: false });
+  }
+
+  function closeSubagentView({ skipScrollRestore = false } = {}) {
+    if (!state.viewingSubagentId) return;
+    stopSubagentViewPoll();
+    if (state.subagentViewAbort) {
+      state.subagentViewAbort.abort();
+      state.subagentViewAbort = null;
+    }
+    state.subagentViewSeq++;
+    state.viewingSubagentId = null;
+    state.subagentViewInfo = null;
+    state.subagentViewMessages = [];
+    state.subagentViewTotal = 0;
+    state.subagentViewHasMore = false;
+    state.subagentViewNextBefore = 0;
+    state.subagentViewLoading = false;
+    state.subagentViewError = "";
+    state.subagentViewLastKey = "";
+    const snap = state.motherScrollSnapshot;
+    state.motherScrollSnapshot = null;
+    renderSubagentSwitcher();
+    renderSubagents(true);
+    state.lastRenderedKey = "";
+    renderMessages(false);
+    if (!skipScrollRestore && snap) {
+      if (snap.atBottom) {
+        state.followBottom = true;
+        scrollToBottom(true);
+      } else {
+        state.followBottom = false;
+        setScrollTopSafely(snap.scrollTop);
+        updateLatestPill();
+      }
     }
   }
 
@@ -4117,6 +4500,21 @@
         }
       }
 
+      if (sub.id) {
+        const openBtn = document.createElement("button");
+        openBtn.type = "button";
+        const isViewing = state.viewingSubagentId === sub.id;
+        openBtn.className = "subagent-open-btn" + (isViewing ? " viewing" : "");
+        openBtn.textContent = isViewing ? "Viewing" : "View chat";
+        openBtn.title = isViewing ? "Return to main chat" : "View subagent conversation";
+        openBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          if (state.viewingSubagentId === sub.id) closeSubagentView();
+          else openSubagentView(sub.id);
+        });
+        right.appendChild(openBtn);
+      }
+
       top.append(ident, right);
       card.appendChild(top);
 
@@ -4223,6 +4621,7 @@
     const present = new Set(state.queuedMessages.map((x) => x && x.id));
     if (state.editingQueueId && !present.has(state.editingQueueId)) {
       state.editingQueueId = null;
+      state.editingQueueDraft = "";
       state.savingQueueId = null;
     }
     for (const rid of Array.from(state.removingQueueIds)) {
@@ -4256,6 +4655,16 @@
     if (!force && key === state.lastRenderedQueueKey) {
       return;
     }
+    // Never destroy an active inline edit textarea on background polling/streaming updates.
+    if (!force && state.editingQueueId && el.queueStrip.querySelector(".queue-edit-input")) {
+      const stillPresent = items.some((x) => x && x.id === state.editingQueueId);
+      if (stillPresent) {
+        state.lastRenderedQueueKey = key;
+        return;
+      }
+    }
+    const prevEditingEl = el.queueStrip.querySelector(".queue-edit-input");
+    const shouldFocusEdit = Boolean(state.editingQueueId) && (!prevEditingEl || prevEditingEl.dataset.queueId !== state.editingQueueId);
     state.lastRenderedQueueKey = key;
 
     el.queueStrip.textContent = "";
@@ -4301,11 +4710,15 @@
 
         const editInput = document.createElement("textarea");
         editInput.className = "queue-edit-input";
+        editInput.dataset.queueId = q.id;
         editInput.rows = 2;
-        editInput.value = q.text || "";
+        editInput.value = state.editingQueueDraft !== "" ? state.editingQueueDraft : (q.text || "");
         editInput.disabled = saving;
         editInput.setAttribute("aria-label", "Edit queued message");
         editInput.placeholder = "Edit queued message…";
+        editInput.addEventListener("input", () => {
+          state.editingQueueDraft = editInput.value;
+        });
 
         const actions = document.createElement("div");
         actions.className = "queue-edit-actions";
@@ -4317,6 +4730,7 @@
         cancelEditBtn.textContent = "Cancel";
         cancelEditBtn.addEventListener("click", () => {
           state.editingQueueId = null;
+          state.editingQueueDraft = "";
           renderQueueStrip(true);
         });
 
@@ -4334,6 +4748,7 @@
             e.stopPropagation();
             if (!saving) {
               state.editingQueueId = null;
+              state.editingQueueDraft = "";
               renderQueueStrip(true);
             }
           } else if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
@@ -4345,7 +4760,7 @@
         actions.append(cancelEditBtn, saveEditBtn);
         row.append(editInput, actions);
         list.appendChild(row);
-        focusEditEl = editInput;
+        if (shouldFocusEdit) focusEditEl = editInput;
         continue;
       }
 
@@ -4384,6 +4799,7 @@
       keepComposerFocusOnTap(editBtn);
       editBtn.addEventListener("click", () => {
         state.editingQueueId = q.id;
+        state.editingQueueDraft = q.text || "";
         renderQueueStrip(true);
       });
 
@@ -4651,6 +5067,22 @@
     }
     stopLiveRun();
     stopSubagentTimer();
+    stopSubagentViewPoll();
+    if (state.subagentViewAbort) {
+      state.subagentViewAbort.abort();
+      state.subagentViewAbort = null;
+    }
+    state.subagentViewSeq++;
+    state.viewingSubagentId = null;
+    state.subagentViewInfo = null;
+    state.subagentViewMessages = [];
+    state.subagentViewTotal = 0;
+    state.subagentViewHasMore = false;
+    state.subagentViewNextBefore = 0;
+    state.subagentViewLoading = false;
+    state.subagentViewError = "";
+    state.subagentViewLastKey = "";
+    state.motherScrollSnapshot = null;
     state.loadingEarlier = false;
     state.loadingSession = Boolean(opts.loading && nextId);
     state.turnId = "";
@@ -4673,6 +5105,7 @@
     state.subagents = [];
     state.queuedMessages = [];
     state.editingQueueId = null;
+    state.editingQueueDraft = "";
     state.savingQueueId = null;
     state.removingQueueIds.clear();
     state.lastRenderedQueueKey = "";
@@ -4684,6 +5117,7 @@
     }
     renderHeader();
     renderSubagents(true);
+    renderSubagentSwitcher();
     renderQueueStrip();
     renderMessages();
     return myToken;
@@ -5645,6 +6079,7 @@
         return;
       }
       state.editingQueueId = null;
+      state.editingQueueDraft = "";
       if (Array.isArray(data.queued_messages)) {
         setQueuedMessages(data.queued_messages);
       } else {
@@ -5738,6 +6173,9 @@
       setStatus("Still loading conversation…", false);
       return;
     }
+    if (state.viewingSubagentId) {
+      closeSubagentView({ skipScrollRestore: true });
+    }
     const stop = state.stops.get(state.activeId);
     if (stop) {
       if (stop.sending) return;
@@ -5802,6 +6240,7 @@
     setStatus("");
 
     state.messages.push({
+      id: `local-${Date.now()}`,
       role: "user",
       text,
       images,
@@ -5863,6 +6302,10 @@
       }
       if (!isStillCurrent() || state.streamAbort !== ac) return;
       lastStreamRenderAt = performance.now();
+      if (state.viewingSubagentId) {
+        state.lastRenderedKey = "";
+        return;
+      }
       const nodes = el.messages.children;
       const last = nodes[nodes.length - 1];
       if (last && last.classList && last.classList.contains("msg-assistant") && last.dataset.liveFor) {
@@ -6739,7 +7182,7 @@
     const ownsStatus = voice.dictationOwnsStatus || el.statusLine.classList.contains("dictating");
     voice.dictationOwnsStatus = false;
     el.statusLine.classList.remove("dictating");
-    if (!preserveStatus && ownsStatus) {
+    if (!preserveStatus && ownsStatus && !state.stops.has(state.activeId)) {
       setStatus("");
       if (state.liveRun) renderLiveTick();
     }
@@ -7298,6 +7741,7 @@
       state.liveTimer = null;
     }
     stopSubagentTimer();
+    stopSubagentViewPoll();
     stopContextTimer();
   }
 
@@ -7320,6 +7764,9 @@
     if (hasActiveSubagents(state.subagents) && !state.subagentTimer) {
       state.subagentTimer = setInterval(tickSubagentElapsed, 1000);
       tickSubagentElapsed();
+    }
+    if (state.viewingSubagentId) {
+      fetchSubagentTranscript(state.viewingSubagentId, { poll: true, keepScroll: true });
     }
     if (state.stops.has(state.activeId)) return;
     if (state.recoveryTriggerNow) {
@@ -7425,6 +7872,10 @@
   try {
     const savedSort = localStorage.getItem("mbx-session-sort") || "recent";
     el.sessionSort.value = VALID_SESSION_SORTS.has(savedSort) ? savedSort : "recent";
+    if (el.sessionSort.value === "done" && state.statusFilter === "active") {
+      state.statusFilter = "all";
+      saveStatusFilter("all");
+    }
   } catch { /* Storage is optional. */ }
   el.sessionSort.addEventListener("change", () => {
     if (el.sessionSort.value === "done" && state.statusFilter === "active") {
@@ -7565,9 +8016,14 @@
     }
   });
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && voice.dictating) {
-      e.preventDefault();
-      stopDictation();
+    if (e.key === "Escape") {
+      if (voice.dictating) {
+        e.preventDefault();
+        stopDictation();
+      } else if (state.viewingSubagentId && !state.editingQueueId && !el.newDialog?.open && !el.settingsDialog?.open && !el.authDialog?.open) {
+        e.preventDefault();
+        closeSubagentView();
+      }
     }
   });
   el.promptInput.addEventListener("keydown", (e) => {
@@ -7682,7 +8138,14 @@
       if (typeof onChange === "function") onChange();
     });
   };
-  bindPrefToggle(el.prefGroupActivity, "groupActivity", () => renderMessages(false));
+  bindPrefToggle(el.prefGroupActivity, "groupActivity", () => {
+    if (state.viewingSubagentId) {
+      state.subagentViewLastKey = "";
+      renderSubagentMessages(false);
+    } else {
+      renderMessages(false);
+    }
+  });
   bindPrefToggle(el.prefPinActive, "pinActive", () => renderSessions(true));
   bindPrefToggle(el.prefShowStatusFilter, "showStatusFilter", () => renderSessions(true));
   bindPrefToggle(el.prefShowStepTimes, "showStepTimes");
