@@ -45,6 +45,9 @@ type RunRequest struct {
 	Prompt             string
 	ImagePaths         []string
 	AgySkipPermissions bool
+	GrokAlwaysApprove  bool
+	ExtraArgs          []string
+	ExtraEnv           []string
 }
 
 // ActiveRunSnapshot captures live in-progress turn state for polling or reconnecting clients.
@@ -478,6 +481,9 @@ func (r *ActiveRun) recordEvent(ev StreamEvent) {
 	case "usage":
 		if ev.Usage != nil {
 			u := *ev.Usage
+			if u.ContextTokens == 0 && r.usage != nil && r.usage.ContextTokens > 0 {
+				u.ContextTokens = r.usage.ContextTokens
+			}
 			r.usage = &u
 		}
 	}
@@ -735,6 +741,39 @@ func (r *ActiveRun) wasShutdownKilled() bool {
 	return r.shutdownKilled
 }
 
+func (r *ActiveRun) terminateGroup() {
+	r.mu.Lock()
+	if r.killed {
+		r.mu.Unlock()
+		return
+	}
+	r.killed = true
+	pgid := r.pgid
+	scope := r.scope
+	cancel := r.cancel
+	r.mu.Unlock()
+
+	if scope != "" {
+		go stopWorkerScope(scope)
+	}
+	if pgid > 0 {
+		_ = syscall.Kill(-pgid, syscall.SIGTERM)
+		go func(done <-chan struct{}, p int, c context.CancelFunc) {
+			select {
+			case <-done:
+				return
+			case <-time.After(2 * time.Second):
+				_ = syscall.Kill(-p, syscall.SIGKILL)
+				if c != nil {
+					c()
+				}
+			}
+		}(r.done, pgid, cancel)
+	} else if cancel != nil {
+		cancel()
+	}
+}
+
 func (m *RunManager) cancel(sessionID string) bool {
 	return m.cancelTurn(sessionID, "", false) != nil
 }
@@ -850,7 +889,33 @@ func buildAgyArgs(req RunRequest) []string {
 	if req.ExternalID != "" {
 		args = append(args, "--resume", req.ExternalID)
 	}
+	if len(req.ExtraArgs) > 0 {
+		args = append(args, req.ExtraArgs...)
+	}
 	args = append(args, "-p", formatAgyImagePrompt(req.Prompt, req.ImagePaths))
+	return args
+}
+
+func buildGrokArgs(req RunRequest) []string {
+	args := []string{"--output-format", "streaming-json", "--cwd", req.Cwd}
+	if req.GrokAlwaysApprove {
+		args = append(args, "--always-approve")
+	}
+	model := strings.TrimSpace(req.Model)
+	if model != "" && !strings.HasPrefix(model, "-") && safeModelRe.MatchString(model) {
+		args = append(args, "--model", model)
+	}
+	effort := strings.TrimSpace(req.Effort)
+	if effort != "" && safeIDRe.MatchString(effort) {
+		args = append(args, "--effort", effort)
+	}
+	if req.ExternalID != "" {
+		args = append(args, "--resume", req.ExternalID)
+	}
+	if len(req.ExtraArgs) > 0 {
+		args = append(args, req.ExtraArgs...)
+	}
+	args = append(args, "-p")
 	return args
 }
 
@@ -880,6 +945,9 @@ func buildCodexArgsWithLastMessage(req RunRequest, lastMsgPath string) []string 
 	for _, img := range req.ImagePaths {
 		args = append(args, "-i", img)
 	}
+	if len(req.ExtraArgs) > 0 {
+		args = append(args, req.ExtraArgs...)
+	}
 	args = append(args, "--")
 	if req.ExternalID != "" {
 		args = append(args, req.ExternalID)
@@ -905,6 +973,9 @@ func executeTurn(ctx context.Context, run *ActiveRun, req RunRequest, onEvent fu
 		}
 		args = buildCodexArgsWithLastMessage(req, codexLastMsgTmp)
 		stdinText = req.Prompt
+	case "grok":
+		args = buildGrokArgs(req)
+		stdinText = formatAgyImagePrompt(req.Prompt, req.ImagePaths)
 	default:
 		onEvent(StreamEvent{Type: "error", Error: "unsupported harness: " + req.Harness})
 		return
@@ -975,10 +1046,13 @@ func executeTurn(ctx context.Context, run *ActiveRun, req RunRequest, onEvent fu
 			continue
 		}
 		var events []StreamEvent
-		if req.Harness == "agy" {
+		switch req.Harness {
+		case "agy":
 			events = parseAgyLine(line)
-		} else {
+		case "codex":
 			events = parseCodexLine(line)
+		case "grok":
+			events = parseGrokLine(line)
 		}
 		for _, ev := range events {
 			if ev.finalReply {
@@ -1007,6 +1081,11 @@ func executeTurn(ctx context.Context, run *ActiveRun, req RunRequest, onEvent fu
 		return
 	}
 	if waitErr != nil {
+		if req.Harness == "grok" {
+			if fallback := missingReply(streamed.String(), lastBreak, final); fallback != "" {
+				emit(StreamEvent{Type: "delta", Text: fallback})
+			}
+		}
 		if !sawError {
 			msg := waitErr.Error()
 			if se := stderr.String(); se != "" {
@@ -1018,6 +1097,14 @@ func executeTurn(ctx context.Context, run *ActiveRun, req RunRequest, onEvent fu
 	}
 	// A progress message can arrive even if the final stream event was lost.
 	if sawCancelled {
+		return
+	}
+	if sawError {
+		if req.Harness == "grok" {
+			if fallback := missingReply(streamed.String(), lastBreak, final); fallback != "" {
+				emit(StreamEvent{Type: "delta", Text: fallback})
+			}
+		}
 		return
 	}
 	if !sawError {
@@ -1478,6 +1565,216 @@ func parseCodexLine(line string) []StreamEvent {
 		if msg != "" && !isNonFatalCodexNotice(msg) {
 			out = append(out, StreamEvent{Type: "error", Error: msg})
 		}
+	}
+	return out
+}
+
+type grokUsagePayload struct {
+	InputTokens              int64 `json:"input_tokens"`
+	CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+	OutputTokens             int64 `json:"output_tokens"`
+	ReasoningTokens          int64 `json:"reasoning_tokens"`
+	TotalTokens              int64 `json:"total_tokens"`
+	InputTokensCamel         int64 `json:"inputTokens"`
+	CacheReadTokensCamel     int64 `json:"cacheReadTokens"`
+	CacheWriteTokensCamel    int64 `json:"cacheWriteTokens"`
+	OutputTokensCamel        int64 `json:"outputTokens"`
+	ReasoningTokensCamel     int64 `json:"reasoningTokens"`
+}
+
+func (g *grokUsagePayload) toUsage(isSingleCall bool) *Usage {
+	if g == nil {
+		return nil
+	}
+	uncached := g.InputTokens
+	if uncached == 0 {
+		uncached = g.InputTokensCamel
+	}
+	cacheRead := g.CacheReadInputTokens
+	if cacheRead == 0 {
+		cacheRead = g.CacheReadTokensCamel
+	}
+	cacheWrite := g.CacheCreationInputTokens
+	if cacheWrite == 0 {
+		cacheWrite = g.CacheWriteTokensCamel
+	}
+	outTok := g.OutputTokens
+	if outTok == 0 {
+		outTok = g.OutputTokensCamel
+	}
+	reasonTok := g.ReasoningTokens
+	if reasonTok == 0 {
+		reasonTok = g.ReasoningTokensCamel
+	}
+	fullIn := uncached + cacheRead + cacheWrite
+	total := g.TotalTokens
+	if total == 0 {
+		total = fullIn + outTok
+	}
+	if fullIn == 0 && outTok == 0 && reasonTok == 0 && total == 0 {
+		return nil
+	}
+	u := &Usage{
+		InputTokens:     fullIn,
+		OutputTokens:    outTok,
+		ThinkingTokens:  reasonTok,
+		CacheReadTokens: cacheRead,
+		TotalTokens:     total,
+	}
+	if isSingleCall && fullIn > 0 {
+		u.ContextTokens = fullIn
+	}
+	return u
+}
+
+func normalizeGrokToolStatus(status string) string {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "", "in_progress", "pending", "running":
+		return "running"
+	case "completed", "done", "success":
+		return "completed"
+	case "failed", "error", "cancelled", "canceled":
+		return "error"
+	default:
+		return strings.TrimSpace(status)
+	}
+}
+
+func extractGrokToolOutput(rawOutput json.RawMessage, content []json.RawMessage) string {
+	var parts []string
+	for _, block := range content {
+		var item struct {
+			Type    string `json:"type"`
+			Text    string `json:"text"`
+			Content struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		}
+		if err := json.Unmarshal(block, &item); err == nil {
+			if t := strings.TrimSpace(item.Text); t != "" {
+				parts = append(parts, t)
+			} else if t := strings.TrimSpace(item.Content.Text); t != "" {
+				parts = append(parts, t)
+			}
+		}
+	}
+	if len(parts) > 0 {
+		return truncateText(strings.Join(parts, "\n"), 2000)
+	}
+	if s := strings.TrimSpace(rawOrString(rawOutput)); s != "" && s != "{}" && s != "[]" {
+		return truncateText(s, 2000)
+	}
+	return ""
+}
+
+func parseGrokLine(line string) []StreamEvent {
+	var env struct {
+		Type       string            `json:"type"`
+		Data       string            `json:"data"`
+		Text       string            `json:"text"`
+		MessageID  string            `json:"messageId"`
+		ToolCallID string            `json:"toolCallId"`
+		ToolName   string            `json:"toolName"`
+		Title      string            `json:"title"`
+		Kind       string            `json:"kind"`
+		Status     string            `json:"status"`
+		RawInput   json.RawMessage   `json:"rawInput"`
+		RawOutput  json.RawMessage   `json:"rawOutput"`
+		Content    []json.RawMessage `json:"content"`
+		SessionID  string            `json:"sessionId"`
+		SessionID2 string            `json:"session_id"`
+		StopReason string            `json:"stopReason"`
+		Message    string            `json:"message"`
+		Error      string            `json:"error"`
+		Usage      *grokUsagePayload `json:"usage"`
+	}
+	if err := json.Unmarshal([]byte(line), &env); err != nil {
+		return nil
+	}
+	var out []StreamEvent
+	switch env.Type {
+	case "thought":
+		if env.Data != "" {
+			out = append(out, StreamEvent{Type: "thinking", Text: env.Data})
+		}
+	case "text":
+		if env.Data != "" {
+			out = append(out, StreamEvent{Type: "delta", Text: env.Data})
+		}
+	case "tool_call":
+		name := strings.TrimSpace(env.ToolName)
+		if name == "" {
+			name = strings.TrimSpace(env.Title)
+		}
+		if name == "" {
+			name = strings.TrimSpace(env.Kind)
+		}
+		if name == "" {
+			name = "tool"
+		}
+		input := strings.TrimSpace(rawOrString(env.RawInput))
+		if input == "" || input == "{}" {
+			input = strings.TrimSpace(env.Title)
+		}
+		out = append(out, StreamEvent{
+			Type: "tool",
+			Tool: &ToolEntry{
+				ID:     strings.TrimSpace(env.ToolCallID),
+				Name:   name,
+				Status: normalizeGrokToolStatus(env.Status),
+				Input:  truncateText(input, 800),
+			},
+		})
+	case "tool_call_update":
+		name := strings.TrimSpace(env.ToolName)
+		if name == "" {
+			name = strings.TrimSpace(env.Title)
+		}
+		out = append(out, StreamEvent{
+			Type: "tool",
+			Tool: &ToolEntry{
+				ID:     strings.TrimSpace(env.ToolCallID),
+				Name:   name,
+				Status: normalizeGrokToolStatus(env.Status),
+				Output: extractGrokToolOutput(env.RawOutput, env.Content),
+			},
+		})
+	case "usage":
+		// Only treat a usage event as single-call context size when Grok tags it
+		// with a per-response messageId; untagged daemon/turn-total usage lines
+		// aggregate across tool calls.
+		if u := env.Usage.toUsage(strings.TrimSpace(env.MessageID) != ""); u != nil {
+			out = append(out, StreamEvent{Type: "usage", Usage: u})
+		}
+	case "end":
+		sid := strings.TrimSpace(env.SessionID)
+		if sid == "" {
+			sid = strings.TrimSpace(env.SessionID2)
+		}
+		if sid != "" {
+			out = append(out, StreamEvent{Type: "meta", ExternalID: sid})
+		}
+		if u := env.Usage.toUsage(false); u != nil {
+			out = append(out, StreamEvent{Type: "usage", Usage: u})
+		}
+		if errMsg := strings.TrimSpace(env.Error); errMsg != "" {
+			out = append(out, StreamEvent{Type: "error", Error: errMsg})
+		} else if sr := strings.ToLower(strings.TrimSpace(env.StopReason)); sr != "" && sr != "end_turn" {
+			out = append(out, StreamEvent{Type: "error", Error: "grok stopped early: " + sr})
+		}
+	case "error":
+		if env.Text != "" {
+			out = append(out, StreamEvent{Type: "delta", Text: env.Text, finalReply: true})
+		}
+		msg := strings.TrimSpace(env.Message)
+		if msg == "" {
+			msg = strings.TrimSpace(env.Error)
+		}
+		if msg == "" {
+			msg = "grok turn failed"
+		}
+		out = append(out, StreamEvent{Type: "error", Error: msg})
 	}
 	return out
 }

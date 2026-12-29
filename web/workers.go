@@ -26,6 +26,12 @@ func workerCommand(ctx context.Context, req RunRequest, args []string) (*exec.Cm
 	binary := req.Binary
 	scope := ""
 	env := filteredEnv()
+	if req.Harness == "grok" {
+		env = append(env, "GROK_DISABLE_AUTOUPDATER=1")
+	}
+	if len(req.ExtraEnv) > 0 {
+		env = append(env, req.ExtraEnv...)
+	}
 	if req.AgentScopes {
 		scope = "mbx-turn-" + newID() + ".scope"
 		args = append([]string{

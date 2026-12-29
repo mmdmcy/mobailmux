@@ -34,12 +34,12 @@ func validateModelAndEffort(harness, model, effort string) (string, string, erro
 	model = strings.TrimSpace(model)
 	effort = strings.TrimSpace(effort)
 	switch harness {
-	case "codex":
+	case "codex", "grok":
 		if model != "" && !safeModelRe.MatchString(model) {
-			return "", "", errors.New("invalid codex model")
+			return "", "", errors.New("invalid " + harness + " model")
 		}
 		if effort != "" && !safeIDRe.MatchString(effort) {
-			return "", "", errors.New("invalid codex reasoning effort")
+			return "", "", errors.New("invalid " + harness + " reasoning effort")
 		}
 		return model, effort, nil
 	case "agy":
@@ -47,11 +47,11 @@ func validateModelAndEffort(harness, model, effort string) (string, string, erro
 			return "", "", errors.New("invalid model")
 		}
 		if effort != "" {
-			return "", "", errors.New("reasoning effort is only supported for codex")
+			return "", "", errors.New("reasoning effort is only supported for codex and grok")
 		}
 		return model, "", nil
 	default:
-		return "", "", errors.New("harness must be agy or codex")
+		return "", "", errors.New("harness must be agy, codex, or grok")
 	}
 }
 
@@ -75,7 +75,7 @@ func normalizeModelLabel(rawModel string, known []modelOption) string {
 type Session struct {
 	Activity         *TurnActivity `json:"activity,omitempty"`
 	ID               string        `json:"id"`
-	Harness          string        `json:"harness"` // "agy" or "codex"
+	Harness          string        `json:"harness"` // "agy", "codex", or "grok"
 	ExternalID       string        `json:"external_id,omitempty"`
 	Cwd              string        `json:"cwd"`
 	Model            string        `json:"model,omitempty"`
@@ -487,7 +487,7 @@ var codexUUID = regexp.MustCompile(`(?i)^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]
 
 func canonicalExternalID(harness, id string) string {
 	id = strings.TrimSpace(id)
-	if harness == "codex" && codexUUID.MatchString(id) {
+	if (harness == "codex" || harness == "grok") && codexUUID.MatchString(id) {
 		return strings.ToLower(id)
 	}
 	return id

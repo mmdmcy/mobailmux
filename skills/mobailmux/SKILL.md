@@ -1,6 +1,6 @@
 ---
 name: mobailmux
-description: See, read and message the other AI agent sessions running in Mobailmux (mbx) terminals on this device - which Claude Code, Codex or Antigravity (agy) sessions are open, in which folder, what each one works on, its recent conversation and its screen. Use when asked what the other sessions, slots or terminals are doing, to check on, coordinate with or hand work to another session, or to send one a message.
+description: See, read, consult and coordinate the AI agent sessions (Antigravity/agy, Codex, Grok Build, Claude Code) running in Mobailmux on this device - inspect slots, logs and screens, or invoke peer agents (`mbx consult`) for read-only reviews and multi-turn follow-ups. Use when asked what other sessions are doing, or to have Grok, Gemini (agy) or Codex review or collaborate on work.
 ---
 
 # Mobailmux for agents
@@ -30,8 +30,8 @@ d     done   bash     -        ~                -
   for `SendMessage`. For Antigravity (`agy`), `mbx who --format json` includes
   the session conversation id.
 - DOING: the session's own title (from Claude Code, the Codex thread name,
-  or Antigravity's title from `conversation_summaries.db`, falling back to its
-  first prompt), or else its last prompt.
+  Antigravity's title from `conversation_summaries.db`, or Grok Build's
+  `summary.json`, falling back to its first prompt), or else its last prompt.
 - `mbx who --format json` adds the session id, transcript path, full last
   prompt, pid, and whether a person has the slot open (`attached`).
   `mbx who b` shows one slot.
@@ -39,7 +39,8 @@ d     done   bash     -        ~                -
 ## What a session is doing
 
 - `mbx log b` shows the last 20 entries of the conversation in slot b, read
-  from the agent's own transcript (Claude Code, Codex, or Antigravity `agy`).
+  from the agent's own transcript (Claude Code, Codex, Antigravity `agy`, or
+  Grok Build `grok`).
   Entries are the user's prompts, messages from other sessions, the agent's
   replies, and the tools it ran (`→ Bash: git status`, first line only). Use
   `-n 50` for more entries, and `--format json` for full text and timestamps.
@@ -50,6 +51,35 @@ d     done   bash     -        ~                -
 Use `log` for an agent: it holds the whole turn, not just what fits on
 screen. Use `peek` for other programs, or to see a question or permission
 prompt that is waiting on screen.
+
+## Consulting or initiating peer agents (`agy`, `codex`, `grok`)
+
+When the user asks to have Grok, Gemini (`agy`), or Codex (`codex`) review work
+or collaborate, use `mbx consult`. It runs each provider's **unmodified official
+local CLI** using the user's existing local login (read-only by default,
+bounded timeout/turns, standard non-fast model defaults, recursion-depth guard):
+
+```sh
+# Parallel read-only review by Grok and Codex:
+mbx consult --agents grok,codex --cwd . --format json \
+  "Review the recent changes in web/ for bugs, regressions, and edge cases."
+
+# Ask Gemini (Antigravity) from Codex or Grok:
+mbx consult agy --cwd . --format json "Review this diff for edge cases."
+
+# Multi-turn follow-up on the same peer session (back-and-forth conversation):
+mbx consult grok --resume <SESSION_ID> --cwd . "Verify your finding #2 against web/runner.go."
+
+# Preview exact CLI commands without executing:
+mbx consult --dry-run --agents agy,codex,grok --cwd . "Review web/"
+```
+
+- **Mode:** defaults to `--mode read-only`. Pass `--mode edit` only when the
+  user explicitly opts in to a delegated edit pass on a clean working tree.
+- **Provider ToS guardrails:** always invoke unmodified official CLIs (`agy`,
+  `codex`, `grok`) on explicit user request only; never extract OAuth tokens,
+  never build a raw model proxy, and never run unattended background/cron loops
+  on consumer subscriptions.
 
 ## Talking to another session
 

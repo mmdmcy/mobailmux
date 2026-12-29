@@ -34,12 +34,14 @@ type harnessInfo struct {
 	ID            string        `json:"id"`
 	Label         string        `json:"label"`
 	Available     bool          `json:"available"`
+	HasEffort     bool          `json:"has_effort,omitempty"`
 	Models        []modelOption `json:"models"`
 	Efforts       []modelOption `json:"efforts,omitempty"`
 }
 
 type server struct {
 	catalog            codexCatalog
+	grokCatalog        grokCatalog
 	agentScopes        bool
 	auth               *TokenAuth
 	oidc               *OIDCManager
@@ -51,8 +53,11 @@ type server struct {
 	runs               *RunManager
 	agyBin             string
 	codexBin           string
+	grokBin            string
 	agySkipPermissions bool
+	grokAlwaysApprove  bool
 	agyBase            string // optional override for tests
+	grokHome           string // optional override for tests
 	agyLSAddr          string // optional override for Antigravity ConversationService host:port
 	agyCSRFToken       string // optional override for Antigravity CSRF token
 
@@ -280,6 +285,9 @@ func defaultPaths() (tokenFile, dataDir, roots string) {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "consult" {
+		os.Exit(runConsultCLI(os.Args[2:]))
+	}
 	initialExecPath := resolveSelfExecutable()
 	defToken, defData, defRoots := defaultPaths()
 	configHome, _ := os.UserConfigDir()
@@ -292,7 +300,9 @@ func main() {
 	rootsFlag := flag.String("roots", envOr("MBX_WEB_ROOTS", defRoots), "Comma-separated allowed workspace root directories")
 	agyBin := flag.String("agy-bin", envOr("MBX_WEB_AGY_BIN", "agy"), "Path or name of the agy CLI binary")
 	codexBin := flag.String("codex-bin", envOr("MBX_WEB_CODEX_BIN", "codex"), "Path or name of the codex CLI binary")
+	grokBin := flag.String("grok-bin", envOr("MBX_WEB_GROK_BIN", "grok"), "Path or name of the grok CLI binary")
 	agySkipPermissions := flag.Bool("agy-skip-permissions", envBool("MBX_WEB_AGY_SKIP_PERMISSIONS", false), "Pass --dangerously-skip-permissions to agy CLI")
+	grokAlwaysApprove := flag.Bool("grok-always-approve", envBool("MBX_WEB_GROK_ALWAYS_APPROVE", false), "Pass --always-approve to grok CLI")
 	hostName := flag.String("host-name", envOr("MBX_WEB_HOST_NAME", defaultHostName()), "Display name of this device shown in the UI")
 	devicesFlag := flag.String("devices", envOr("MBX_WEB_DEVICES", ""), "Optional comma-separated name=url list for the UI device switcher")
 	devicesFile := flag.String("devices-file", envOr("MBX_WEB_DEVICES_FILE", ""), "Optional JSON file listing [{name,url}] entries for the UI device switcher")
@@ -385,7 +395,9 @@ func main() {
 		runs:               newRunManager(),
 		agyBin:             *agyBin,
 		codexBin:           *codexBin,
+		grokBin:            *grokBin,
 		agySkipPermissions: *agySkipPermissions,
+		grokAlwaysApprove:  *grokAlwaysApprove,
 	}
 
 	httpServer := &http.Server{
@@ -727,6 +739,7 @@ func (s *server) handleMeta(w http.ResponseWriter, r *http.Request) {
 	harnesses := []harnessInfo{
 		{ID: "agy", Label: "agy", Available: hasAgy, Models: agyModels},
 		s.codexInfo(r.Context()),
+		s.grokInfo(r.Context()),
 	}
 	dirs, workspaceGroups := s.sessions.discoverWorkspaces()
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -832,10 +845,25 @@ func (s *server) formatModelLabel(harness, rawModel string) string {
 	switch harness {
 	case "codex":
 		return normalizeModelLabel(rawModel, s.catalog.cached().Models)
+	case "grok":
+		return normalizeModelLabel(rawModel, s.grokCatalog.cached().Models)
 	case "agy":
 		return normalizeModelLabel(rawModel, s.cachedAgyModels())
 	default:
 		return strings.TrimSpace(rawModel)
+	}
+}
+
+func (s *server) harnessBinary(harness string) (string, bool) {
+	switch harness {
+	case "agy":
+		return s.resolveBinary(s.agyBin)
+	case "codex":
+		return s.resolveBinary(s.codexBin)
+	case "grok":
+		return s.resolveBinary(s.grokBin)
+	default:
+		return "", false
 	}
 }
 
@@ -1444,13 +1472,7 @@ func (s *server) prepareTurn(r *http.Request, sessionID, rawText string, imageID
 		return nil, http.StatusBadRequest, err.Error()
 	}
 
-	var binName string
-	if sess.Harness == "agy" {
-		binName = s.agyBin
-	} else {
-		binName = s.codexBin
-	}
-	binPath, ok := s.resolveBinary(binName)
+	binPath, ok := s.harnessBinary(sess.Harness)
 	if !ok {
 		return nil, http.StatusBadRequest, sess.Harness + " binary not found"
 	}
@@ -1705,13 +1727,7 @@ func (s *server) startQueuedTurn(runCtx context.Context, cancelRun context.Cance
 		s.runs.finish(sessionID, run)
 		return
 	}
-	var binName string
-	if sess.Harness == "agy" {
-		binName = s.agyBin
-	} else {
-		binName = s.codexBin
-	}
-	binPath, ok := s.resolveBinary(binName)
+	binPath, ok := s.harnessBinary(sess.Harness)
 	if !ok {
 		_ = s.sessions.appendMessage(sess.ID, Message{Role: "error", Text: sess.Harness + " binary not found"})
 		cancelRun()
@@ -1753,6 +1769,7 @@ func (s *server) startQueuedTurn(runCtx context.Context, cancelRun context.Cance
 		Prompt:             item.Text,
 		ImagePaths:         imagePaths,
 		AgySkipPermissions: s.agySkipPermissions,
+		GrokAlwaysApprove:  s.grokAlwaysApprove,
 	}
 	s.runSessionTurnAsync(runCtx, cancelRun, run, updatedSess, runReq)
 }
@@ -1817,6 +1834,7 @@ func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
 		Prompt:             prep.prompt,
 		ImagePaths:         prep.imagePaths,
 		AgySkipPermissions: s.agySkipPermissions,
+		GrokAlwaysApprove:  s.grokAlwaysApprove,
 	}
 
 	// Send initial session meta event immediately before streaming CLI output.
@@ -1907,6 +1925,7 @@ func (s *server) handleEnqueueMessage(w http.ResponseWriter, r *http.Request) {
 		Prompt:             prep.prompt,
 		ImagePaths:         prep.imagePaths,
 		AgySkipPermissions: s.agySkipPermissions,
+		GrokAlwaysApprove:  s.grokAlwaysApprove,
 	}
 	s.runSessionTurnAsync(runCtx, cancelRun, run, sess, runReq)
 

@@ -21,11 +21,11 @@ import (
 )
 
 const (
-	sessionCookieName    = "mbx_web_session"
-	cookieMessageTag     = "mbx-web-session-v1"
-	oidcSessionPrefix    = "oidc."
-	oidcSessionKeyTag    = "mbx-web-oidc-session-v1"
-	oidcFlowKeyTag       = "mbx-web-oidc-flow-v1"
+	sessionCookieName = "mbx_web_session"
+	cookieMessageTag  = "mbx-web-session-v1"
+	oidcSessionPrefix = "oidc."
+	oidcSessionKeyTag = "mbx-web-oidc-session-v1"
+	oidcFlowKeyTag    = "mbx-web-oidc-flow-v1"
 )
 
 // TokenAuth validates bearer tokens and derived HttpOnly session cookies.
@@ -235,7 +235,7 @@ const (
 	// webAppVersion uses MAJOR.MINOR.PATCH (SemVer / Minecraft style):
 	// bump PATCH on fixes/small tweaks, MINOR on feature milestones, MAJOR on breaking overhauls.
 	// The 7-char git hash is appended automatically (e.g. 1.0.51.abc1234).
-	webAppVersion         = "1.2.0"
+	webAppVersion         = "1.3.0"
 	shellTokenPlaceholder = "__MBX_SHELL__"
 )
 

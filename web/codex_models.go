@@ -29,7 +29,7 @@ func (c *codexCatalog) cached() harnessInfo {
 
 func (s *server) codexInfo(ctx context.Context) harnessInfo {
 	bin, ok := s.resolveBinary(s.codexBin)
-	empty := harnessInfo{ID: "codex", Label: "codex", Available: ok, Models: []modelOption{}}
+	empty := harnessInfo{ID: "codex", Label: "codex", Available: ok, HasEffort: true, Models: []modelOption{}}
 	if !ok {
 		return empty
 	}
@@ -78,7 +78,7 @@ func (s *server) codexInfo(ctx context.Context) harnessInfo {
 // Use the signed-in CLI's stdio app server. Never forward raw config,
 // diagnostics or unrelated RPC notifications to the web client.
 func readCodexCatalog(ctx context.Context, bin string) (harnessInfo, error) {
-	info := harnessInfo{ID: "codex", Label: "codex", Available: true}
+	info := harnessInfo{ID: "codex", Label: "codex", Available: true, HasEffort: true}
 	cmd := exec.CommandContext(ctx, bin, "app-server")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -217,15 +217,20 @@ func (m modelOption) supports(effort string) bool {
 
 func (s *server) validateSelection(ctx context.Context, harness, model, effort string) (string, string, error) {
 	model, effort, err := validateModelAndEffort(harness, model, effort)
-	if err != nil || harness != "codex" {
+	if err != nil || (harness != "codex" && harness != "grok") {
 		return model, effort, err
 	}
-	info := s.codexInfo(ctx)
+	var info harnessInfo
+	if harness == "codex" {
+		info = s.codexInfo(ctx)
+	} else {
+		info = s.grokInfo(ctx)
+	}
 	if ctx.Err() != nil {
 		return "", "", ctx.Err()
 	}
 	// On discovery failure preserve existing explicit CLI arguments, or omit
-	// both flags so Codex can resolve its own configured defaults.
+	// both flags so the CLI can resolve its own configured defaults.
 	if len(info.Models) == 0 {
 		return model, effort, nil
 	}
@@ -243,9 +248,9 @@ func (s *server) validateSelection(ctx context.Context, harness, model, effort s
 			}
 		}
 		if effort != "" && !m.supports(effort) {
-			return "", "", errors.New("unsupported codex reasoning effort for this model")
+			return "", "", errors.New("unsupported " + harness + " reasoning effort for this model")
 		}
 		return model, effort, nil
 	}
-	return "", "", errors.New("unsupported codex model")
+	return "", "", errors.New("unsupported " + harness + " model")
 }

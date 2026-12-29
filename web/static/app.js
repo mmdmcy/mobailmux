@@ -1135,8 +1135,11 @@
 
   function computeContextTokens(u, harness) {
     if (!u || typeof u !== "object") return 0;
-    // Codex input totals include earlier calls, even when cache hits are excluded.
-    if (harness === "codex") return Number.isSafeInteger(u.context_tokens) && u.context_tokens > 0 ? u.context_tokens : 0;
+    // Codex and Grok aggregate multi-call input totals; only per-call context_tokens is accurate.
+    if (harness === "codex" || harness === "grok") {
+      return Number.isSafeInteger(u.context_tokens) && u.context_tokens > 0 ? u.context_tokens : 0;
+    }
+    if (Number.isSafeInteger(u.context_tokens) && u.context_tokens > 0) return u.context_tokens;
     const inp = Math.max(0, Number(u.input_tokens || 0));
     const cached = Math.max(0, Number(u.cache_read_tokens || u.cached_input_tokens || 0));
     const out = Math.max(0, Number(u.output_tokens || 0));
@@ -2743,11 +2746,23 @@
     return { efforts, selected };
   }
 
+  function harnessSupportsEffort(harnessId) {
+    const h = getHarnessMeta(harnessId);
+    if (h?.has_effort) return true;
+    return harnessId === "codex" || harnessId === "grok";
+  }
+
+  function harnessDefaultLabel(harnessId) {
+    if (harnessId === "codex") return "Codex CLI default";
+    if (harnessId === "grok") return "Grok CLI default";
+    return "Default";
+  }
+
   // Keep the subtitle, picker and sent arguments in agreement when a saved
   // effort disappears. Preserve explicit settings if discovery is offline.
   function turnSelection(session) {
-    if (session?.harness !== "codex") return session?.model ? { model: session.model } : {};
-    const h = getHarnessMeta("codex");
+    if (!harnessSupportsEffort(session?.harness)) return session?.model ? { model: session.model } : {};
+    const h = getHarnessMeta(session.harness);
     const model = session.model || h?.default_model || "";
     const effort = h?.models?.some(m => m.id === model)
       ? effortChoices(h, model, session.effort).selected
@@ -2780,7 +2795,7 @@
       select.add(new Option(savedLabel || current, current));
     }
     for (const model of models) select.add(new Option(model.label || model.id, model.id));
-    if (!select.length) select.add(new Option(harness?.id === "codex" ? "Codex CLI default" : "Default", ""));
+    if (!select.length) select.add(new Option(harnessDefaultLabel(harness?.id), ""));
     if (current) select.value = current;
     warning.textContent = harness?.model_warning || "";
     warning.hidden = !warning.textContent;
@@ -2813,7 +2828,7 @@
     const ctxTokens = latestContextTokens(state.messages, s.harness);
     const curModel = String(s.model || "");
     const curEffort = String(s.effort || "");
-    const changed = curModel !== state.lastTurnModel || (s.harness === "codex" && curEffort !== state.lastTurnEffort);
+    const changed = curModel !== state.lastTurnModel || (harnessSupportsEffort(s.harness) && curEffort !== state.lastTurnEffort);
     const show = ctxTokens >= 100000 && changed;
     el.modelSwitchHint.hidden = !show;
   }
@@ -2898,7 +2913,7 @@
       }
       patch.model = val;
     }
-    if (s.harness === "codex" && nextEffort !== undefined) {
+    if (harnessSupportsEffort(s.harness) && nextEffort !== undefined) {
       const val = String(nextEffort || "").trim();
       if (val !== String(s.effort || "")) {
         s.effort = val;
@@ -2920,11 +2935,11 @@
       el.chatModelLabel.textContent = "";
       return;
     }
-    if (s.harness === "codex") {
+    if (harnessSupportsEffort(s.harness)) {
       el.chatModelSelect.hidden = true;
-      const h = getHarnessMeta("codex");
+      const h = getHarnessMeta(s.harness);
       const { model, effort } = turnSelection(s);
-      const mLabel = formatModelLabel("codex", model, s.model_label || (model ? "" : "Codex CLI default"));
+      const mLabel = formatModelLabel(s.harness, model, s.model_label || (model ? "" : harnessDefaultLabel(s.harness)));
       const { efforts } = effortChoices(h, model, effort);
       const eLabel = efforts.find(e => e.id === effort)?.label || effort;
       const text = eLabel ? `${mLabel} · ${eLabel}` : mLabel;
@@ -2935,10 +2950,10 @@
     }
 
     el.chatModelLabel.hidden = true;
-    const h = getHarnessMeta("agy");
+    const h = getHarnessMeta(s.harness);
     const rawModels = (h && Array.isArray(h.models)) ? h.models : [];
     const curModel = String(s.model || "").trim();
-    const curLabel = curModel ? formatModelLabel("agy", curModel, s.model_label) : "Default";
+    const curLabel = curModel ? formatModelLabel(s.harness, curModel, s.model_label) : "Default";
     const opts = [];
     const seen = new Set();
     for (const m of rawModels) {
@@ -2985,13 +3000,14 @@
 
   function renderCodexControls() {
     const s = state.activeSession;
-    if (s?.harness !== "codex" || el.codexControls.dataset.session !== s.id) {
+    const hasEffort = harnessSupportsEffort(s?.harness);
+    if (!hasEffort || el.codexControls.dataset.session !== s.id) {
       showModelSettings(false);
       el.codexControls.dataset.session = s?.id || "";
       el.codexControls.dataset.warning = "";
     }
-    if (s?.harness !== "codex") return;
-    const h = getHarnessMeta("codex");
+    if (!hasEffort) return;
+    const h = getHarnessMeta(s.harness);
     fillModels(el.codexModelGroup, el.codexModelWarning, h, s.model, s.model_label);
     const { model, effort } = turnSelection(s);
     const choices = effortChoices(h, model, effort);
@@ -5668,7 +5684,7 @@
   }
 
   function refreshRejectedSelection(message) {
-    if (!/^(unsupported|invalid) codex (model|reasoning effort)/i.test(message || "")) return;
+    if (!/^(unsupported|invalid) (codex|grok) (model|reasoning effort)/i.test(message || "")) return;
     // Keep unsent text in the composer. Never retry a turn on a different model automatically.
     loadMeta().then(ok => {
       if (ok && el.newDialog.open && !pendingCreate) refreshNewChoices();
@@ -5746,7 +5762,8 @@
     if (!el.newDialog.open) el.newDialog.showModal();
     // Refresh a long-lived tab without blocking New or replacing a chosen folder.
     const empty = !state.meta.harnesses?.length;
-    if (empty || getHarnessMeta("codex")?.model_warning || Date.now() - metaLoadedAt >= 60000) {
+    const hasWarning = (state.meta.harnesses || []).some(h => Boolean(h?.model_warning));
+    if (empty || hasWarning || Date.now() - metaLoadedAt >= 60000) {
       loadMeta().then(ok => {
         if (!ok || !el.newDialog.open || pendingCreate) return;
         if (empty) return populate();
@@ -7697,14 +7714,14 @@
   });
   el.codexModelGroup.addEventListener("change", () => {
     const s = state.activeSession;
-    if (s?.harness !== "codex") return;
+    if (!harnessSupportsEffort(s?.harness)) return;
     const model = el.codexModelGroup.value;
-    const choices = effortChoices(getHarnessMeta("codex"), model, s.effort);
+    const choices = effortChoices(getHarnessMeta(s.harness), model, s.effort);
     handleModelOrEffortChange(model, choices.selected);
   });
   if (el.chatModelSelect) {
     el.chatModelSelect.addEventListener("change", () => {
-      if (!state.activeSession || state.activeSession.harness !== "agy") return;
+      if (!state.activeSession || harnessSupportsEffort(state.activeSession.harness)) return;
       handleModelOrEffortChange(el.chatModelSelect.value || "");
     });
   }

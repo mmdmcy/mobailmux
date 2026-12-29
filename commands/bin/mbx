@@ -38,6 +38,7 @@ Usage:
   mbx who [a-j] [--format json]
   mbx log <a-j> [-n N] [--format json]
   mbx peek <a-j> [-n N] [--format json]
+  mbx consult [--agents agy,codex,grok] [flags] <prompt...>
   mbx config [setting [value | --reset]] [--format json]
   mbx agent <program> [args...]
   mbx install-app <url> [--name NAME] [--dir DIR] [--dry-run] [--remove]
@@ -657,12 +658,12 @@ uuid_in() {
   grep -Eo '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' <<<"$1" | tail -n 1 || true
 }
 
-# The agent's own command name: "claude", "codex" or "agy", else nothing.
+# The agent's own command name: "claude", "codex", "agy" or "grok", else nothing.
 agent_name() {
   local first rest
   read -r first rest <<<"$1"
   case "${first##*/}" in
-    claude|codex|agy) printf '%s\n' "${first##*/}" ;;
+    claude|codex|agy|grok) printf '%s\n' "${first##*/}" ;;
     agy.*) printf 'agy\n' ;;
     node|bun)
       read -r first _ <<<"$rest"
@@ -695,13 +696,15 @@ agent_flags() {
     case "$agent:$word" in
       claude:--dangerously-skip-permissions|codex:--dangerously-bypass-approvals-and-sandbox|\
       codex:--yolo|codex:--full-auto|codex:--no-alt-screen|codex:--search|\
-      agy:--dangerously-skip-permissions|agy:--yolo|agy:--sandbox)
+      agy:--dangerously-skip-permissions|agy:--yolo|agy:--sandbox|\
+      grok:--always-approve|grok:--yolo|grok:--no-alt-screen)
         out+=("$word") ;;
-      codex:--sandbox=*|codex:--ask-for-approval=*|codex:--profile=*)
+      codex:--sandbox=*|codex:--ask-for-approval=*|codex:--profile=*|\
+      grok:--permission-mode=*|grok:--sandbox=*)
         out+=("$word") ;;
       codex:--sandbox|codex:-s|codex:--ask-for-approval|codex:-a|\
       claude:--model|claude:--permission-mode|codex:--model|codex:-m|codex:--profile|codex:-p|\
-      agy:--model)
+      agy:--model|grok:--model|grok:-m|grok:--effort|grok:--reasoning-effort|grok:--permission-mode|grok:--sandbox)
         out+=("$word")
         take_next=1 ;;
       *) break ;;
@@ -771,6 +774,68 @@ agy_home() {
   else
     printf '%s\n' "${ANTIGRAVITY_HOME:-$HOME/.gemini/antigravity-cli}"
   fi
+}
+
+grok_home() {
+  if [[ -n "$agent_home" ]]; then
+    printf '%s/.grok\n' "$agent_home"
+  else
+    printf '%s\n' "${GROK_HOME:-$HOME/.grok}"
+  fi
+}
+
+# A Grok Build process holds open lock files inside sessions/<encoded-cwd>/<uuid>/.
+grok_session_id() {
+  local pid="$1" fd target line lsof_bin=""
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 0
+  if [[ -d "/proc/$pid/fd" ]]; then
+    for fd in "/proc/$pid/fd"/*; do
+      target="$(readlink "$fd" 2>/dev/null || true)"
+      if [[ "$target" =~ /sessions/[^/]+/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/ ]]; then
+        printf '%s\n' "${BASH_REMATCH[1]}"
+        return 0
+      fi
+    done
+  else
+    lsof_bin="$(command -v lsof 2>/dev/null || true)"
+    [[ -n "$lsof_bin" || ! -x /usr/sbin/lsof ]] || lsof_bin=/usr/sbin/lsof
+    if [[ -n "$lsof_bin" ]]; then
+      while IFS= read -r line; do
+        if [[ "$line" =~ ^n.*/sessions/[^/]+/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/ ]]; then
+          printf '%s\n' "${BASH_REMATCH[1]}"
+          return 0
+        fi
+      done < <("$lsof_bin" -Fn -p "$pid" 2>/dev/null || true)
+    fi
+  fi
+  return 0
+}
+
+grok_session_dir() {
+  local id="$1" dir
+  for dir in "$(grok_home)"/sessions/*/"$id"; do
+    [[ -d "$dir" ]] || continue
+    printf '%s\n' "$dir"
+    return 0
+  done
+  return 1
+}
+
+grok_transcript() {
+  local dir file
+  dir="$(grok_session_dir "$1")" || return 1
+  file="$dir/updates.jsonl"
+  [[ -f "$file" ]] || return 1
+  printf '%s\n' "$file"
+}
+
+grok_title() {
+  local dir file
+  dir="$(grok_session_dir "$1")" || return 0
+  file="$dir/summary.json"
+  [[ -f "$file" && -r "$file" ]] || return 0
+  jq -c '((.generated_title // .session_summary // "") | tostring) as $t
+    | if ($t | length) > 0 then {aiTitle: $t} else empty end' "$file" 2>/dev/null || true
 }
 
 # An Antigravity CLI process holds an open lock file at presence/<uuid>.lock.
@@ -868,8 +933,14 @@ scan_slots() {
           [[ "$line" =~ \"sessionId\":\"([^\"]*)\" ]] && id="${BASH_REMATCH[1]}"
           [[ "$line" =~ \"cwd\":\"([^\"]*)\" ]] && path="${BASH_REMATCH[1]}"
         fi
-      elif [[ "$agent" == agy && -z "$id" ]]; then
-        id="$(agy_session_id "$pid")"
+      elif [[ "$agent" == agy ]]; then
+        local agy_fd_id
+        agy_fd_id="$(agy_session_id "$pid")"
+        [[ -n "$agy_fd_id" ]] && id="$agy_fd_id"
+      elif [[ "$agent" == grok ]]; then
+        local grok_fd_id
+        grok_fd_id="$(grok_session_id "$pid")"
+        [[ -n "$grok_fd_id" ]] && id="$grok_fd_id"
       fi
       [[ -n "$id" ]] || id=-
     fi
@@ -908,6 +979,10 @@ save_snapshot() {
       agy)
         cmd="agy$(agent_flags agy "$args" "$pid")"
         [[ "$id" == - ]] || cmd+=" --resume $id"
+        ;;
+      grok)
+        cmd="grok$(agent_flags grok "$args" "$pid")"
+        if [[ "$id" == - ]]; then cmd+=" --continue"; else cmd+=" --resume $id"; fi
         ;;
       *) cmd="" ;;
     esac
@@ -1840,6 +1915,28 @@ def entries:
           | {time: $t, from: "agy", kind: "tool", tool: (.name // "tool"), text: agy_tooltext}))
     end;'
 
+# shellcheck disable=SC2016
+grok_entries='
+def grok_time:
+  (.timestamp // 0) | if type == "number" and . > 0 then todateiso8601 else "" end;
+def entries:
+  select(.method == "session/update" and (.params.update | type) == "object")
+  | (grok_time) as $t
+  | .params.update
+  | if .sessionUpdate == "user_message_chunk" then
+      (.content.text // "" | tostring | sub("^\\s+"; "") | sub("\\s+$"; "")) as $text
+      | select($text != "")
+      | {time: $t, from: "user", kind: "prompt", text: $text}
+    elif .sessionUpdate == "agent_message_chunk" then
+      (.content.text // "" | tostring | sub("^\\s+"; "") | sub("\\s+$"; "")) as $text
+      | select($text != "")
+      | {time: $t, from: "grok", kind: "text", text: $text}
+    elif .sessionUpdate == "tool_call" then
+      {time: $t, from: "grok", kind: "tool", tool: (.toolName // .title // "tool"),
+       text: ((.rawInput // .title // "") | if type == "string" then . else tojson end)}
+      | select(.text != "")
+    else empty end;'
+
 # The last N conversation entries of a transcript, one JSON object per line,
 # optionally only one kind. It reads from the end and widens the window until
 # it has N entries or has read the whole file.
@@ -1849,6 +1946,7 @@ transcript_entries() {
     claude) program="$claude_entries" ;;
     codex) program="$codex_entries" ;;
     agy) program="$agy_entries" ;;
+    grok) program="$grok_entries" ;;
     *) return 0 ;;
   esac
   # shellcheck disable=SC2016
@@ -1894,6 +1992,14 @@ agent_info() {
             | jq -R -c --arg only prompt "$agy_entries fromjson? | entries | select(.kind == \$only)" 2>/dev/null \
             | head -n 1 || true)"
           prompt="$(transcript_entries agy "$file" 1 prompt)"
+        fi
+      fi
+      ;;
+    grok)
+      if [[ "$id" != - ]]; then
+        title="$(grok_title "$id")"
+        if file="$(grok_transcript "$id")"; then
+          prompt="$(transcript_entries grok "$file" 1 prompt)"
         fi
       fi
       ;;
@@ -1979,7 +2085,7 @@ agent_log() {
   IFS=$'\t' read -r _ _ agent pid id _ <<<"$row"
   agent_home="$(pid_home "$pid")"
   [[ "$agent" != - ]] \
-    || die "terminal $slot runs no Claude Code, Codex, or Antigravity session; mbx peek $slot shows its screen"
+    || die "terminal $slot runs no Claude Code, Codex, Antigravity, or Grok session; mbx peek $slot shows its screen"
   [[ "$id" != - ]] \
     || die "cannot tell which $agent session runs in terminal $slot; mbx peek $slot shows its screen"
   case "$agent" in
@@ -1989,6 +2095,8 @@ agent_log() {
       || die "no rollout file found for Codex thread $id; mbx peek $slot shows its screen" ;;
     agy) file="$(agy_transcript "$id")" \
       || die "no transcript found for Antigravity session $id; mbx peek $slot shows its screen" ;;
+    grok) file="$(grok_transcript "$id")" \
+      || die "no transcript found for Grok session $id; mbx peek $slot shows its screen" ;;
   esac
   entries="$(transcript_entries "$agent" "$file" "$want")"
   if [[ "$format" == json ]]; then
@@ -2030,6 +2138,25 @@ peek_slot() {
   else
     printf '%s\n' "$screen"
   fi
+}
+
+consult_command() {
+  local web_bin="${MBX_WEB_BIN:-}"
+  if [[ -z "$web_bin" ]]; then
+    web_bin="$(command -v mbx-web 2>/dev/null || true)"
+  fi
+  if [[ -z "$web_bin" ]]; then
+    local script_dir
+    script_dir="$(cd "$(dirname "$0")" && pwd)"
+    if [[ -x "$script_dir/mbx-web" ]]; then
+      web_bin="$script_dir/mbx-web"
+    elif [[ -x "$script_dir/../../web/mbx-web" ]]; then
+      web_bin="$script_dir/../../web/mbx-web"
+    fi
+  fi
+  [[ -n "$web_bin" && -x "$web_bin" ]] \
+    || die "mbx-web binary not found (install mbx-web or set MBX_WEB_BIN)"
+  exec "$web_bin" consult "$@"
 }
 
 install_app_valid_name() {
@@ -2273,6 +2400,10 @@ main() {
     history)
       shift
       web_history "$@"
+      ;;
+    consult)
+      shift
+      consult_command "$@"
       ;;
     who)
       shift

@@ -1887,6 +1887,18 @@ class MbxInstallAppTest(unittest.TestCase):
                 res = self.run_mbx(*bad_args, env_extra=env)
                 self.assertNotEqual(res.returncode, 0, bad_args)
 
+    def test_consult_delegates_to_mbx_web(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_web = Path(tmp) / "fake-mbx-web"
+            fake_web.write_text("#!/bin/sh\nprintf 'ARGS:%s\\n' \"$*\"\n")
+            fake_web.chmod(0o755)
+            res = self.run_mbx(
+                "consult", "--dry-run", "--agents", "grok,codex", "Review web/",
+                env_extra={"MBX_WEB_BIN": str(fake_web)},
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("ARGS:consult --dry-run --agents grok,codex Review web/", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

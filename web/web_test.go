@@ -69,7 +69,9 @@ func newTestServer(t *testing.T, agyBin, codexBin string) (*server, *httptest.Se
 		runs:     newRunManager(),
 		agyBin:   agyBin,
 		codexBin: codexBin,
+		grokBin:  filepath.Join(tmp, "missing-grok"),
 		agyBase:  filepath.Join(tmp, "agy-base"),
+		grokHome: filepath.Join(tmp, "grok-home"),
 	}
 	ts := httptest.NewServer(srv.handler())
 	t.Cleanup(ts.Close)
