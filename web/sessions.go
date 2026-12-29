@@ -105,6 +105,7 @@ type QueuedMessage struct {
 
 // Usage captures token counts reported by a CLI harness.
 type Usage struct {
+	ContextTokens   int64 `json:"context_tokens,omitempty"`
 	InputTokens     int64 `json:"input_tokens,omitempty"`
 	OutputTokens    int64 `json:"output_tokens,omitempty"`
 	ThinkingTokens  int64 `json:"thinking_tokens,omitempty"`

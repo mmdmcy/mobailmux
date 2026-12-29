@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const CLIENT_SHELL_VERSION = "mbx-web-shell-v43";
+  const CLIENT_SHELL_VERSION = "mbx-web-shell-v44";
   const SHELL_RELOAD_GUARD_KEY = "mbx-web-reloaded-for";
   const REOPEN_SESSION_KEY = "mbx-web-reopen-session";
   const COLLAPSED_GROUPS_KEY = "mbx-web-collapsed-groups";
@@ -1060,24 +1060,29 @@
     return svg;
   }
 
-  function formatUsage(u) {
+  function formatUsage(u, harness) {
     if (!u) return "";
     const parts = [];
     if (u.input_tokens) parts.push(`${u.input_tokens.toLocaleString()} in`);
     if (u.cache_read_tokens) parts.push(`${u.cache_read_tokens.toLocaleString()} cached`);
     if (u.output_tokens) parts.push(`${u.output_tokens.toLocaleString()} out`);
+    if (harness === "codex" && parts.length) {
+      const ctx = computeContextTokens(u, harness);
+      return (ctx ? ctx.toLocaleString() + " ctx · " : "") + "Cumulative " + parts.join(" / ");
+    }
     return parts.join(" / ");
   }
 
   function computeContextTokens(u, harness) {
     if (!u || typeof u !== "object") return 0;
+    // Codex input totals include earlier calls, even when cache hits are excluded.
+    if (harness === "codex") return Number.isSafeInteger(u.context_tokens) && u.context_tokens > 0 ? u.context_tokens : 0;
     const inp = Math.max(0, Number(u.input_tokens || 0));
     const cached = Math.max(0, Number(u.cache_read_tokens || u.cached_input_tokens || 0));
     const out = Math.max(0, Number(u.output_tokens || 0));
     const tot = Math.max(0, Number(u.total_tokens || 0));
     if (inp > 0 || cached > 0) {
-      // OpenAI Codex input_tokens already includes cached_input_tokens.
-      return harness === "codex" ? Math.max(inp, cached) : inp + cached;
+      return inp + cached;
     }
     return Math.max(0, tot - out);
   }
@@ -1105,12 +1110,14 @@
     for (let i = messages.length - 1; i >= 0; i--) {
       const m = messages[i];
       if (!m || m.role !== "assistant") continue;
+      if (harness === "codex" && !m.usage) return null;
       if (!latestAssistantTs && m.created_at) {
         const ts = new Date(m.created_at).getTime();
         if (Number.isFinite(ts) && ts > 0) latestAssistantTs = ts;
       }
       if (!usageMsg && m.usage) {
         const t = computeContextTokens(m.usage, harness);
+        if (!t && harness === "codex") return null;
         if (t > 0) {
           usageMsg = m;
           tokens = t;
@@ -2284,9 +2291,9 @@
     if (!Array.isArray(messages) || messages.length === 0) return 0;
     for (let i = messages.length - 1; i >= 0; i--) {
       const m = messages[i];
-      if (!m || m.role !== "assistant" || !m.usage) continue;
+      if (!m || m.role !== "assistant") continue;
       const t = computeContextTokens(m.usage, harness || "");
-      if (t > 0) return t;
+      if (t > 0 || harness === "codex") return t;
     }
     return 0;
   }
@@ -2936,7 +2943,7 @@
     }
     wrap.appendChild(body);
 
-    const usageText = formatUsage(msg.usage);
+    const usageText = formatUsage(msg.usage, state.activeSession?.harness);
     const assistantTime = !isStreamingLast ? buildMessageTimeEl(msg.created_at) : null;
     if (!isStreamingLast && (assistantTime || usageText || msg.text)) {
       const footer = document.createElement("div");
@@ -3019,7 +3026,7 @@
       toolSig += `,${t.id || i}:${t.name || ""}:${t.status || ""}:${(t.input || "").length}:${(t.output || "").length}:${(t.error || "").length}`;
     }
     const u = m.usage;
-    const usageSig = u ? `${u.input_tokens || 0}/${u.output_tokens || 0}` : "";
+    const usageSig = u ? `${u.input_tokens || 0}/${u.output_tokens || 0}/${u.context_tokens || 0}` : "";
     return `${m.id || ""}|${m.role || ""}|${m.live ? 1 : 0}|${m.stop_reason || ""}|c${m.created_at || ""}|t${txt.length}:${txt.slice(-32)}|k${thk.length}:${thk.slice(-24)}|${toolSig}|${usageSig}`;
   }
 

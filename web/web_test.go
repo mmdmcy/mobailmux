@@ -988,7 +988,7 @@ func TestIsAgySessionLockedAndPresenceAPI(t *testing.T) {
 func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 	checks := map[string][]string{
 		"static/sw.js": {
-			"mbx-web-shell-v43",
+			"mbx-web-shell-v44",
 			"/auth/",
 			"Response.error()",
 		},
@@ -2599,6 +2599,21 @@ const sandbox = {
 sandbox.window = sandbox;
 
 vm.runInNewContext(appSrc, sandbox, { filename: "app.js" });
+const ui = sandbox.window.__mbxWeb;
+const codexUsage = { input_tokens: 11892595, cache_read_tokens: 11770259, output_tokens: 23087 };
+const historyRows = [210000, 130207].map(context_tokens => ({role:"assistant", usage:{...codexUsage, context_tokens}}));
+const notice = () => ui.buildContextNotice(historyRows, {harness:"codex"}, false);
+assert.equal(ui.latestContextTokens(historyRows, "codex"), 130207);
+assert.equal(notice(), null);
+delete historyRows[1].usage.context_tokens;
+assert.equal(notice(), null);
+assert.equal(ui.latestContextTokens(historyRows, "codex"), 0);
+historyRows[1].usage = null;
+assert.equal(notice(), null);
+assert.equal(ui.latestContextTokens(historyRows, "codex"), 0);
+historyRows.pop();
+assert.equal(notice().tokens, 210000);
+assert.equal(ui.computeContextTokens({input_tokens:12,cache_read_tokens:8}, "agy"), 20);
 
 function maxTop() {
   return Math.max(0, messagesWrap.scrollHeight - messagesWrap.clientHeight);
@@ -2751,7 +2766,7 @@ assert.ok(src.includes("assistantMsg.created_at = new Date().toISOString()"), "S
 const start = src.indexOf("const SHORT_MONTHS =");
 const end = src.indexOf("function buildMessageTimeEl(");
 assert.ok(start > 0 && end > start, "timestamp helper slice not found");
-const ctx = vm.createContext({});
+const ctx = vm.createContext({ Date });
 vm.runInContext(src.slice(start, end), ctx);
 
 const now = new Date(2026, 11, 28, 8, 30, 0); // 2026-12-28 08:30 local

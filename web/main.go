@@ -995,7 +995,17 @@ func (s *server) loadSessionWindow(sess *Session, limit int, hasBefore bool, bef
 			return agyWin, nil
 		}
 	}
-	return readLocalWindow(localPath, history, limit, hasBefore, before)
+	win, err := readLocalWindow(localPath, history, limit, hasBefore, before)
+	if err == nil && sess.Harness == "codex" && !hasBefore {
+		for i := len(win.Messages) - 1; i >= 0; i-- {
+			m := win.Messages[i]
+			if m.Role == "assistant" && m.Usage != nil {
+				attachCodexContext(sess.ExternalID, m.Usage)
+				break
+			}
+		}
+	}
+	return win, err
 }
 
 func (s *server) listSessionSubagents(ctx context.Context, sess *Session, activeRun *ActiveRunSnapshot, pres presenceSnapshot) []SubagentInfo {
@@ -1459,6 +1469,12 @@ func (s *server) runSessionTurnAsync(runCtx context.Context, cancelRun context.C
 					}
 				}
 			case "delta", "thinking", "tool", "usage":
+				if sess.Harness == "codex" && ev.Type == "usage" {
+					extMu.Lock()
+					id := savedExtID
+					extMu.Unlock()
+					attachCodexContext(id, ev.Usage)
+				}
 				run.recordEvent(ev)
 				if sess.Harness == "agy" && ev.Type == "tool" && ev.Tool != nil &&
 					strings.Contains(strings.ToLower(ev.Tool.Name), "subagent") {
