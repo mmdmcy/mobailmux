@@ -1,7 +1,9 @@
 (() => {
   "use strict";
 
-  const CLIENT_SHELL_VERSION = "mbx-web-shell-v46";
+  const CLIENT_SHELL_VERSION = "mbx-web-shell-v47";
+  const FOLDER_PREVIEW_LIMIT = 3;
+  const FOLDER_LOAD_MORE_STEP = 10;
   const DICTATION_START_TIMEOUT_MS = 6000;
   const DICTATION_IDLE_TIMEOUT_MS = 15000;
   const SHELL_RELOAD_GUARD_KEY = "mbx-web-reloaded-for";
@@ -234,6 +236,7 @@
     sessionsController: null,
     scrollPositions: new Map(), // Map<sessionId, { atBottom: boolean, scrollTop: number }>
     collapsedGroups: loadCollapsedGroups(),
+    folderLimits: new Map(),
     selectedCwd: "",
     cwdFilter: "",
     cwdActiveIdx: -1,
@@ -1954,6 +1957,7 @@
       state.activeId || "",
       String(minuteBucket),
       String(state.collapsedGroups.size),
+      Array.from(state.folderLimits.entries()).map(([k, v]) => `${k}:${v}`).join(","),
     ];
     for (let i = 0; i < list.length; i++) {
       const s = list[i];
@@ -2222,8 +2226,56 @@
       const itemsWrap = document.createElement("div");
       itemsWrap.className = "session-group-items";
 
-      for (const s of group.items) {
+      const baseLimit = state.folderLimits.get(group.key) || FOLDER_PREVIEW_LIMIT;
+      const expanded = baseLimit > FOLDER_PREVIEW_LIMIT;
+      const showAll = q !== "" || sf === "active";
+      let visibleItems = group.items;
+      let hiddenCount = 0;
+      if (!showAll && group.items.length > baseLimit) {
+        const picked = new Set();
+        for (let i = 0; i < Math.min(baseLimit, group.items.length); i++) {
+          picked.add(group.items[i].id);
+        }
+        for (const s of group.items) {
+          if (isSessionRunning(s) || s.id === state.activeId) {
+            picked.add(s.id);
+          }
+        }
+        visibleItems = group.items.filter((s) => picked.has(s.id));
+        hiddenCount = group.items.length - visibleItems.length;
+      }
+
+      for (const s of visibleItems) {
         itemsWrap.appendChild(buildSessionRow(s, false));
+      }
+
+      if (!showAll && (hiddenCount > 0 || (expanded && group.items.length > FOLDER_PREVIEW_LIMIT))) {
+        const moreRow = document.createElement("div");
+        moreRow.className = "folder-more-row";
+        if (hiddenCount > 0) {
+          const moreBtn = document.createElement("button");
+          moreBtn.type = "button";
+          moreBtn.className = "folder-more-btn";
+          moreBtn.textContent = `Show more (${hiddenCount})`;
+          moreBtn.addEventListener("click", () => {
+            const nextLimit = Math.max(baseLimit, visibleItems.length) + FOLDER_LOAD_MORE_STEP;
+            state.folderLimits.set(group.key, nextLimit);
+            renderSessions(true);
+          });
+          moreRow.appendChild(moreBtn);
+        }
+        if (expanded) {
+          const lessBtn = document.createElement("button");
+          lessBtn.type = "button";
+          lessBtn.className = "folder-more-btn folder-less-btn";
+          lessBtn.textContent = hiddenCount > 0 ? "Less" : "Show fewer";
+          lessBtn.addEventListener("click", () => {
+            state.folderLimits.delete(group.key);
+            renderSessions(true);
+          });
+          moreRow.appendChild(lessBtn);
+        }
+        itemsWrap.appendChild(moreRow);
       }
 
       det.appendChild(itemsWrap);
@@ -6495,6 +6547,7 @@
     state.nextBefore = 0;
     state.dismissedTerminalNotices.clear();
     state.dismissedContextNotices.clear();
+    state.folderLimits.clear();
     renderSessions();
     renderHeader();
     renderMessages();

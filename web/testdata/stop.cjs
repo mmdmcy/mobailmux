@@ -225,6 +225,40 @@ async function test(browser) {
     assert.equal(await titles.last().innerText(), "codex");
     await page.selectOption("#session-sort", "title");
     assert.equal(await titles.first().innerText(), "codex");
+    await page.selectOption("#session-sort", "recent");
+
+    // Per-folder cap: show 3 most recent by default with Show more / Show fewer.
+    await page.evaluate(async (cwd) => {
+      for (const title of ["older-four", "older-five"]) {
+        const res = await fetch("/api/sessions", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ harness: "codex", cwd, title }),
+        });
+        if (!res.ok) throw new Error("seed session failed: " + res.status);
+      }
+    }, chat.cwd);
+    await page.click("#btn-refresh");
+    const moreBtn = page.locator(".session-group .folder-more-btn").first();
+    await moreBtn.waitFor();
+    assert.equal(await moreBtn.innerText(), "Show more (2)");
+    assert.equal(await page.locator(".session-group .session-item").count(), 3);
+    // Search bypasses the 3-item cap so older matches are never hidden.
+    await page.fill("#session-search", "codex");
+    await page.waitForFunction(() => document.querySelectorAll(".session-group .session-item").length === 5);
+    assert.equal(await page.locator(".session-group .folder-more-btn").count(), 0);
+    await page.fill("#session-search", "");
+    await moreBtn.waitFor();
+    assert.equal(await page.locator(".session-group .session-item").count(), 3);
+    // Expand with Show more, then collapse back with Show fewer.
+    await moreBtn.click();
+    assert.equal(await page.locator(".session-group .session-item").count(), 5);
+    const lessBtn = page.locator(".session-group .folder-less-btn");
+    assert.equal(await lessBtn.innerText(), "Show fewer");
+    await lessBtn.click();
+    assert.equal(await page.locator(".session-group .session-item").count(), 3);
+    assert.equal(await moreBtn.innerText(), "Show more (2)");
+
     // Full New chat button restores workspace folder picker.
     await page.click("#btn-new-session");
     assert.equal(await page.isVisible("#new-cwd-field"), true);

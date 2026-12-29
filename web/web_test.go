@@ -989,7 +989,7 @@ func TestIsAgySessionLockedAndPresenceAPI(t *testing.T) {
 func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 	checks := map[string][]string{
 		"static/sw.js": {
-			"mbx-web-shell-v46",
+			"mbx-web-shell-v47",
 			"/auth/",
 			"Response.error()",
 		},
@@ -1005,6 +1005,7 @@ func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 			".status-dot",
 			".status-cancel-btn",
 			".mic-icon-stop",
+			".folder-more-btn",
 			".msg-empty-done",
 			".disclosure-hint",
 			".call-bar",

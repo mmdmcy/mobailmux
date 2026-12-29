@@ -3753,6 +3753,48 @@ a:focus-visible {
   background: var(--bg-surface);
 }
 
+.folder-more-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.folder-more-btn {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 34px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  border: 1px dashed var(--border-strong);
+  background: transparent;
+  color: var(--ink-muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.folder-more-btn:hover,
+.folder-more-btn:focus-visible {
+  color: var(--ink-primary);
+  background: rgba(255, 255, 255, 0.045);
+  border-color: var(--ink-subtle);
+}
+
+.folder-less-btn:not(:only-child) {
+  flex: 0 0 auto;
+}
+
+@media (max-width: 820px), (pointer: coarse) {
+  .folder-more-btn {
+    min-height: 38px;
+  }
+}
+
 .session-group-header {
   padding: 0 0 0 8px;
   min-height: 44px;
