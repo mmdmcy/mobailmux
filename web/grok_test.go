@@ -103,6 +103,22 @@ func TestParseGrokLine(t *testing.T) {
 		t.Fatalf("usage parse mismatch: %+v", evs)
 	}
 
+	// Real grok 1.0.x per-call usage events tag with signature (no messageId).
+	evs = parseGrokLine(`{"type":"usage","signature":"abc123sig","usage":{"input_tokens":11483,"cache_read_input_tokens":10112,"output_tokens":81,"reasoning_tokens":80}}`)
+	if len(evs) != 1 || evs[0].Type != "usage" || evs[0].Usage.ContextTokens != 21595 || evs[0].Usage.InputTokens != 21595 {
+		t.Fatalf("signature-tagged usage should set context_tokens: %+v", evs)
+	}
+
+	// Grok write / search_replace tool_call_update extracts concise summary instead of raw JSON.
+	evs = parseGrokLine(`{"type":"tool_call_update","toolCallId":"c2","status":"completed","content":[{"type":"diff","path":"/tmp/hello.txt","oldText":"","newText":"hi\n"}],"rawOutput":{"type":"SearchReplace","EditsApplied":{"tool_output_for_prompt_concise":"The file /tmp/hello.txt has been created."}}}`)
+	if len(evs) != 1 || evs[0].Type != "tool" || evs[0].Tool.Output != "The file /tmp/hello.txt has been created." {
+		t.Fatalf("write tool output parse mismatch: %+v", evs)
+	}
+
+	if got := extractToolTargetHint(`{"target_file":"/home/user/repo/web/go.mod"}`); got != "go.mod" {
+		t.Fatalf("expected target_file hint 'go.mod', got %q", got)
+	}
+
 	evs = parseGrokLine(`{"type":"usage","usage":{"input_tokens":5000,"cache_read_input_tokens":2000,"output_tokens":50}}`)
 	if len(evs) != 1 || evs[0].Type != "usage" || evs[0].Usage.ContextTokens != 0 {
 		t.Fatalf("untagged aggregate usage should not set context_tokens: %+v", evs)

@@ -1643,10 +1643,12 @@ func normalizeGrokToolStatus(status string) string {
 
 func extractGrokToolOutput(rawOutput json.RawMessage, content []json.RawMessage) string {
 	var parts []string
+	var diffPaths []string
 	for _, block := range content {
 		var item struct {
 			Type    string `json:"type"`
 			Text    string `json:"text"`
+			Path    string `json:"path"`
 			Content struct {
 				Text string `json:"text"`
 			} `json:"content"`
@@ -1656,11 +1658,38 @@ func extractGrokToolOutput(rawOutput json.RawMessage, content []json.RawMessage)
 				parts = append(parts, t)
 			} else if t := strings.TrimSpace(item.Content.Text); t != "" {
 				parts = append(parts, t)
+			} else if item.Type == "diff" && strings.TrimSpace(item.Path) != "" {
+				diffPaths = append(diffPaths, strings.TrimSpace(item.Path))
 			}
 		}
 	}
 	if len(parts) > 0 {
 		return truncateText(strings.Join(parts, "\n"), 2000)
+	}
+	if len(rawOutput) > 0 {
+		var meta struct {
+			OutputForPrompt string `json:"output_for_prompt"`
+			EditsApplied    *struct {
+				Concise string `json:"tool_output_for_prompt_concise"`
+				Prompt  string `json:"tool_output_for_prompt"`
+			} `json:"EditsApplied"`
+		}
+		if err := json.Unmarshal(rawOutput, &meta); err == nil {
+			if meta.EditsApplied != nil {
+				if s := strings.TrimSpace(meta.EditsApplied.Concise); s != "" {
+					return truncateText(s, 2000)
+				}
+				if s := strings.TrimSpace(meta.EditsApplied.Prompt); s != "" {
+					return truncateText(s, 2000)
+				}
+			}
+			if s := strings.TrimSpace(meta.OutputForPrompt); s != "" {
+				return truncateText(s, 2000)
+			}
+		}
+	}
+	if len(diffPaths) > 0 {
+		return truncateText("Updated "+strings.Join(diffPaths, ", "), 2000)
 	}
 	if s := strings.TrimSpace(rawOrString(rawOutput)); s != "" && s != "{}" && s != "[]" {
 		return truncateText(s, 2000)
@@ -1674,6 +1703,7 @@ func parseGrokLine(line string) []StreamEvent {
 		Data       string            `json:"data"`
 		Text       string            `json:"text"`
 		MessageID  string            `json:"messageId"`
+		Signature  string            `json:"signature"`
 		ToolCallID string            `json:"toolCallId"`
 		ToolName   string            `json:"toolName"`
 		Title      string            `json:"title"`
@@ -1742,9 +1772,10 @@ func parseGrokLine(line string) []StreamEvent {
 		})
 	case "usage":
 		// Only treat a usage event as single-call context size when Grok tags it
-		// with a per-response messageId; untagged daemon/turn-total usage lines
-		// aggregate across tool calls.
-		if u := env.Usage.toUsage(strings.TrimSpace(env.MessageID) != ""); u != nil {
+		// with a per-response messageId or signature; untagged daemon/turn-total
+		// usage lines aggregate across tool calls.
+		isSingleCall := strings.TrimSpace(env.MessageID) != "" || strings.TrimSpace(env.Signature) != ""
+		if u := env.Usage.toUsage(isSingleCall); u != nil {
 			out = append(out, StreamEvent{Type: "usage", Usage: u})
 		}
 	case "end":
@@ -1830,7 +1861,7 @@ func extractToolTargetHint(input string) string {
 					}
 				}
 			}
-			for _, k := range []string{"Path", "path", "file_path", "TargetFile", "DirectoryPath", "SearchPath"} {
+			for _, k := range []string{"Path", "path", "file_path", "target_file", "TargetFile", "target_directory", "relative_workspace_path", "DirectoryPath", "SearchPath"} {
 				if v, ok := obj[k].(string); ok {
 					if u := unquoteToolValue(v); u != "" {
 						clean := strings.TrimRight(u, "/")

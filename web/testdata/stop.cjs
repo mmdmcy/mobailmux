@@ -502,7 +502,30 @@ async function test(browser) {
         next_before: 0,
         messages: [
           { id: "m-u1", role: "user", text: "Run two audits", created_at: nowIso },
-          { id: "m-a1", role: "assistant", text: "Mother conversation reply stays intact.", created_at: nowIso },
+          {
+            id: "m-a1",
+            role: "assistant",
+            text: [
+              "Mother conversation reply stays intact.",
+              "",
+              "1. Run this command:",
+              "",
+              "   ```bash",
+              "   mkdir -p ~/example && echo ok",
+              "   ```",
+              "",
+              "````markdown",
+              "```txt",
+              "nested fence",
+              "```",
+              "````",
+              "",
+              "  ~~~sh",
+              "  echo tilde",
+              "  ~~~",
+            ].join("\n"),
+            created_at: nowIso,
+          },
         ],
         subagents: [
           { id: "sub-audit-1", role: "QA Auditor", type_name: "research", model: "Gemini Helium (High)", status: "done", step_count: 3, current_activity: "Audit complete" },
@@ -555,6 +578,14 @@ async function test(browser) {
     await page.waitForSelector("#subagent-switcher .thread-tab");
     assert.equal(await page.locator("#subagent-switcher .thread-tab").count(), 3);
     assert.equal(await page.getByText("Mother conversation reply stays intact.").isVisible(), true);
+    // Indented, 4-backtick, and tilde fenced code blocks must all render as .code-block (never raw ``` text).
+    assert.equal(await page.locator(".msg-assistant .code-block").count(), 3);
+    const codeTexts = await page.locator(".msg-assistant .code-block pre code").allTextContents();
+    assert.equal(codeTexts[0], "mkdir -p ~/example && echo ok");
+    assert.ok(codeTexts[1].includes("nested fence"));
+    assert.equal(codeTexts[2], "echo tilde");
+    const rawParas = await page.locator(".msg-assistant .msg-body p").allTextContents();
+    assert.ok(!rawParas.some(p => p.includes("```") || p.includes("~~~")), "raw fence leaked into paragraph: " + JSON.stringify(rawParas));
     // Switch to subagent 1.
     await page.locator('#subagent-switcher .thread-tab[data-thread="sub-audit-1"]').click();
     await page.waitForSelector(".subagent-view-banner");

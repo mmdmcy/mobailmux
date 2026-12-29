@@ -530,7 +530,7 @@
               if (v) return truncateHint(v, 44);
             }
           }
-          for (const k of ["Path", "path", "file_path", "TargetFile", "DirectoryPath", "SearchPath"]) {
+          for (const k of ["Path", "path", "file_path", "target_file", "TargetFile", "target_directory", "relative_workspace_path", "DirectoryPath", "SearchPath"]) {
             if (typeof obj[k] === "string") {
               const v = unquoteToolValue(obj[k]);
               if (v) return truncateHint(basename(v), 40);
@@ -1279,7 +1279,7 @@
     if (u.input_tokens) parts.push(`${u.input_tokens.toLocaleString()} in`);
     if (u.cache_read_tokens) parts.push(`${u.cache_read_tokens.toLocaleString()} cached`);
     if (u.output_tokens) parts.push(`${u.output_tokens.toLocaleString()} out`);
-    if (harness === "codex" && parts.length) {
+    if ((harness === "codex" || harness === "grok") && parts.length) {
       const ctx = computeContextTokens(u, harness);
       return (ctx ? ctx.toLocaleString() + " ctx · " : "") + "Cumulative " + parts.join(" / ");
     }
@@ -1511,6 +1511,39 @@
     appendInline(li, rawText);
   }
 
+  function parseFenceOpen(line) {
+    const m = line.match(/^([ \t]*)(`{3,}|~{3,})(.*)$/);
+    if (!m) return null;
+    const ch = m[2][0];
+    const info = m[3];
+    // CommonMark: backtick fence info strings cannot contain backticks.
+    if (ch === "`" && info.includes("`")) return null;
+    return {
+      indentLen: m[1].length,
+      ch,
+      len: m[2].length,
+      lang: info.trim(),
+    };
+  }
+
+  function isFenceClose(line, ch, len) {
+    const trimmed = line.trim();
+    if (trimmed.length < len) return false;
+    for (let k = 0; k < trimmed.length; k++) {
+      if (trimmed[k] !== ch) return false;
+    }
+    return true;
+  }
+
+  function stripFenceIndent(line, indentLen) {
+    if (indentLen <= 0 || !line) return line;
+    let drop = 0;
+    while (drop < indentLen && drop < line.length && (line[drop] === " " || line[drop] === "\t")) {
+      drop++;
+    }
+    return drop > 0 ? line.slice(drop) : line;
+  }
+
   // --- Safe DOM Markdown renderer (zero innerHTML with untrusted data) ---
   function renderMarkdown(text) {
     const frag = document.createDocumentFragment();
@@ -1522,18 +1555,17 @@
     while (i < lines.length) {
       const line = lines[i];
 
-      // Fenced code block
-      const fence = line.match(/^```([^`]*)$/);
+      // Fenced code block (supports optional leading indentation, 3+ backticks, or 3+ tildes)
+      const fence = parseFenceOpen(line);
       if (fence) {
-        const lang = fence[1].trim();
         const codeLines = [];
         i++;
-        while (i < lines.length && !/^```/.test(lines[i])) {
-          codeLines.push(lines[i]);
+        while (i < lines.length && !isFenceClose(lines[i], fence.ch, fence.len)) {
+          codeLines.push(stripFenceIndent(lines[i], fence.indentLen));
           i++;
         }
         if (i < lines.length) i++;
-        frag.appendChild(buildCodeBlock(codeLines.join("\n"), lang));
+        frag.appendChild(buildCodeBlock(codeLines.join("\n"), fence.lang));
         continue;
       }
 
@@ -1658,7 +1690,7 @@
       while (
         i < lines.length &&
         lines[i].trim() !== "" &&
-        !/^```/.test(lines[i]) &&
+        !parseFenceOpen(lines[i]) &&
         !/^#{1,6}\s+/.test(lines[i]) &&
         !/^(\*\s*){3,}$|^(-{3,})$|^(_\s*){3,}$/.test(lines[i].trim()) &&
         !isTableStart(lines, i) &&
