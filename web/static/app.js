@@ -216,6 +216,8 @@
     openDisclosures: new Set(),
     subagents: [],
     subagentsExpanded: false,
+    subagentsDoneExpanded: false,
+    subagentSwitcherDoneExpanded: false,
     subagentsUserToggled: false,
     subagentsUserOpened: false,
     subagentsDismissed: false,
@@ -4358,7 +4360,7 @@
 
   function renderSubagentSwitcher() {
     if (!el.subagentSwitcher) return;
-    const subs = state.subagents || [];
+    const subs = (state.subagents || []).filter((s) => s && s.id);
     if (!state.activeSession || (subs.length === 0 && !state.viewingSubagentId)) {
       el.subagentSwitcher.hidden = true;
       el.subagentSwitcher.textContent = "";
@@ -4384,8 +4386,7 @@
     });
     el.subagentSwitcher.appendChild(mainBtn);
 
-    for (const sub of subs) {
-      if (!sub || !sub.id) continue;
+    const buildSubPill = (sub) => {
       const isActive = state.viewingSubagentId === sub.id;
       const btn = document.createElement("button");
       btn.type = "button";
@@ -4405,7 +4406,60 @@
         if (state.viewingSubagentId === sub.id) return;
         openSubagentView(sub.id);
       });
-      el.subagentSwitcher.appendChild(btn);
+      return btn;
+    };
+
+    const activeSubs = subs.filter((s) => isSubagentActiveStatus(s.status));
+    const inactiveSubs = subs.filter((s) => !isSubagentActiveStatus(s.status));
+    const collapseInactive = inactiveSubs.length > 0 && (activeSubs.length > 0 || inactiveSubs.length > 2);
+
+    for (const sub of activeSubs) {
+      el.subagentSwitcher.appendChild(buildSubPill(sub));
+    }
+
+    if (!collapseInactive) {
+      for (const sub of inactiveSubs) {
+        el.subagentSwitcher.appendChild(buildSubPill(sub));
+      }
+      return;
+    }
+
+    // Keep the currently viewed finished subagent pinned as a visible pill even when Done is collapsed.
+    const viewedInactive = !state.subagentSwitcherDoneExpanded && state.viewingSubagentId
+      ? inactiveSubs.find((s) => s.id === state.viewingSubagentId)
+      : null;
+    if (viewedInactive) {
+      el.subagentSwitcher.appendChild(buildSubPill(viewedInactive));
+    }
+
+    const hiddenCount = viewedInactive ? inactiveSubs.length - 1 : inactiveSubs.length;
+    if (hiddenCount > 0 || state.subagentSwitcherDoneExpanded) {
+      const hasError = inactiveSubs.some((s) => String(s.status || "").toLowerCase() === "error");
+      const groupBtn = document.createElement("button");
+      groupBtn.type = "button";
+      groupBtn.className = "thread-tab thread-tab-group" + (state.subagentSwitcherDoneExpanded ? " expanded" : "");
+      groupBtn.dataset.threadGroup = "done";
+      groupBtn.setAttribute("aria-expanded", state.subagentSwitcherDoneExpanded ? "true" : "false");
+      const gDot = document.createElement("span");
+      gDot.className = "thread-tab-dot " + (hasError ? "error" : "done");
+      gDot.setAttribute("aria-hidden", "true");
+      const gLbl = document.createElement("span");
+      gLbl.className = "thread-tab-label";
+      gLbl.textContent = state.subagentSwitcherDoneExpanded
+        ? `Done (${inactiveSubs.length}) ▴`
+        : `Done (${hiddenCount}) ▾`;
+      groupBtn.append(gDot, gLbl);
+      groupBtn.addEventListener("click", () => {
+        state.subagentSwitcherDoneExpanded = !state.subagentSwitcherDoneExpanded;
+        renderSubagentSwitcher();
+      });
+      el.subagentSwitcher.appendChild(groupBtn);
+    }
+
+    if (state.subagentSwitcherDoneExpanded) {
+      for (const sub of inactiveSubs) {
+        el.subagentSwitcher.appendChild(buildSubPill(sub));
+      }
     }
   }
 
@@ -4721,6 +4775,7 @@
     const subParts = [
       state.activeId || "",
       state.subagentsExpanded ? "1" : "0",
+      state.subagentsDoneExpanded ? "1" : "0",
       runningCount === 0 ? "1" : "0",
       String(subs.length),
     ];
@@ -4771,7 +4826,7 @@
 
     const now = Date.now();
     const frag = document.createDocumentFragment();
-    for (const sub of subs) {
+    const buildSubagentCard = (sub) => {
       const card = document.createElement("div");
       card.className = "subagent-card";
       card.dataset.status = sub.status || "done";
@@ -4951,7 +5006,55 @@
         card.appendChild(det);
       }
 
-      frag.appendChild(card);
+      return card;
+    };
+
+    const activeSubs = subs.filter((s) => isSubagentActiveStatus(s.status));
+    const inactiveSubs = subs.filter((s) => !isSubagentActiveStatus(s.status));
+    const groupInactive = inactiveSubs.length > 0 && (activeSubs.length > 0 || inactiveSubs.length > 2);
+
+    for (const sub of activeSubs) {
+      frag.appendChild(buildSubagentCard(sub));
+    }
+
+    if (!groupInactive) {
+      for (const sub of inactiveSubs) {
+        frag.appendChild(buildSubagentCard(sub));
+      }
+    } else {
+      const doneGroup = document.createElement("details");
+      doneGroup.className = "subagents-done-group";
+      doneGroup.open = Boolean(state.subagentsDoneExpanded);
+      const doneSum = document.createElement("summary");
+      doneSum.className = "subagents-done-summary";
+      const doneLeft = document.createElement("span");
+      doneLeft.className = "subagents-done-left";
+      const doneDot = document.createElement("span");
+      const groupErrors = inactiveSubs.filter((s) => s.status === "error").length;
+      doneDot.className = "thread-tab-dot " + (groupErrors > 0 ? "error" : "done");
+      doneDot.setAttribute("aria-hidden", "true");
+      const doneLabel = document.createElement("span");
+      doneLabel.textContent = groupErrors > 0
+        ? `Done (${inactiveSubs.length} · ${groupErrors} failed)`
+        : `Done (${inactiveSubs.length})`;
+      doneLeft.append(doneDot, doneLabel);
+      const doneToggleLbl = document.createElement("span");
+      doneToggleLbl.className = "subagents-done-toggle";
+      doneToggleLbl.textContent = doneGroup.open ? "Hide" : "Show";
+      doneSum.append(doneLeft, doneToggleLbl);
+      doneGroup.appendChild(doneSum);
+
+      const doneBody = document.createElement("div");
+      doneBody.className = "subagents-done-list";
+      for (const sub of inactiveSubs) {
+        doneBody.appendChild(buildSubagentCard(sub));
+      }
+      doneGroup.appendChild(doneBody);
+      doneGroup.addEventListener("toggle", () => {
+        state.subagentsDoneExpanded = doneGroup.open;
+        doneToggleLbl.textContent = doneGroup.open ? "Hide" : "Show";
+      });
+      frag.appendChild(doneGroup);
     }
     el.subagentsList.appendChild(frag);
   }
@@ -5447,6 +5550,8 @@
     state.subagentsDismissed = false;
     state.subagentsSawRunningInView = false;
     state.subagentsExpanded = false;
+    state.subagentsDoneExpanded = false;
+    state.subagentSwitcherDoneExpanded = false;
     state.subagents = [];
     state.queuedMessages = [];
     state.editingQueueId = null;

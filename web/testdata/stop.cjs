@@ -566,6 +566,40 @@ async function test(browser) {
     await page.click(".subagent-back-btn");
     await page.getByText("Mother conversation reply stays intact.").waitFor();
     assert.equal(await page.locator(".subagent-view-banner").count(), 0);
+
+    // Grouping check: 2 active + 3 done subagents collapse the 3 done ones into a single "Done (3)" pill.
+    await page.unroute("**/api/sessions/" + agyChat.id + "?limit=*");
+    await page.route("**/api/sessions/" + agyChat.id + "?limit=*", route => route.fulfill({
+      status: 200,
+      json: {
+        session: { ...agyChat, active: false, running_subagents: 2 },
+        active: false,
+        total_messages: 1,
+        has_more: false,
+        next_before: 0,
+        messages: [{ id: "m-a1", role: "assistant", text: "Mother conversation reply stays intact.", created_at: nowIso }],
+        subagents: [
+          { id: "sub-live-1", role: "Live One", status: "running", step_count: 1, current_activity: "Running" },
+          { id: "sub-live-2", role: "Live Two", status: "running", step_count: 2, current_activity: "Running" },
+          { id: "sub-done-1", role: "Done One", status: "done", step_count: 3 },
+          { id: "sub-done-2", role: "Done Two", status: "done", step_count: 3 },
+          { id: "sub-done-3", role: "Done Three", status: "done", step_count: 3 },
+        ],
+      },
+    }));
+    await page.click("#btn-menu");
+    await page.locator(".session-group .session-item").first().click();
+    await page.waitForSelector('#subagent-switcher .thread-tab-group[data-thread-group="done"]');
+    // Main chat + 2 active + 1 "Done (3)" pill = 4 pills total.
+    assert.equal(await page.locator("#subagent-switcher .thread-tab").count(), 4);
+    assert.ok((await page.locator('#subagent-switcher .thread-tab-group').innerText()).includes("Done (3)"));
+    // Clicking "Done (3)" expands the 3 done pills inline (4 + 3 = 7); clicking again collapses back to 4.
+    await page.click('#subagent-switcher .thread-tab-group[data-thread-group="done"]');
+    assert.equal(await page.locator("#subagent-switcher .thread-tab").count(), 7);
+    await page.click('#subagent-switcher .thread-tab-group[data-thread-group="done"]');
+    assert.equal(await page.locator("#subagent-switcher .thread-tab").count(), 4);
+    // Bottom dock also groups the 3 done cards into a collapsible .subagents-done-group while showing active cards on top.
+    assert.equal(await page.locator(".subagents-done-group").count(), 1);
     await page.unroute("**/api/sessions");
     await page.unroute("**/api/sessions/" + agyChat.id + "?limit=*");
 

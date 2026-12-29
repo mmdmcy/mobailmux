@@ -3099,6 +3099,18 @@ a:focus-visible {
   font-weight: 650;
 }
 
+.thread-tab-group {
+  border-style: dashed;
+  color: var(--ink-muted);
+}
+
+.thread-tab-group.expanded {
+  border-style: solid;
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
+  font-weight: 600;
+}
+
 .thread-tab-label {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3425,6 +3437,56 @@ a:focus-visible {
   font-size: 9px;
   font-weight: 800;
   line-height: 1;
+}
+
+.subagents-done-group {
+  border: 1px dashed var(--border-strong);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.02);
+  padding: 2px 6px;
+}
+
+.subagents-done-group[open] {
+  border-style: solid;
+  padding-bottom: 6px;
+}
+
+.subagents-done-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 4px;
+  list-style: none;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.subagents-done-summary::-webkit-details-marker {
+  display: none;
+}
+
+.subagents-done-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.subagents-done-toggle {
+  font-size: 11px;
+  color: var(--ink-subtle);
+  padding: 1px 6px;
+  border: 1px solid var(--border-hair);
+  border-radius: 999px;
+}
+
+.subagents-done-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 4px;
 }
 
 .subagent-role {
