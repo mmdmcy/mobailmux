@@ -563,6 +563,42 @@ async function test(browser) {
     assert.equal(await page.locator(".subagent-view-banner").count(), 0);
     await page.unroute("**/api/sessions");
     await page.unroute("**/api/sessions/" + agyChat.id + "?limit=*");
+
+    // Two-finger trackpad horizontal swipe (wheel deltaX) toggles sidebar on both mobile and desktop viewports.
+    const swipeWheel = async (deltaX, deltaY = 0, steps = 3) => {
+      await page.evaluate(([dx, dy, n]) => {
+        const target = document.querySelector("#messages-wrap") || document.getElementById("app");
+        for (let i = 0; i < n; i++) {
+          target.dispatchEvent(new WheelEvent("wheel", {
+            deltaX: dx, deltaY: dy, deltaMode: 0, bubbles: true, cancelable: true,
+          }));
+        }
+      }, [deltaX, deltaY, steps]);
+    };
+    // Narrow/mobile (390px): swipe left->right (deltaX < 0) opens drawer, right->left (deltaX > 0) closes it.
+    assert.equal(await page.evaluate(() => document.getElementById("sidebar").classList.contains("open")), false);
+    // Vertical scroll with minor horizontal wobble must NOT open drawer.
+    await swipeWheel(-12, 80, 5);
+    assert.equal(await page.evaluate(() => document.getElementById("sidebar").classList.contains("open")), false);
+    await swipeWheel(-24, 2, 3);
+    assert.equal(await page.evaluate(() => document.getElementById("sidebar").classList.contains("open")), true);
+    // Wait for momentum cooldown, then swipe right->left to close.
+    await page.waitForTimeout(220);
+    await swipeWheel(24, 2, 3);
+    assert.equal(await page.evaluate(() => document.getElementById("sidebar").classList.contains("open")), false);
+
+    // Desktop (1280px): swipe right->left collapses sidebar, swipe left->right reopens it.
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.waitForTimeout(220);
+    assert.equal(await page.evaluate(() => document.getElementById("app").classList.contains("sidebar-collapsed")), false);
+    await swipeWheel(24, 1, 3);
+    assert.equal(await page.evaluate(() => document.getElementById("app").classList.contains("sidebar-collapsed")), true);
+    assert.equal(await page.isVisible("#btn-menu"), true);
+    await page.waitForTimeout(220);
+    await swipeWheel(-24, 1, 3);
+    assert.equal(await page.evaluate(() => document.getElementById("app").classList.contains("sidebar-collapsed")), false);
+    // Restore 390px viewport for any subsequent assertions.
+    await page.setViewportSize({ width: 390, height: 844 });
     await page.unroute("**/api/sessions/" + agyChat.id + "/subagents/sub-audit-1?*");
     await page.unroute("**/api/sessions/" + agyChat.id + "/subagents/sub-audit-2?*");
 

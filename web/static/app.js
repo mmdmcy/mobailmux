@@ -721,6 +721,17 @@
     renderContextNotice();
   }
 
+  const MOBILE_DRAWER_MAX_W = 820;
+
+  function isMobileDrawerLayout() {
+    return window.innerWidth <= MOBILE_DRAWER_MAX_W;
+  }
+
+  function isSidebarOpen() {
+    if (isMobileDrawerLayout()) return el.sidebar.classList.contains("open");
+    return !el.app.classList.contains("sidebar-collapsed");
+  }
+
   function openDrawer(open) {
     if (open && voice.dictating) stopDictation();
     el.sidebar.classList.remove("dragging");
@@ -730,6 +741,21 @@
     el.sidebar.classList.toggle("open", open);
     if (!open) el.folderError.hidden = true;
     el.drawerScrim.hidden = !open;
+  }
+
+  function setSidebarOpen(open) {
+    if (isMobileDrawerLayout()) {
+      openDrawer(open);
+      return;
+    }
+    if (open && voice.dictating) stopDictation();
+    el.app.classList.toggle("sidebar-collapsed", !open);
+    el.sidebar.classList.remove("open", "dragging");
+    el.drawerScrim.classList.remove("dragging");
+    el.sidebar.style.transform = "";
+    el.drawerScrim.style.opacity = "";
+    el.drawerScrim.hidden = true;
+    if (!open) el.folderError.hidden = true;
   }
 
   function decideDrawerSwipe({ wasOpen, dx, elapsedMs, drawerWidth }) {
@@ -768,11 +794,14 @@
       );
 
     const hasHorizontalScrollRoom = (node, dx) => {
-      let cur = node;
+      let cur = node && node.nodeType === 1 ? node : node?.parentElement;
       while (cur && cur !== el.app && cur !== document.body) {
         if (cur.scrollWidth && cur.clientWidth && cur.scrollWidth > cur.clientWidth + 2) {
-          if (dx > 0 && cur.scrollLeft > 1) return true;
-          if (dx < 0 && cur.scrollLeft < cur.scrollWidth - cur.clientWidth - 1) return true;
+          const ox = window.getComputedStyle ? window.getComputedStyle(cur).overflowX : "auto";
+          if (ox === "auto" || ox === "scroll" || ox === "overlay") {
+            if (dx > 0 && cur.scrollLeft > 1) return true;
+            if (dx < 0 && cur.scrollLeft < cur.scrollWidth - cur.clientWidth - 1) return true;
+          }
         }
         cur = cur.parentElement;
       }
@@ -895,6 +924,123 @@
     }, { passive: true });
 
     el.app.addEventListener("touchcancel", cancelGesture, { passive: true });
+
+    // Two-finger trackpad horizontal swipe (macOS / laptop touchpads):
+    // Under natural scrolling, swiping left -> right produces deltaX < 0
+    // (open left sidebar) and right -> left produces deltaX > 0 (close it).
+    const WHEEL_TRIGGER_PX = 56;
+    const WHEEL_SLOPE_RATIO = 1.45;
+    const WHEEL_IDLE_RESET_MS = 160;
+    const WHEEL_LOCK_MAX_MS = 700;
+    let wheelSumX = 0;
+    let wheelSumY = 0;
+    let wheelResetTimer = 0;
+    let wheelLockedDir = 0;
+    let wheelLockUntil = 0;
+    let wheelUnlockTimer = 0;
+
+    const resetWheelGesture = () => {
+      wheelSumX = 0;
+      wheelSumY = 0;
+      if (wheelResetTimer) {
+        clearTimeout(wheelResetTimer);
+        wheelResetTimer = 0;
+      }
+    };
+
+    const unlockWheelCooldown = () => {
+      wheelLockedDir = 0;
+      wheelLockUntil = 0;
+      if (wheelUnlockTimer) {
+        clearTimeout(wheelUnlockTimer);
+        wheelUnlockTimer = 0;
+      }
+    };
+
+    el.app.addEventListener("wheel", (e) => {
+      // Ignore pinch-to-zoom (ctrlKey) and non-pixel wheel steps.
+      if (e.ctrlKey || e.deltaMode !== 0) return;
+      if (isBlockingOverlayOpen()) {
+        resetWheelGesture();
+        return;
+      }
+      const dx = Number(e.deltaX) || 0;
+      const dy = Number(e.deltaY) || 0;
+      if (dx === 0 && dy === 0) return;
+
+      const now = Date.now();
+      const absX = Math.abs(dx);
+      const absY = Math.abs(dy);
+
+      // Absorb macOS momentum tail after a toggle so it neither double-triggers
+      // nor leaks into browser Back/Forward swipe navigation.
+      if (wheelLockedDir !== 0) {
+        if (now < wheelLockUntil && Math.sign(dx) === wheelLockedDir && absX >= absY) {
+          if (e.cancelable) e.preventDefault();
+          if (wheelUnlockTimer) clearTimeout(wheelUnlockTimer);
+          wheelUnlockTimer = setTimeout(unlockWheelCooldown, WHEEL_IDLE_RESET_MS);
+          return;
+        }
+        if (absY > absX * 1.2 || now >= wheelLockUntil) {
+          unlockWheelCooldown();
+        } else if (Math.sign(dx) === -wheelLockedDir) {
+          if (e.cancelable) e.preventDefault();
+          return;
+        }
+      }
+
+      // Vertical scrolling always wins and resets any horizontal accumulation.
+      if (absY > absX * 0.85) {
+        resetWheelGesture();
+        return;
+      }
+      if (absX < 1) return;
+
+      // Let horizontally scrollable code blocks, tables, and tab strips scroll first.
+      if (hasHorizontalScrollRoom(e.target, -dx)) {
+        resetWheelGesture();
+        return;
+      }
+
+      const open = isSidebarOpen();
+      const wantsOpen = dx < 0 && !open;
+      const wantsClose = dx > 0 && open;
+      if (!wantsOpen && !wantsClose) {
+        if (dx < 0 && open && absX > absY * WHEEL_SLOPE_RATIO && e.cancelable) {
+          e.preventDefault();
+        }
+        resetWheelGesture();
+        return;
+      }
+
+      if (wheelSumX !== 0 && Math.sign(dx) !== Math.sign(wheelSumX)) {
+        wheelSumX = 0;
+        wheelSumY = 0;
+      }
+
+      wheelSumX += dx;
+      wheelSumY += dy;
+      if (wheelResetTimer) clearTimeout(wheelResetTimer);
+      wheelResetTimer = setTimeout(resetWheelGesture, WHEEL_IDLE_RESET_MS);
+
+      if (e.cancelable && Math.abs(wheelSumX) >= Math.abs(wheelSumY) * WHEEL_SLOPE_RATIO) {
+        e.preventDefault();
+      }
+
+      if (Math.abs(wheelSumX) >= WHEEL_TRIGGER_PX && Math.abs(wheelSumX) >= Math.abs(wheelSumY) * WHEEL_SLOPE_RATIO) {
+        const nextOpen = wheelSumX < 0;
+        const dir = Math.sign(wheelSumX);
+        resetWheelGesture();
+        wheelLockedDir = dir;
+        wheelLockUntil = now + WHEEL_LOCK_MAX_MS;
+        if (wheelUnlockTimer) clearTimeout(wheelUnlockTimer);
+        wheelUnlockTimer = setTimeout(unlockWheelCooldown, WHEEL_IDLE_RESET_MS);
+        setSidebarOpen(nextOpen);
+        if (nextOpen && el.promptInput && document.activeElement === el.promptInput) {
+          el.promptInput.blur();
+        }
+      }
+    }, { passive: false });
   }
 
   function formatFetchError(err, fallback) {
@@ -7621,7 +7767,10 @@
   }
 
   // --- Wire events ---
-  document.getElementById("btn-menu").addEventListener("click", () => openDrawer(true));
+  document.getElementById("btn-menu").addEventListener("click", () => {
+    if (isMobileDrawerLayout()) openDrawer(true);
+    else setSidebarOpen(!isSidebarOpen());
+  });
   el.drawerScrim.addEventListener("click", () => openDrawer(false));
   document.getElementById("btn-new-session").addEventListener("click", () => { openDrawer(false); openNewDialog(); });
   document.getElementById("btn-refresh").addEventListener("click", () => loadSessions(true));
