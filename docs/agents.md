@@ -2,6 +2,16 @@
 
 An agent in one slot can see the other slots, and an agent can run in an account of its own.
 
+## Saved Web chats
+
+Use `mbx history --search "usage"` to find local Web chats by title.
+Copy the ID from the first column into `mbx history --id ID -n 5` to read
+the last five messages. Both commands default to 20 results and accept
+`--format json`. They need jq and read the local Web index and message
+text without starting a terminal or resuming a chat. Tool details and
+attachments are omitted. Set `MBX_WEB_DATA_DIR` if Web uses a custom data
+directory. Only read chats the user has asked you to inspect.
+
 ## Agents in an account of their own
 
 

@@ -93,6 +93,35 @@ esac
 
 
 class MbxCliTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed")
+    def test_web_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "history").mkdir()
+            (root / "sessions.json").write_text(json.dumps([
+                {"id": "abc", "title": "Usage [check]", "harness": "codex"},
+                {"id": "xyz", "title": "Elsewhere"},
+            ]))
+            env = {"MBX_WEB_DATA_DIR": tmp}
+
+            def history(*args):
+                result, log = self.run_mbx("history", *args, env_overrides=env)
+                self.assertEqual(log, "")
+                return result
+
+            result = history("--search", "USAGE [", "--format", "json")
+            self.assertEqual([r["id"] for r in json.loads(result.stdout)], ["abc"])
+            file = root / "history/abc.jsonl"
+            file.write_text('{"role":"user","text":"first"}\n'
+                            '{"role":"assistant","text":"last","tools":["private"]}\n')
+            result = history("--id", "abc", "-n", "1", "--format", "json")
+            self.assertEqual(json.loads(result.stdout),
+                             [{"role": "assistant", "text": "last", "created_at": None}])
+            for bad in ("../abc", "unknown"):
+                self.assertNotEqual(history("--id", bad).returncode, 0)
+            (root / "history/xyz.jsonl").symlink_to(file)
+            self.assertNotEqual(history("--id", "xyz").returncode, 0)
+
     def run_mbx(
         self,
         *args: str,

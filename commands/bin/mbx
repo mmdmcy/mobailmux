@@ -67,7 +67,9 @@ Commands:
   install-app Create (or --remove) a desktop shortcut for a Mobailmux web URL
               (/Applications/Mobailmux.app on macOS, .desktop entry on Linux).
 
-For AI agents (read-only; who and log need jq):
+For AI agents (read-only; who, history and log need jq):
+  history     Find local Web chats [--search TITLE] or read --id ID.
+              Last 20 results or messages (-n N, --format json).
   who         What runs in each terminal: program, state, the Claude Code
               session name, and what it works on. * marks your own terminal.
   log         The recent conversation of the Claude Code, Codex, or
@@ -1667,6 +1669,42 @@ output_format() {
   esac
 }
 
+# Read only the Web index for discovery. Never open a transcript by title.
+web_history() {
+  need_jq history
+  local dir="${MBX_WEB_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/mbx-web}"
+  local query="" id="" n=20 format=text file
+  while (( $# )); do
+    case "$1" in
+      --search) [[ -n "${2:-}" ]] || die "history needs a search phrase"; query="$2"; shift 2 ;;
+      --id) [[ -n "${2:-}" ]] || die "history needs a session ID"; id="$2"; shift 2 ;;
+      -n) n="$(positive_number -n "${2:-}")"; shift 2 ;;
+      --format) format="$(output_format "${2:-}")"; shift 2 ;;
+      *) die "history: unknown option: $1" ;;
+    esac
+  done
+  local index="$dir/sessions.json"
+  [[ -f "$index" && ! -L "$index" ]] || die "no local Web index at $index"
+  if [[ -z "$id" ]]; then
+    jq -r --arg q "$query" --argjson n "$n" --arg fmt "$format" '
+      map(select((.title // "" | ascii_downcase) | contains($q | ascii_downcase)))
+      | sort_by(.updated_at) | reverse | .[:$n]
+      | map({id,harness,title,updated_at})
+      | if $fmt == "json" then . else .[] | [.id,.harness,.updated_at,.title] | @tsv end
+    ' "$index"
+    return
+  fi
+  [[ -z "$query" ]] || die "choose either --id or --search"
+  [[ "$id" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$ && "$id" != *..* ]] || die "invalid Web session ID"
+  jq -e --arg id "$id" 'any(.[]; .id == $id)' "$index" >/dev/null || die "unknown Web session ID"
+  file="$dir/history/$id.jsonl"
+  [[ -f "$file" && ! -L "$file" && ! -L "$dir/history" ]] || die "no local Web history for $id"
+  tail -n "$n" "$file" | jq -sr --arg fmt "$format" '
+    map({role,text,created_at})
+    | if $fmt == "json" then . else .[] | [.role,.text] | @tsv end
+  '
+}
+
 # Options of who, log and peek: one slot, -n N, --format json|text.
 parse_view_args() {
   local command="$1"
@@ -2231,6 +2269,10 @@ main() {
       need_tmux
       [[ -n "${TMUX:-}" && -n "$(self_slot)" ]] || die "not inside a Mobailmux terminal"
       tmux detach-client
+      ;;
+    history)
+      shift
+      web_history "$@"
       ;;
     who)
       shift
