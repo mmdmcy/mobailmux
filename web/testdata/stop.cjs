@@ -269,6 +269,82 @@ async function test(browser) {
     assert.equal(await page.getAttribute('#session-status-filter button[data-status="all"]', "aria-selected"), "true");
     await page.selectOption("#session-sort", "recent");
 
+    // Grouped reasoning & tool calls: works on live streaming turns AND completed turns,
+    // keeps assistant replies visible, and expands/collapses cleanly via header or bottom button.
+    await page.route("**/api/sessions/" + chat.id + "?limit=*", async route => {
+      const res = await route.fetch();
+      const body = await res.json();
+      body.active = true;
+      body.messages = [
+        { id: "m-user-1", role: "user", text: "Fix the grouping bug", created_at: new Date().toISOString() },
+        {
+          id: "m-asst-done",
+          role: "assistant",
+          thinking: "Checked buildMessageEl",
+          tools: [
+            { id: "t1", name: "read_file", status: "done", input: '{"Path":"web/static/app.js"}', output: "ok" },
+            { id: "t2", name: "edit_file", status: "done", input: '{"Path":"web/static/app.js"}', output: "applied" },
+          ],
+          text: "Assistant message stays visible.",
+          created_at: new Date().toISOString(),
+        },
+        { id: "m-user-2", role: "user", text: "Run checks", created_at: new Date().toISOString() },
+      ];
+      body.active_run = {
+        elapsed_sec: 5,
+        phase: "tool",
+        current_tool: "run_command",
+        thinking: "Running test suite",
+        tools: [
+          { id: "lt1", name: "read_file", status: "done", input: '{"Path":"web/static/style.css"}', output: "ok" },
+          { id: "lt2", name: "run_command", status: "active", input: '{"CommandLine":"go test ./..."}', output: "" },
+        ],
+        text: "Streaming reply stays visible.",
+      };
+      return route.fulfill({ status: 200, json: body });
+    });
+    await page.locator(".session-group .session-item").first().click();
+    // Re-open the target chat from its route by selecting it cleanly via refresh/click.
+    await page.click("#btn-menu");
+    await page.locator(".session-group .session-item", { hasText: "New conversation" }).first().click();
+    await page.waitForSelector(".activity-fold.is-live");
+    // Both completed and live streaming turns collapse their tools into .activity-fold by default.
+    assert.equal(await page.locator(".activity-fold").count(), 2);
+    assert.equal(await page.locator(".activity-fold[open]").count(), 0);
+    // Assistant replies remain visible outside the fold in both completed and live messages.
+    assert.equal(await page.getByText("Assistant message stays visible.").isVisible(), true);
+    assert.equal(await page.getByText("Streaming reply stays visible.").isVisible(), true);
+    // Live fold summary highlights active tool and never overflows the 390px mobile viewport.
+    assert.ok((await page.locator(".activity-fold.is-live > summary").innerText()).includes("run_command"));
+    const foldBox = await page.locator(".activity-fold.is-live").boundingBox();
+    const pillBox = await page.locator(".activity-fold.is-live .activity-toggle-pill").boundingBox();
+    assert.ok(foldBox.x + foldBox.width <= 390, "activity fold overflowed mobile width: " + JSON.stringify(foldBox));
+    assert.ok(pillBox.x + pillBox.width <= 390, "Show/Hide pill overflowed mobile width: " + JSON.stringify(pillBox));
+    // Click summary to expand grouped commands, inspect one command, then click bottom Group button to re-collapse.
+    await page.locator(".activity-fold.is-live > summary").click();
+    assert.equal(await page.locator(".activity-fold.is-live[open]").count(), 1);
+    assert.equal(await page.locator(".activity-fold.is-live .disclosure").count(), 3);
+    await page.locator(".activity-fold.is-live .disclosure > summary").nth(1).click();
+    assert.equal(await page.locator(".activity-fold.is-live .disclosure[open]").count(), 1);
+    await page.locator(".activity-fold.is-live .activity-collapse-btn").click();
+    assert.equal(await page.locator(".activity-fold.is-live[open]").count(), 0);
+    // Toggling the Display setting OFF flattens tools; toggling back ON re-groups them.
+    await page.click("#btn-menu");
+    await page.click("#btn-settings");
+    await page.uncheck("#pref-group-activity");
+    await page.click("#btn-done-settings");
+    assert.equal(await page.locator(".activity-fold").count(), 0);
+    assert.ok((await page.locator(".disclosure-group .disclosure").count()) >= 5);
+    await page.click("#btn-menu");
+    await page.click("#btn-settings");
+    await page.check("#pref-group-activity");
+    await page.click("#btn-done-settings");
+    assert.equal(await page.locator(".activity-fold").count(), 2);
+    await page.unroute("**/api/sessions/" + chat.id + "?limit=*");
+    await page.click("#btn-menu");
+    await page.locator(".session-group .session-item", { hasText: "New conversation" }).first().click();
+    await page.click("#btn-menu");
+
     // Full New chat button restores workspace folder picker.
     await page.click("#btn-new-session");
     assert.equal(await page.isVisible("#new-cwd-field"), true);

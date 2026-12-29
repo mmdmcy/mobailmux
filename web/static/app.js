@@ -2831,8 +2831,8 @@
     return timeEl;
   }
 
-  function isActivityOnlyAssistantMsg(msg, isStreamingLast) {
-    if (!msg || msg.role !== "assistant" || isStreamingLast) return false;
+  function isActivityOnlyAssistantMsg(msg) {
+    if (!msg || msg.role !== "assistant") return false;
     // CRITICAL INVARIANT: Any assistant message with actual reply text is NEVER collapsed!
     if (String(msg.text || "").trim() !== "") return false;
     if (msg.stop_reason) return false;
@@ -2844,7 +2844,7 @@
     if (!Array.isArray(messages) || messages.length === 0) return out;
     if (!groupActivity) {
       for (let i = 0; i < messages.length; i++) {
-        out.push({ kind: "message", msg: messages[i], index: i });
+        out.push({ kind: "message", msg: messages[i], index: i, compactTools: false });
       }
       return out;
     }
@@ -2858,18 +2858,26 @@
       const msg = messages[i];
       const isLast = i === messages.length - 1;
       const isStreamingLast = isLast && Boolean(streaming) && msg.role === "assistant";
-      if (isActivityOnlyAssistantMsg(msg, isStreamingLast)) {
+      if (!isStreamingLast && isActivityOnlyAssistantMsg(msg)) {
         pending.push({ msg, index: i });
       } else {
-        flushPending();
-        out.push({ kind: "message", msg, index: i, compactTools: true });
+        // Merge immediately preceding activity-only steps into an assistant message
+        // so one turn never renders two stacked Activity folds above its reply.
+        let leadingActivity = [];
+        if (msg && msg.role === "assistant" && pending.length > 0) {
+          leadingActivity = pending;
+          pending = [];
+        } else {
+          flushPending();
+        }
+        out.push({ kind: "message", msg, index: i, compactTools: true, leadingActivity });
       }
     }
     flushPending();
     return out;
   }
 
-  function formatActivitySummary(tools, thinkingCount) {
+  function formatActivitySummary(tools, thinkingCount, runningTool = null) {
     const toolCounts = new Map();
     for (const t of tools) {
       const name = (t && t.name) ? String(t.name) : "tool";
@@ -2877,16 +2885,21 @@
     }
     const parts = [];
     if (tools.length > 0) {
-      parts.push(`${tools.length} tool ${tools.length === 1 ? "step" : "steps"}`);
+      parts.push(`${tools.length} ${tools.length === 1 ? "step" : "steps"}`);
     }
     if (thinkingCount > 0) {
       parts.push(thinkingCount === 1 ? "reasoning" : `${thinkingCount} reasoning`);
+    }
+    const head = parts.length > 0 ? `Activity · ${parts.join(", ")}` : "Activity";
+    if (runningTool) {
+      const name = runningTool.name ? String(runningTool.name) : "tool";
+      const hint = extractToolTargetHint(runningTool.input);
+      return hint ? `${head} · ${name} (${hint})` : `${head} · running ${name}`;
     }
     const topTools = Array.from(toolCounts.entries())
       .sort((a, b) => b[1] - a[1])
       .slice(0, 3)
       .map(([n, c]) => (c > 1 ? `${c} ${n}` : n));
-    const head = parts.length > 0 ? `Activity · ${parts.join(", ")}` : "Activity";
     return topTools.length > 0 ? `${head} (${topTools.join(", ")})` : head;
   }
 
@@ -2918,61 +2931,117 @@
     }
   }
 
-  function buildActivityGroupEl(items) {
+  function buildActivityFoldEl({ className = "activity-fold", foldKey = "", items = [], showTimeRange = false }) {
     const allTools = [];
     let thinkingCount = 0;
+    let runningTool = null;
     let firstTime = "";
     let lastTime = "";
     for (const it of items) {
       if (it.msg.thinking) thinkingCount++;
       if (Array.isArray(it.msg.tools)) {
-        for (const t of it.msg.tools) allTools.push(t);
+        for (const t of it.msg.tools) {
+          allTools.push(t);
+          if (t && isToolInProgress(String(t.status || "").trim().toLowerCase())) {
+            runningTool = t;
+          }
+        }
       }
-      const tm = formatClockTime(it.msg.created_at);
-      if (tm) {
-        if (!firstTime) firstTime = tm;
-        lastTime = tm;
+      if (showTimeRange) {
+        const tm = formatClockTime(it.msg.created_at);
+        if (tm) {
+          if (!firstTime) firstTime = tm;
+          lastTime = tm;
+        }
       }
     }
-    const firstKey = items[0].msg.id || `idx-${items[0].index}`;
-    const lastKey = items[items.length - 1].msg.id || `idx-${items[items.length - 1].index}`;
-    const groupKey = `${state.activeId || ""}:actgrp:${firstKey}:${lastKey}`;
 
     const det = document.createElement("details");
-    det.className = "activity-group";
-    if (state.openDisclosures.has(groupKey)) det.open = true;
-    det.addEventListener("toggle", () => {
-      if (det.open) state.openDisclosures.add(groupKey);
-      else state.openDisclosures.delete(groupKey);
-    });
+    det.className = className + (runningTool ? " is-live" : "");
+    if (foldKey && state.openDisclosures.has(foldKey)) det.open = true;
+    if (foldKey) {
+      det.addEventListener("toggle", () => {
+        if (det.open) state.openDisclosures.add(foldKey);
+        else state.openDisclosures.delete(foldKey);
+      });
+    }
 
     const sum = document.createElement("summary");
     const left = document.createElement("span");
     left.className = "activity-summary-left";
+    if (runningTool) {
+      const dot = document.createElement("span");
+      dot.className = "activity-live-dot";
+      dot.setAttribute("aria-hidden", "true");
+      left.appendChild(dot);
+    }
     const txt = document.createElement("span");
     txt.className = "activity-summary-text";
-    txt.textContent = formatActivitySummary(allTools, thinkingCount);
+    txt.textContent = formatActivitySummary(allTools, thinkingCount, runningTool);
     left.appendChild(txt);
     sum.appendChild(left);
+
+    const right = document.createElement("span");
+    right.className = "activity-summary-right";
     if (firstTime) {
       const tmEl = document.createElement("span");
       tmEl.className = "activity-summary-time";
       tmEl.textContent = lastTime && lastTime !== firstTime ? `${firstTime}–${lastTime}` : firstTime;
-      sum.appendChild(tmEl);
+      right.appendChild(tmEl);
     }
+    const pill = document.createElement("span");
+    pill.className = "activity-toggle-pill";
+    const showLbl = document.createElement("span");
+    showLbl.className = "activity-label-show";
+    showLbl.textContent = "Show";
+    const hideLbl = document.createElement("span");
+    hideLbl.className = "activity-label-hide";
+    hideLbl.textContent = "Hide";
+    pill.append(showLbl, hideLbl);
+    right.appendChild(pill);
+    sum.appendChild(right);
     det.appendChild(sum);
 
     const body = document.createElement("div");
-    body.className = "activity-group-body";
+    body.className = className === "activity-group" ? "activity-group-body" : "activity-fold-body";
     for (const it of items) {
-      const baseKey = it.msg.id || `idx-${it.index}`;
+      const baseKey = it.baseKey || it.msg.id || `idx-${it.index}`;
       appendMessageDisclosures(body, it.msg, baseKey);
     }
+
+    const collapseBtn = document.createElement("button");
+    collapseBtn.type = "button";
+    collapseBtn.className = "activity-collapse-btn";
+    const totalCount = allTools.length + thinkingCount;
+    collapseBtn.textContent = totalCount > 1 ? `Group ${totalCount} steps` : "Collapse activity";
+    collapseBtn.addEventListener("click", () => {
+      det.open = false;
+      if (foldKey) state.openDisclosures.delete(foldKey);
+      const wrapRect = el.messagesWrap.getBoundingClientRect();
+      const detRect = det.getBoundingClientRect();
+      if (detRect.top < wrapRect.top) {
+        det.scrollIntoView({ block: "nearest" });
+      }
+    });
+    body.appendChild(collapseBtn);
+
     det.appendChild(body);
     return det;
   }
 
-  function buildMessageEl(msg, isStreamingLast = false, nextMsg = null, msgKey = "", compactTools = false) {
+  function buildActivityGroupEl(items) {
+    const firstKey = items[0].msg.id || `idx-${items[0].index}`;
+    const lastKey = items[items.length - 1].msg.id || `idx-${items[items.length - 1].index}`;
+    const groupKey = `${state.activeId || ""}:actgrp:${firstKey}:${lastKey}`;
+    return buildActivityFoldEl({
+      className: "activity-group",
+      foldKey: groupKey,
+      items,
+      showTimeRange: true,
+    });
+  }
+
+  function buildMessageEl(msg, isStreamingLast = false, nextMsg = null, msgKey = "", compactTools = false, leadingActivity = []) {
     const wrap = document.createElement("article");
     wrap.className = `msg msg-${msg.role}`;
 
@@ -3028,38 +3097,30 @@
       wrap.appendChild(stamp);
     }
     const baseKey = msgKey || msg.id || (msg.live ? "live" : "");
-    const hasDetails = Boolean(msg.thinking) || (msg.tools && msg.tools.length > 0);
-    if (hasDetails) {
-      const useCompactFold = Boolean(compactTools && !isStreamingLast && String(msg.text || "").trim() !== "");
-      if (useCompactFold) {
+    const hasOwnDetails = Boolean(msg.thinking) || (msg.tools && msg.tools.length > 0);
+    const hasLeading = Array.isArray(leadingActivity) && leadingActivity.length > 0;
+    if (hasOwnDetails || hasLeading) {
+      if (compactTools) {
+        const foldItems = hasLeading ? [...leadingActivity] : [];
+        if (hasOwnDetails) foldItems.push({ msg, baseKey });
         const foldKey = baseKey ? `${state.activeId || ""}:actfold:${baseKey}` : "";
-        const det = document.createElement("details");
-        det.className = "activity-fold";
-        if (foldKey && state.openDisclosures.has(foldKey)) det.open = true;
-        if (foldKey) {
-          det.addEventListener("toggle", () => {
-            if (det.open) state.openDisclosures.add(foldKey);
-            else state.openDisclosures.delete(foldKey);
-          });
-        }
-        const sum = document.createElement("summary");
-        const left = document.createElement("span");
-        left.className = "activity-summary-left";
-        const txt = document.createElement("span");
-        txt.className = "activity-summary-text";
-        txt.textContent = formatActivitySummary(msg.tools || [], msg.thinking ? 1 : 0);
-        left.appendChild(txt);
-        sum.appendChild(left);
-        det.appendChild(sum);
-        const foldBody = document.createElement("div");
-        foldBody.className = "activity-fold-body";
-        appendMessageDisclosures(foldBody, msg, baseKey);
-        det.appendChild(foldBody);
-        wrap.appendChild(det);
+        wrap.appendChild(buildActivityFoldEl({
+          className: "activity-fold",
+          foldKey,
+          items: foldItems,
+          showTimeRange: hasLeading,
+        }));
       } else {
         const group = document.createElement("div");
         group.className = "disclosure-group";
-        appendMessageDisclosures(group, msg, baseKey);
+        if (hasLeading) {
+          for (const it of leadingActivity) {
+            appendMessageDisclosures(group, it.msg, it.msg.id || `idx-${it.index}`);
+          }
+        }
+        if (hasOwnDetails) {
+          appendMessageDisclosures(group, msg, baseKey);
+        }
         wrap.appendChild(group);
       }
     }
@@ -3239,7 +3300,7 @@
         const idx = state.messages.length - 1;
         const msg = state.messages[idx];
         const msgKey = msg.id || (msg.live ? "live" : `idx-${idx}`);
-        const updated = buildMessageEl(msg, true, null, msgKey, false);
+        const updated = buildMessageEl(msg, true, null, msgKey, Boolean(state.prefs.groupActivity));
         updated.dataset.liveFor = lastNode.dataset.liveFor;
         withScrollPreserved(() => {
           el.messages.replaceChild(updated, lastNode);
@@ -3302,8 +3363,11 @@
         const streamingCursor = isLast && state.streaming && item.msg.role === "assistant";
         const nextMsg = i + 1 < state.messages.length ? state.messages[i + 1] : null;
         const msgKey = item.msg.id || (item.msg.live ? "live" : `idx-${i}`);
-        const node = buildMessageEl(item.msg, streamingCursor, nextMsg, msgKey, Boolean(item.compactTools));
-        if (streamingCursor && state.messages[i - 1]?.id) node.dataset.liveFor = state.messages[i - 1].id;
+        const leading = item.leadingActivity || [];
+        const node = buildMessageEl(item.msg, streamingCursor, nextMsg, msgKey, Boolean(item.compactTools), leading);
+        if (streamingCursor && leading.length === 0 && state.messages[i - 1]?.id) {
+          node.dataset.liveFor = state.messages[i - 1].id;
+        }
         frag.appendChild(node);
       }
     }
@@ -5262,6 +5326,7 @@
       live: true,
       created_at: new Date().toISOString(),
     };
+    state.openDisclosures.delete(`${targetId}:actfold:live`);
     state.messages.push(assistantMsg);
     if (!hasActiveSubagents(state.subagents)) {
       state.subagentsSawRunningInView = false;
@@ -5309,8 +5374,9 @@
       lastStreamRenderAt = performance.now();
       const nodes = el.messages.children;
       const last = nodes[nodes.length - 1];
-      if (last && last.classList && last.classList.contains("msg-assistant")) {
-        const updated = buildMessageEl(assistantMsg, state.streaming, null, "live");
+      if (last && last.classList && last.classList.contains("msg-assistant") && last.dataset.liveFor) {
+        const updated = buildMessageEl(assistantMsg, state.streaming, null, "live", Boolean(state.prefs.groupActivity));
+        updated.dataset.liveFor = last.dataset.liveFor;
         withScrollPreserved(() => {
           el.messages.replaceChild(updated, last);
         });

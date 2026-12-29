@@ -1008,6 +1008,8 @@ func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 			".mic-icon-stop",
 			".folder-more-btn",
 			".recent-done-section",
+			".activity-collapse-btn",
+			".activity-toggle-pill",
 			".msg-empty-done",
 			".disclosure-hint",
 			".call-bar",
