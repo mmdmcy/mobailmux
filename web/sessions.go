@@ -772,7 +772,7 @@ func (s *SessionStore) getOrBuildHistoryIndex(sessionID string) (string, []histo
 			trimmed := bytes.TrimSpace(raw)
 			if len(trimmed) > 0 && trimmed[0] == '{' {
 				role := extractTopLevelJSONString(trimmed, "role")
-				createdAt := parseAgyTime(extractTopLevelJSONString(trimmed, "created_at")).UnixNano()
+				createdAt := parseAgyUnixNano(extractTopLevelJSONString(trimmed, "created_at"))
 				sp := historySpan{
 					byteSpan:  byteSpan{off: offset, length: lineLen},
 					createdAt: createdAt,

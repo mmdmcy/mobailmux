@@ -21,6 +21,9 @@ mbx restore    # bring them back after a reboot (mbx ui does this itself)
 mbx who        # which agent runs in each terminal, and what it works on
 mbx log b      # the recent conversation of the agent in terminal b
 mbx peek b     # what terminal b shows right now, as text
+mbx history    # search or read saved local mbx-web chats (needs jq)
+mbx consult    # run read-only or resumed peer reviews via agy, codex, or grok
+mbx agent CMD  # run an agent in its configured account (see docs/agents.md)
 mbx config     # show the settings; mbx config layout top changes one
 mbx install-app https://host:8462/  # desktop shortcut (.app on macOS, .desktop on Linux)
 ```
@@ -104,7 +107,7 @@ program instead of the folder, `mbx config tab-label program` (see
 - `× detach` (or `×` on the tab row), `mbx detach`, or `Ctrl-b d` closes the UI.
   Your slots keep running.
 - To close a slot for good, quit what runs in it (for example `/exit` in
-  Claude Code, Codex or Antigravity), then type `exit` at the shell. The UI moves on to
+  Claude Code, Codex, Antigravity, or Grok Build), then type `exit` at the shell. The UI moves on to
   another slot, or exits cleanly back to your shell when it was the last one, and the slot will not come back after a reboot.
 
 Copying works with the mouse: highlight text and it lands in the system
@@ -137,6 +140,10 @@ saved slot in its directory and types the command that resumes its agent:
   process's open `~/.gemini/antigravity-cli/presence/<session id>.lock`
   descriptor (or `agy` when no session ID is present). Preserved flags:
   `--dangerously-skip-permissions`, `--yolo`, `--sandbox`, and `--model`.
+- Grok Build (`grok`): `grok --resume <session id>`, read from the running
+  process's open `~/.grok/sessions/<session id>/` descriptor or arguments
+  (preserving `--model`, `--effort`/`--reasoning-effort`, `--always-approve`,
+  and `--permission-mode`).
 - Anything else: a plain shell in the same directory.
 
 If the saved directory is unavailable, Mobailmux skips the agent. A plain

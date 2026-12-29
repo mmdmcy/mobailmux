@@ -4464,9 +4464,13 @@
       el.subagentSwitcher.appendChild(buildSubPill(viewedInactive));
     }
 
-    const hiddenCount = viewedInactive ? inactiveSubs.length - 1 : inactiveSubs.length;
+    const hiddenInactive = viewedInactive
+      ? inactiveSubs.filter((s) => s.id !== viewedInactive.id)
+      : inactiveSubs;
+    const hiddenCount = hiddenInactive.length;
     if (hiddenCount > 0 || state.subagentSwitcherDoneExpanded) {
-      const hasError = inactiveSubs.some((s) => String(s.status || "").toLowerCase() === "error");
+      const errorPool = state.subagentSwitcherDoneExpanded ? inactiveSubs : hiddenInactive;
+      const hasError = errorPool.some((s) => String(s.status || "").toLowerCase() === "error");
       const groupBtn = document.createElement("button");
       groupBtn.type = "button";
       groupBtn.className = "thread-tab thread-tab-group" + (state.subagentSwitcherDoneExpanded ? " expanded" : "");
@@ -5062,7 +5066,7 @@
       const doneLeft = document.createElement("span");
       doneLeft.className = "subagents-done-left";
       const doneDot = document.createElement("span");
-      const groupErrors = inactiveSubs.filter((s) => s.status === "error").length;
+      const groupErrors = inactiveSubs.filter((s) => String(s.status || "").toLowerCase() === "error").length;
       doneDot.className = "thread-tab-dot " + (groupErrors > 0 ? "error" : "done");
       doneDot.setAttribute("aria-hidden", "true");
       const doneLabel = document.createElement("span");
@@ -5703,6 +5707,12 @@
       );
       if (ac.signal.aborted || viewSeq !== state.viewToken) return;
       if (!res.ok) {
+        state.sessionViewCache.delete(id);
+        if (paintedFromCache) {
+          state.messages = [];
+          state.activeSession = null;
+          setStreaming(false);
+        }
         state.loadingSession = false;
         syncComposerAvailability();
         renderMessages();

@@ -23,7 +23,7 @@ example with a dedicated account and bind mounts of your checkouts under
 ```bash
 mbx config agent-user agent
 cd ~/projects/site
-mbx agent claude          # or: mbx agent codex, mbx agent agy, with flags
+mbx agent claude          # or: mbx agent codex, mbx agent agy, mbx agent grok, with flags
 ```
 
 `mbx agent` runs the program as that account (`sudo -u agent -H`, which
@@ -36,13 +36,13 @@ and tmux server. With `agent-user` at `none`, `mbx agent claude` just runs
 `claude`.
 
 `mbx who`, `mbx log` and the snapshot read such an agent's sessions from that
-account's home (read access to its `.claude`, `.codex`, and
+account's home (read access to its `.claude`, `.codex`, `.grok`, and
 `.gemini/antigravity-cli` session folders is required), and a restore types
 `mbx agent claude --resume <id>`, so it comes back as the same account.
 
 ## For AI Agents
 
-An agent in one slot can see the others, and so can you. All three commands
+An agent in one slot can see the others, and so can you. These commands
 only read; `who` and `log` need `jq`.
 
 ```text
@@ -59,20 +59,26 @@ d     done   bash     -        ~                -
   ...) when the slot runs Claude Code. Otherwise it is the `mbx check`
   signal in lower case (`working`, `quiet`, `done`, `exited`). NAME is the
   Claude Code session name. DOING is the session's own title (Claude Code's
-  title, the Codex thread name, or Antigravity's title from
-  `conversation_summaries.db`, falling back to its first prompt), or else its
-  last prompt. JSON adds the session id, transcript path, full last prompt,
-  pid, and `attached`.
+  title, the Codex thread name, Antigravity's title from
+  `conversation_summaries.db`, or Grok Build's `summary.json`, falling back
+  to its first prompt), or else its last prompt. JSON adds the session id,
+  transcript path, full last prompt, pid, and `attached`.
 - `mbx log <slot> [-n N] [--format json]` shows the last N entries (default
   20) of the conversation, read from the agent's own transcript: Claude
-  Code's `~/.claude/projects/*/<session>.jsonl`, Codex's rollout file, or
-  Antigravity's `~/.gemini/antigravity-cli/brain/<session>/.system_generated/logs/transcript.jsonl`.
+  Code's `~/.claude/projects/*/<session>.jsonl`, Codex's rollout file,
+  Antigravity's `~/.gemini/antigravity-cli/brain/<session>/.system_generated/logs/transcript.jsonl`,
+  or Grok Build's `~/.grok/sessions/<session>/events.jsonl`.
   It shows prompts, messages from other sessions, replies, and tool calls
   (first line in text, in full in JSON). It reads from the end of the file,
   so transcripts of hundreds of megabytes stay fast.
 - `mbx peek <slot> [-n N] [--format json]` prints the screen as plain text
   (`tmux capture-pane`), for any program. With `-n N` it prints the last N
   lines including scrollback.
+- `mbx consult [--agents agy,codex,grok] [--resume ID] [--mode read-only|edit] [--cwd DIR] [--format json] [--dry-run] <prompt>`
+  invokes one or more unmodified local agent CLIs (`agy`, `codex`, `grok`) in
+  parallel or continues an existing peer session with `--resume`. Defaults to
+  `--mode read-only`, enforces a recursion limit via `MBX_CONSULT_DEPTH`, and
+  uses each CLI's existing local login.
 
 Claude Code sessions already message each other with Claude Code's own
 `SendMessage` tool. The address is the NAME that `mbx who` shows, which is

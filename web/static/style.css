@@ -4327,6 +4327,7 @@ a:focus-visible {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .app-shell,
   .sidebar,
   .disclosure > summary::before,
   .session-group-left::before,

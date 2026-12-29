@@ -3214,4 +3214,47 @@ func TestSessionWindowKeepsLatestProseMessages(t *testing.T) {
 			t.Fatalf("%s got status %d want 400", bad, bCode)
 		}
 	}
+
+	// 6. Missing/empty created_at parses as 0 (not year-0001 UnixNano) so
+	// trimInProgressAgySpans still trims trailing in-progress steps without timestamps.
+	if got := parseAgyUnixNano(""); got != 0 {
+		t.Fatalf("parseAgyUnixNano('') = %d, want 0", got)
+	}
+	if got := parseAgyUnixNano("not-a-timestamp"); got != 0 {
+		t.Fatalf("parseAgyUnixNano(invalid) = %d, want 0", got)
+	}
+	spans := []transcriptMsgSpan{
+		{userAt: activeStart.UnixNano(), createdAt: activeStart.UnixNano(), hasText: true},
+		{createdAt: 0, hasText: false},
+	}
+	trimmed := trimInProgressAgySpans(spans, activeStart.Add(-2*time.Second))
+	if len(trimmed) != 1 {
+		t.Fatalf("expected missing-timestamp trailing in-progress span to be trimmed, got len=%d", len(trimmed))
+	}
+
+	// 7. readParentSubagentLaunches ignores an incomplete trailing line without \n
+	// so subsequent appends never emit duplicate launches.
+	subParent := "conv-partial-sub-launch"
+	pDir := filepath.Join(base, "brain", subParent, ".system_generated", "logs")
+	if err := os.MkdirAll(pDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pPath := filepath.Join(pDir, "transcript.jsonl")
+	line1 := `{"step_index":0,"type":"PLANNER_RESPONSE","created_at":"2026-12-29T20:00:00Z","tool_calls":[{"name":"invoke_subagent","args":{"Role":"Auditor","TypeName":"research","Prompt":"Check"}}]}` + "\n"
+	line2NoNL := `{"step_index":1,"type":"GENERIC","created_at":"2026-12-29T20:00:01Z","content":"{\"conversationId\":\"sub-partial-1\"}"}`
+	if err := os.WriteFile(pPath, []byte(line1+line2NoNL), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := readParentSubagentLaunches(base, subParent); len(got) != 0 {
+		t.Fatalf("expected 0 launches before trailing newline is flushed, got %d", len(got))
+	}
+	fAppend, err := os.OpenFile(pPath, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fAppend.WriteString("\n")
+	_ = fAppend.Close()
+	if got := readParentSubagentLaunches(base, subParent); len(got) != 1 || got[0].ID != "sub-partial-1" {
+		t.Fatalf("expected exactly 1 launch after newline flush, got %+v", got)
+	}
 }

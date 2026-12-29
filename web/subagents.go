@@ -248,6 +248,10 @@ func readParentSubagentLaunches(base, parentExternalID string) []parentSubagentL
 	for {
 		raw, readErr := reader.ReadBytes('\n')
 		hasNewline := len(raw) > 0 && raw[len(raw)-1] == '\n'
+		// Never parse or advance past a partial trailing line being flushed concurrently.
+		if readErr != nil && errors.Is(readErr, io.EOF) && !hasNewline {
+			break
+		}
 		line := bytes.TrimSpace(raw)
 		if len(line) > 0 {
 			typ := extractTopLevelJSONString(line, "type")

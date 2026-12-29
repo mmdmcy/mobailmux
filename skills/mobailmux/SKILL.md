@@ -47,6 +47,9 @@ d     done   bash     -        ~                -
 - `mbx peek b` prints what the terminal shows right now, as plain text, for
   any program: Codex, a dev server, a shell. Use `-n 200` for the last 200
   lines including scrollback.
+- `mbx history --search "query"` finds saved local `mbx-web` chats by title,
+  and `mbx history --id ID -n 5` reads the last N messages (read-only; needs
+  `jq`). Only inspect chats the user asked about.
 
 Use `log` for an agent: it holds the whole turn, not just what fits on
 screen. Use `peek` for other programs, or to see a question or permission

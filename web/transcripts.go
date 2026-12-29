@@ -1244,7 +1244,7 @@ func getOrBuildTranscriptIndex(path string) ([]transcriptMsgSpan, error) {
 						Content   string `json:"content"`
 					}
 					if json.Unmarshal(trimmed, &rec) == nil && strings.TrimSpace(unwrapUserRequest(rec.Content)) != "" {
-						ts := parseAgyTime(rec.CreatedAt).UnixNano()
+						ts := parseAgyUnixNano(rec.CreatedAt)
 						spans = append(spans, transcriptMsgSpan{
 							promptHash: agyPromptHash(unwrapUserRequest(rec.Content)),
 							userAt:     ts,
@@ -1264,7 +1264,7 @@ func getOrBuildTranscriptIndex(path string) ([]transcriptMsgSpan, error) {
 					if json.Unmarshal(trimmed, &rec) == nil && (rec.Content != "" || rec.Thinking != "" || len(rec.ToolCalls) > 0) {
 						hasText := strings.TrimSpace(rec.Content) != ""
 						spans = append(spans, transcriptMsgSpan{
-							createdAt:       parseAgyTime(rec.CreatedAt).UnixNano(),
+							createdAt:       parseAgyUnixNano(rec.CreatedAt),
 							hasText:         hasText,
 							isAssistantText: hasText,
 							main:            byteSpan{off: offset, length: lineLen},
@@ -1285,7 +1285,7 @@ func getOrBuildTranscriptIndex(path string) ([]transcriptMsgSpan, error) {
 					}
 					if json.Unmarshal(trimmed, &rec) == nil && rec.Error != "" {
 						spans = append(spans, transcriptMsgSpan{
-							createdAt: parseAgyTime(rec.CreatedAt).UnixNano(),
+							createdAt: parseAgyUnixNano(rec.CreatedAt),
 							hasText:   true,
 							main:      byteSpan{off: offset, length: lineLen},
 						})
@@ -1745,6 +1745,14 @@ func parseAgyTime(raw string) time.Time {
 		}
 	}
 	return time.Time{}
+}
+
+func parseAgyUnixNano(raw string) int64 {
+	t := parseAgyTime(raw)
+	if t.IsZero() {
+		return 0
+	}
+	return t.UnixNano()
 }
 
 func truncateRaw(s string, max int) string {
