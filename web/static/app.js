@@ -1,9 +1,11 @@
 (() => {
   "use strict";
 
-  const CLIENT_SHELL_VERSION = "mbx-web-shell-v47";
+  const CLIENT_SHELL_VERSION = "mbx-web-shell-__MBX_SHELL__";
   const FOLDER_PREVIEW_LIMIT = 3;
+  const RECENT_DONE_PREVIEW_LIMIT = 10;
   const FOLDER_LOAD_MORE_STEP = 10;
+  const VALID_SESSION_SORTS = new Set(["recent", "done", "oldest", "title"]);
   const DICTATION_START_TIMEOUT_MS = 6000;
   const DICTATION_IDLE_TIMEOUT_MS = 15000;
   const SHELL_RELOAD_GUARD_KEY = "mbx-web-reloaded-for";
@@ -1953,6 +1955,7 @@
     const parts = [
       q,
       state.statusFilter || "all",
+      el.sessionSort.value || "recent",
       state.prefs.pinActive ? "p1" : "p0",
       state.activeId || "",
       String(minuteBucket),
@@ -2098,9 +2101,11 @@
     };
 
     // Pinned cross-folder Active now section when enabled in Settings.
+    let renderedPinnedActive = false;
     if (state.prefs.pinActive && sf === "all" && !q) {
       const pinnedActive = list.filter(isSessionRunning).sort(compareChats);
       if (pinnedActive.length > 0) {
+        renderedPinnedActive = true;
         const pinSec = document.createElement("div");
         pinSec.className = "pinned-active-section";
         const pinHdr = document.createElement("div");
@@ -2124,6 +2129,88 @@
         pinSec.appendChild(pinItems);
         el.sessionList.appendChild(pinSec);
       }
+    }
+
+    if (order === "done") {
+      const doneItems = list
+        .filter((s) => !isSessionRunning(s))
+        .sort((a, b) => sessionTimestamp(b) - sessionTimestamp(a));
+      if (doneItems.length === 0) {
+        if (!renderedPinnedActive) {
+          const empty = document.createElement("div");
+          empty.className = "session-empty";
+          empty.textContent = "No finished sessions.";
+          el.sessionList.appendChild(empty);
+        }
+        return;
+      }
+      const doneKey = "__recent_done__";
+      const baseLimit = state.folderLimits.get(doneKey) || RECENT_DONE_PREVIEW_LIMIT;
+      const expanded = baseLimit > RECENT_DONE_PREVIEW_LIMIT;
+      const showAll = q !== "";
+      let visibleItems = doneItems;
+      let hiddenCount = 0;
+      if (!showAll && doneItems.length > baseLimit) {
+        const picked = new Set();
+        for (let i = 0; i < Math.min(baseLimit, doneItems.length); i++) {
+          picked.add(doneItems[i].id);
+        }
+        for (const s of doneItems) {
+          if (s.id === state.activeId) picked.add(s.id);
+        }
+        visibleItems = doneItems.filter((s) => picked.has(s.id));
+        hiddenCount = doneItems.length - visibleItems.length;
+      }
+
+      const sec = document.createElement("div");
+      sec.className = "recent-done-section";
+      const hdr = document.createElement("div");
+      hdr.className = "recent-done-header";
+      const hdrLeft = document.createElement("span");
+      hdrLeft.className = "recent-done-header-left";
+      hdrLeft.textContent = "Recently done";
+      const hdrCount = document.createElement("span");
+      hdrCount.className = "session-group-count";
+      hdrCount.textContent = String(doneItems.length);
+      hdr.append(hdrLeft, hdrCount);
+      sec.appendChild(hdr);
+
+      const itemsWrap = document.createElement("div");
+      itemsWrap.className = "session-group-items";
+      for (const s of visibleItems) {
+        itemsWrap.appendChild(buildSessionRow(s, true));
+      }
+      if (!showAll && (hiddenCount > 0 || (expanded && doneItems.length > RECENT_DONE_PREVIEW_LIMIT))) {
+        const moreRow = document.createElement("div");
+        moreRow.className = "folder-more-row";
+        if (hiddenCount > 0) {
+          const moreBtn = document.createElement("button");
+          moreBtn.type = "button";
+          moreBtn.className = "folder-more-btn";
+          moreBtn.textContent = `Show more (${hiddenCount})`;
+          moreBtn.addEventListener("click", () => {
+            const nextLimit = Math.max(baseLimit, visibleItems.length) + FOLDER_LOAD_MORE_STEP;
+            state.folderLimits.set(doneKey, nextLimit);
+            renderSessions(true);
+          });
+          moreRow.appendChild(moreBtn);
+        }
+        if (expanded) {
+          const lessBtn = document.createElement("button");
+          lessBtn.type = "button";
+          lessBtn.className = "folder-more-btn folder-less-btn";
+          lessBtn.textContent = hiddenCount > 0 ? "Less" : "Show fewer";
+          lessBtn.addEventListener("click", () => {
+            state.folderLimits.delete(doneKey);
+            renderSessions(true);
+          });
+          moreRow.appendChild(lessBtn);
+        }
+        itemsWrap.appendChild(moreRow);
+      }
+      sec.appendChild(itemsWrap);
+      el.sessionList.appendChild(sec);
+      return;
     }
 
     const byGroup = new Map();
@@ -6790,10 +6877,14 @@
   });
 
   try {
-    el.sessionSort.value = localStorage.getItem("mbx-session-sort") || "recent";
-    if (!el.sessionSort.value) el.sessionSort.value = "recent";
+    const savedSort = localStorage.getItem("mbx-session-sort") || "recent";
+    el.sessionSort.value = VALID_SESSION_SORTS.has(savedSort) ? savedSort : "recent";
   } catch { /* Storage is optional. */ }
   el.sessionSort.addEventListener("change", () => {
+    if (el.sessionSort.value === "done" && state.statusFilter === "active") {
+      state.statusFilter = "all";
+      saveStatusFilter(state.statusFilter);
+    }
     try { localStorage.setItem("mbx-session-sort", el.sessionSort.value); } catch { /* optional */ }
     renderSessions(true);
   });

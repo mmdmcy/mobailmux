@@ -259,6 +259,16 @@ async function test(browser) {
     assert.equal(await page.locator(".session-group .session-item").count(), 3);
     assert.equal(await moreBtn.innerText(), "Show more (2)");
 
+    // Recently done sort shows finished sessions flat newest-first across folders with folder chips.
+    await page.click('#session-status-filter button[data-status="active"]');
+    await page.selectOption("#session-sort", "done");
+    await page.waitForSelector(".recent-done-section .session-item");
+    assert.equal(await page.locator(".recent-done-section .session-item").count(), 5);
+    assert.equal(await page.locator(".recent-done-section .session-item-title").first().innerText(), "older-five");
+    assert.equal(await page.locator(".recent-done-section .session-folder-chip").first().innerText(), "codex");
+    assert.equal(await page.getAttribute('#session-status-filter button[data-status="all"]', "aria-selected"), "true");
+    await page.selectOption("#session-sort", "recent");
+
     // Full New chat button restores workspace folder picker.
     await page.click("#btn-new-session");
     assert.equal(await page.isVisible("#new-cwd-field"), true);

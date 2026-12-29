@@ -575,6 +575,17 @@ func (s *server) handler() http.Handler {
 					_, _ = w.Write(meta.gzipBody)
 					return
 				}
+				if len(meta.rawBody) > 0 {
+					if meta.contentType != "" {
+						w.Header().Set("Content-Type", meta.contentType)
+					}
+					w.Header().Set("Content-Length", strconv.Itoa(len(meta.rawBody)))
+					w.WriteHeader(http.StatusOK)
+					if r.Method == http.MethodGet {
+						_, _ = w.Write(meta.rawBody)
+					}
+					return
+				}
 			}
 		}
 		fileServer.ServeHTTP(w, r)

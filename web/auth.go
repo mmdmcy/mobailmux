@@ -231,36 +231,58 @@ func (a *TokenAuth) handleLogout(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+const (
+	// webAppVersion is major.minor; bump only on intentional feature or breaking milestones.
+	webAppVersion         = "1.0"
+	shellTokenPlaceholder = "__MBX_SHELL__"
+)
+
 var (
+	assetsHashOnce   sync.Once
+	assetsHashVal    string
 	shellVersionOnce sync.Once
 	shellVersionVal  string
 	buildVersionOnce sync.Once
 	buildVersionVal  string
 )
 
+func embeddedAssetsHash() string {
+	assetsHashOnce.Do(func() {
+		h := sha256.New()
+		for _, name := range []string{
+			"static/index.html",
+			"static/app.js",
+			"static/style.css",
+			"static/sw.js",
+			"static/manifest.webmanifest",
+		} {
+			raw, err := staticFS.ReadFile(name)
+			if err != nil {
+				continue
+			}
+			h.Write([]byte(name))
+			h.Write([]byte{0})
+			h.Write(raw)
+			h.Write([]byte{0})
+		}
+		assetsHashVal = hex.EncodeToString(h.Sum(nil))[:7]
+	})
+	return assetsHashVal
+}
+
+func embeddedShellTag() string {
+	return webAppVersion + "." + embeddedAssetsHash()
+}
+
 func embeddedShellVersion() string {
 	shellVersionOnce.Do(func() {
-		raw, err := staticFS.ReadFile("static/sw.js")
-		if err != nil {
-			return
-		}
-		for _, line := range strings.Split(string(raw), "\n") {
-			line = strings.TrimSpace(line)
-			if strings.HasPrefix(line, "const SHELL_CACHE = ") {
-				v := strings.TrimPrefix(line, "const SHELL_CACHE = ")
-				v = strings.TrimSuffix(v, ";")
-				v = strings.Trim(v, "\"'")
-				shellVersionVal = strings.TrimSpace(v)
-				return
-			}
-		}
+		shellVersionVal = "mbx-web-shell-" + embeddedShellTag()
 	})
 	return shellVersionVal
 }
 
 func embeddedBuildVersion() string {
 	buildVersionOnce.Do(func() {
-		shortShell := strings.TrimPrefix(embeddedShellVersion(), "mbx-web-shell-")
 		var rev string
 		var modified bool
 		if info, ok := debug.ReadBuildInfo(); ok && info != nil {
@@ -276,19 +298,13 @@ func embeddedBuildVersion() string {
 		if len(rev) > 7 {
 			rev = rev[:7]
 		}
-		if rev != "" && modified {
+		if rev == "" {
+			rev = embeddedAssetsHash()
+		}
+		if modified {
 			rev += "*"
 		}
-		switch {
-		case shortShell != "" && rev != "":
-			buildVersionVal = shortShell + " · " + rev
-		case shortShell != "":
-			buildVersionVal = shortShell
-		case rev != "":
-			buildVersionVal = rev
-		default:
-			buildVersionVal = "dev"
-		}
+		buildVersionVal = webAppVersion + "." + rev
 	})
 	return buildVersionVal
 }

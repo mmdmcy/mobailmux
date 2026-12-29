@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"testing"
@@ -989,7 +990,7 @@ func TestIsAgySessionLockedAndPresenceAPI(t *testing.T) {
 func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 	checks := map[string][]string{
 		"static/sw.js": {
-			"mbx-web-shell-v47",
+			"mbx-web-shell-__MBX_SHELL__",
 			"/auth/",
 			"Response.error()",
 		},
@@ -1006,6 +1007,7 @@ func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 			".status-cancel-btn",
 			".mic-icon-stop",
 			".folder-more-btn",
+			".recent-done-section",
 			".msg-empty-done",
 			".disclosure-hint",
 			".call-bar",
@@ -1027,6 +1029,7 @@ func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 			"id=\"chat-terminal-badge\"",
 			"id=\"codex-controls\"",
 			"id=\"new-cwd-field\"",
+			"value=\"done\">Recently done<",
 			"id=\"new-effort-field\"",
 			"id=\"effort-options\"",
 			"id=\"sidebar-device-select\"",
@@ -1096,17 +1099,21 @@ func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 		t.Errorf("static/style.css .latest-pill must be position: absolute outside scroll flow to prevent scroll oscillation")
 	}
 
-	// Ensure server embedded shell version matches app.js CLIENT_SHELL_VERSION.
+	// Ensure embedded shell version uses major.minor.<7hex> and app.js carries the matching placeholder.
 	shellVer := embeddedShellVersion()
-	if shellVer == "" {
-		t.Fatalf("embeddedShellVersion() returned empty")
+	if !regexp.MustCompile(`^mbx-web-shell-\d+\.\d+\.[0-9a-f]{7}$`).MatchString(shellVer) {
+		t.Fatalf("embeddedShellVersion() = %q, want mbx-web-shell-MAJOR.MINOR.7HEX", shellVer)
+	}
+	buildVer := embeddedBuildVersion()
+	if !regexp.MustCompile(`^\d+\.\d+\.[0-9a-f]{7}\*?$`).MatchString(buildVer) {
+		t.Fatalf("embeddedBuildVersion() = %q, want MAJOR.MINOR.7HEX", buildVer)
 	}
 	appRaw, err := staticFS.ReadFile("static/app.js")
 	if err != nil {
 		t.Fatalf("read embedded app.js: %v", err)
 	}
-	if !strings.Contains(string(appRaw), `const CLIENT_SHELL_VERSION = "`+shellVer+`";`) {
-		t.Errorf("static/app.js CLIENT_SHELL_VERSION does not match sw.js %q", shellVer)
+	if !strings.Contains(string(appRaw), `const CLIENT_SHELL_VERSION = "mbx-web-shell-__MBX_SHELL__";`) {
+		t.Errorf("static/app.js missing CLIENT_SHELL_VERSION placeholder")
 	}
 }
 
@@ -1131,8 +1138,26 @@ func TestHealthAndAPIIncludeShellVersionHeader(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
 		t.Fatalf("decode health JSON: %v", err)
 	}
-	if !payload.OK || payload.Shell != want || payload.Version == "" {
-		t.Fatalf("health payload = %+v, want ok=true shell=%q non-empty version", payload, want)
+	if !payload.OK || payload.Shell != want || payload.Version != embeddedBuildVersion() {
+		t.Fatalf("health payload = %+v, want ok=true shell=%q version=%q", payload, want, embeddedBuildVersion())
+	}
+
+	// Served static assets must have __MBX_SHELL__ resolved to the exact embedded shell tag.
+	shellTag := embeddedShellTag()
+	for _, path := range []string{"/", "/sw.js", "/app.js"} {
+		r, err := http.Get(ts.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		body, _ := io.ReadAll(r.Body)
+		r.Body.Close()
+		text := string(body)
+		if strings.Contains(text, shellTokenPlaceholder) {
+			t.Fatalf("GET %s still contains unresolved %s", path, shellTokenPlaceholder)
+		}
+		if !strings.Contains(text, shellTag) {
+			t.Fatalf("GET %s missing resolved shell tag %q", path, shellTag)
+		}
 	}
 }
 

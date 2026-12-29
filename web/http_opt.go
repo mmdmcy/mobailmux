@@ -147,6 +147,7 @@ type staticAssetMeta struct {
 	etag        string
 	gzipETag    string
 	contentType string
+	rawBody     []byte
 	gzipBody    []byte
 }
 
@@ -172,6 +173,7 @@ func getStaticAssets(sub fs.FS) map[string]staticAssetMeta {
 
 func buildStaticAssets(sub fs.FS) map[string]staticAssetMeta {
 	assets := make(map[string]staticAssetMeta)
+	shellTag := embeddedShellTag()
 	_ = fs.WalkDir(sub, ".", func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return nil
@@ -180,10 +182,14 @@ func buildStaticAssets(sub fs.FS) map[string]staticAssetMeta {
 		if err != nil {
 			return nil
 		}
+		if strings.HasSuffix(path, ".html") || strings.HasSuffix(path, ".js") || strings.HasSuffix(path, ".css") {
+			raw = []byte(strings.ReplaceAll(string(raw), shellTokenPlaceholder, shellTag))
+		}
 		sum := sha256.Sum256(raw)
 		hashHex := hex.EncodeToString(sum[:8])
 		meta := staticAssetMeta{
-			etag: `"` + hashHex + `"`,
+			etag:    `"` + hashHex + `"`,
+			rawBody: raw,
 		}
 		switch {
 		case strings.HasSuffix(path, ".js"):
