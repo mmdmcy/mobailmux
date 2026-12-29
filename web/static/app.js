@@ -4,13 +4,16 @@
   const CLIENT_SHELL_VERSION = "mbx-web-shell-__MBX_SHELL__";
   const FOLDER_PREVIEW_LIMIT = 3;
   const RECENT_DONE_PREVIEW_LIMIT = 10;
+  const JUST_FINISHED_PREVIEW_LIMIT = 5;
   const FOLDER_LOAD_MORE_STEP = 10;
   const RECENT_SESSION_WINDOW_MS = 24 * 60 * 60 * 1000;
+  const JUST_FINISHED_WINDOW_MS = 2 * 60 * 60 * 1000;
   const VALID_SESSION_SORTS = new Set(["recent", "done", "oldest", "title"]);
   const DICTATION_START_TIMEOUT_MS = 15000;
   const DICTATION_IDLE_TIMEOUT_MS = 15000;
   const SHELL_RELOAD_GUARD_KEY = "mbx-web-reloaded-for";
   const REOPEN_SESSION_KEY = "mbx-web-reopen-session";
+  const JUST_FINISHED_STORAGE_KEY = "mbx-web-just-finished";
   const COLLAPSED_GROUPS_KEY = "mbx-web-collapsed-groups";
   const STATUS_FILTER_KEY = "mbx-web-status-filter";
   const PREFS_STORAGE_KEY = "mbx-web-prefs";
@@ -259,6 +262,7 @@
     collapsedGroups: loadCollapsedGroups(),
     openedOlderGroups: new Set(),
     folderLimits: new Map(),
+    justFinished: loadJustFinishedState(),
     selectedCwd: "",
     cwdFilter: "",
     cwdActiveIdx: -1,
@@ -2063,8 +2067,89 @@
     return Boolean(anchor && el.messages && el.messages.contains(anchor));
   }
 
+  function loadJustFinishedState() {
+    const empty = { finished: {}, dismissed: {} };
+    try {
+      const raw = JSON.parse(localStorage.getItem(JUST_FINISHED_STORAGE_KEY) || "null");
+      if (!raw || typeof raw !== "object") return empty;
+      const now = Date.now();
+      const cutoff = now - RECENT_SESSION_WINDOW_MS;
+      const finished = {};
+      const dismissed = {};
+      for (const [id, ts] of Object.entries(raw.finished || {})) {
+        const n = Number(ts);
+        if (id && Number.isFinite(n) && n > cutoff) finished[id] = n;
+      }
+      for (const [id, ts] of Object.entries(raw.dismissed || {})) {
+        const n = Number(ts);
+        if (id && Number.isFinite(n) && n > cutoff) dismissed[id] = n;
+      }
+      return { finished, dismissed };
+    } catch {
+      return empty;
+    }
+  }
+
+  function saveJustFinishedState() {
+    try {
+      localStorage.setItem(JUST_FINISHED_STORAGE_KEY, JSON.stringify(state.justFinished));
+    } catch {}
+  }
+
+  function recordSessionTransitions(prevList, nextList) {
+    if (!Array.isArray(nextList)) return;
+    const prevRunning = new Set();
+    for (const s of prevList || []) {
+      if (s && s.id && isSessionRunning(s)) prevRunning.add(s.id);
+    }
+    const now = Date.now();
+    let changed = false;
+    for (const s of nextList) {
+      if (!s || !s.id) continue;
+      const running = isSessionRunning(s);
+      if (running) {
+        if (state.justFinished.dismissed[s.id]) {
+          delete state.justFinished.dismissed[s.id];
+          changed = true;
+        }
+      } else if (prevRunning.has(s.id) && !s.archived && !s.empty) {
+        state.justFinished.finished[s.id] = now;
+        delete state.justFinished.dismissed[s.id];
+        changed = true;
+      }
+    }
+    if (changed) saveJustFinishedState();
+  }
+
+  function justFinishedTimestamp(s) {
+    const base = sessionTimestamp(s);
+    const tracked = s && s.id ? Number(state.justFinished.finished[s.id] || 0) : 0;
+    return Math.max(base, Number.isFinite(tracked) ? tracked : 0);
+  }
+
+  function isJustFinishedSession(s, nowMs = Date.now()) {
+    if (!s || !s.id || isSessionRunning(s) || s.archived || s.empty) return false;
+    const doneAt = justFinishedTimestamp(s);
+    if (doneAt <= 0 || (nowMs - doneAt) > JUST_FINISHED_WINDOW_MS) return false;
+    const disAt = Number(state.justFinished.dismissed[s.id] || 0);
+    if (disAt > 0 && doneAt <= disAt) return false;
+    return true;
+  }
+
+  function dismissJustFinishedSessions(items) {
+    const now = Date.now();
+    for (const s of items || []) {
+      if (!s || !s.id) continue;
+      state.justFinished.dismissed[s.id] = Math.max(justFinishedTimestamp(s), now);
+    }
+    state.folderLimits.delete("__just_finished__");
+    saveJustFinishedState();
+    renderSessions(true);
+  }
+
   function patchSessionInList(matchId, patch) {
     if (!matchId || !patch) return;
+    const prevList = state.sessions.slice();
     let found = false;
     for (let i = 0; i < state.sessions.length; i++) {
       const s = state.sessions[i];
@@ -2077,6 +2162,7 @@
     if (!found && patch.id) {
       state.sessions = [patch, ...state.sessions];
     }
+    recordSessionTransitions(prevList, state.sessions);
     renderSessions();
     scheduleSessionsRefresh();
   }
@@ -2547,6 +2633,83 @@
         }
         pinSec.appendChild(pinItems);
         el.sessionList.appendChild(pinSec);
+      }
+    }
+
+    // Pinned cross-folder Just finished section so recently completed sessions stay easy to jump back to.
+    if (state.prefs.pinActive && sf === "all" && !q && order !== "done") {
+      const justFinished = list
+        .filter((s) => isJustFinishedSession(s, nowMs))
+        .sort((a, b) => justFinishedTimestamp(b) - justFinishedTimestamp(a));
+      if (justFinished.length > 0) {
+        const jfKey = "__just_finished__";
+        const baseLimit = state.folderLimits.get(jfKey) || JUST_FINISHED_PREVIEW_LIMIT;
+        const expanded = baseLimit > JUST_FINISHED_PREVIEW_LIMIT;
+        let visibleItems = justFinished;
+        let hiddenCount = 0;
+        if (justFinished.length > baseLimit) {
+          visibleItems = justFinished.slice(0, baseLimit);
+          hiddenCount = justFinished.length - visibleItems.length;
+        }
+        const jfSec = document.createElement("div");
+        jfSec.className = "pinned-finished-section";
+        const jfHdr = document.createElement("div");
+        jfHdr.className = "pinned-finished-header";
+        const jfLeft = document.createElement("span");
+        jfLeft.className = "pinned-finished-header-left";
+        const jfDot = document.createElement("span");
+        jfDot.className = "session-group-done-dot";
+        jfDot.setAttribute("aria-hidden", "true");
+        jfLeft.append(jfDot, document.createTextNode("Just finished"));
+        const jfRight = document.createElement("span");
+        jfRight.className = "pinned-finished-actions";
+        const jfCount = document.createElement("span");
+        jfCount.className = "session-group-count";
+        jfCount.textContent = String(justFinished.length);
+        const jfClear = document.createElement("button");
+        jfClear.type = "button";
+        jfClear.className = "pinned-clear-btn";
+        jfClear.textContent = "Clear";
+        jfClear.title = "Dismiss recently finished list (sessions remain in their folders)";
+        jfClear.addEventListener("click", () => dismissJustFinishedSessions(justFinished));
+        jfRight.append(jfCount, jfClear);
+        jfHdr.append(jfLeft, jfRight);
+        jfSec.appendChild(jfHdr);
+
+        const jfItems = document.createElement("div");
+        jfItems.className = "session-group-items";
+        for (const s of visibleItems) {
+          jfItems.appendChild(buildSessionRow(s, true));
+        }
+        if (hiddenCount > 0 || (expanded && justFinished.length > JUST_FINISHED_PREVIEW_LIMIT)) {
+          const moreRow = document.createElement("div");
+          moreRow.className = "folder-more-row";
+          if (hiddenCount > 0) {
+            const moreBtn = document.createElement("button");
+            moreBtn.type = "button";
+            moreBtn.className = "folder-more-btn";
+            moreBtn.textContent = `Show more (${hiddenCount})`;
+            moreBtn.addEventListener("click", () => {
+              state.folderLimits.set(jfKey, visibleItems.length + FOLDER_LOAD_MORE_STEP);
+              renderSessions(true);
+            });
+            moreRow.appendChild(moreBtn);
+          }
+          if (expanded) {
+            const lessBtn = document.createElement("button");
+            lessBtn.type = "button";
+            lessBtn.className = "folder-more-btn folder-less-btn";
+            lessBtn.textContent = hiddenCount > 0 ? "Less" : "Show fewer";
+            lessBtn.addEventListener("click", () => {
+              state.folderLimits.delete(jfKey);
+              renderSessions(true);
+            });
+            moreRow.appendChild(lessBtn);
+          }
+          jfItems.appendChild(moreRow);
+        }
+        jfSec.appendChild(jfItems);
+        el.sessionList.appendChild(jfSec);
       }
     }
 
@@ -5157,7 +5320,9 @@
       }
       const data = await res.json();
       if (seq !== state.sessionsLoadSeq) return;
-      state.sessions = data.sessions || [];
+      const nextSessions = data.sessions || [];
+      recordSessionTransitions(state.sessions, nextSessions);
+      state.sessions = nextSessions;
       renderSessions();
       refreshSelectedActivity();
     } catch (err) {
@@ -7790,6 +7955,8 @@
       window.history.replaceState({}, "", "/?logged_out=1");
     }
     state.sessions = [];
+    state.justFinished = { finished: {}, dismissed: {} };
+    try { localStorage.removeItem(JUST_FINISHED_STORAGE_KEY); } catch {}
     state.activeSession = null;
     state.activeId = null;
     state.messages = [];

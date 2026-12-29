@@ -547,6 +547,66 @@ body {
   gap: 6px;
 }
 
+.pinned-finished-section {
+  margin-bottom: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border-hair);
+}
+
+.pinned-finished-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 8px 6px;
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--status-ok);
+}
+
+.pinned-finished-header-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.session-group-done-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--status-ok);
+  flex-shrink: 0;
+}
+
+.pinned-finished-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pinned-clear-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-subtle);
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: none;
+  letter-spacing: 0;
+  padding: 1px 6px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.pinned-clear-btn:hover {
+  color: var(--ink-primary);
+  border-color: var(--border-hair);
+  background: rgba(255, 255, 255, 0.05);
+}
+
 .recent-done-section {
   display: flex;
   flex-direction: column;

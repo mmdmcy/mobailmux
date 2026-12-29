@@ -541,11 +541,16 @@ async function test(browser) {
     // Directly select agyChat via a seeded sidebar entry or click its row after expanding if needed.
     await page.route("**/api/sessions", route => {
       if (route.request().method() === "GET") {
-        return route.fulfill({ status: 200, json: { sessions: [agyChat] } });
+        return route.fulfill({ status: 200, json: { sessions: [{ ...agyChat, empty: false, updated_at: nowIso }] } });
       }
       return route.continue();
     });
     await page.click("#btn-refresh");
+    // Recently finished non-empty chat should appear in the pinned "Just finished" section above folders, and Clear dismisses it without removing it from its folder.
+    await page.waitForSelector(".pinned-finished-section");
+    assert.equal(await page.locator(".pinned-finished-section .session-item").count(), 1);
+    await page.click(".pinned-finished-section .pinned-clear-btn");
+    assert.equal(await page.locator(".pinned-finished-section").count(), 0);
     await page.locator(".session-group .session-item").first().click();
     await page.waitForSelector("#subagent-switcher .thread-tab");
     assert.equal(await page.locator("#subagent-switcher .thread-tab").count(), 3);
