@@ -648,3 +648,71 @@ func TestQueuedMessageEditAndCancel(t *testing.T) {
 		t.Fatalf("expected 404 on missing queued message, got %d %s", missingPatch.Code, missingPatch.Body.String())
 	}
 }
+
+func TestSessionArchiveRestoreAndEmptyFlag(t *testing.T) {
+	srv, _, token, ws, _ := newTestServer(t, "/bin/true", "/bin/true")
+	created := authedRequest(t, srv, token, http.MethodPost, "/api/sessions", map[string]any{
+		"harness": "codex",
+		"cwd":     ws,
+		"title":   "Unused codex chat",
+	})
+	if created.Code != http.StatusCreated {
+		t.Fatalf("create session: %d %s", created.Code, created.Body.String())
+	}
+	var sess Session
+	if err := json.Unmarshal(created.Body.Bytes(), &sess); err != nil {
+		t.Fatal(err)
+	}
+	if !sess.Empty || sess.Archived {
+		t.Fatalf("expected new unstarted session empty=true archived=false, got %+v", sess)
+	}
+
+	// Archiving while a turn is running must fail with 409 Conflict.
+	run, err := srv.runs.start(sess.ID, func() {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	busyArch := authedRequest(t, srv, token, http.MethodPatch, "/api/sessions/"+sess.ID, map[string]any{
+		"archived": true,
+	})
+	if busyArch.Code != http.StatusConflict {
+		t.Fatalf("expected 409 archiving active session, got %d %s", busyArch.Code, busyArch.Body.String())
+	}
+	srv.runs.finish(sess.ID, run)
+
+	// Append a message -> session is no longer empty.
+	if err := srv.sessions.appendMessage(sess.ID, Message{Role: "user", Text: "Hello"}); err != nil {
+		t.Fatal(err)
+	}
+	origUpdated := sess.UpdatedAt
+
+	// Archive without changing UpdatedAt.
+	archRes := authedRequest(t, srv, token, http.MethodPatch, "/api/sessions/"+sess.ID, map[string]any{
+		"archived": true,
+	})
+	if archRes.Code != http.StatusOK {
+		t.Fatalf("archive session: %d %s", archRes.Code, archRes.Body.String())
+	}
+	var archived Session
+	if err := json.Unmarshal(archRes.Body.Bytes(), &archived); err != nil {
+		t.Fatal(err)
+	}
+	if !archived.Archived || archived.Empty || !archived.UpdatedAt.Equal(origUpdated) {
+		t.Fatalf("unexpected archived session: %+v (origUpdated=%v)", archived, origUpdated)
+	}
+
+	// Restore session.
+	restRes := authedRequest(t, srv, token, http.MethodPatch, "/api/sessions/"+sess.ID, map[string]any{
+		"archived": false,
+	})
+	if restRes.Code != http.StatusOK {
+		t.Fatalf("restore session: %d %s", restRes.Code, restRes.Body.String())
+	}
+	var restored Session
+	if err := json.Unmarshal(restRes.Body.Bytes(), &restored); err != nil {
+		t.Fatal(err)
+	}
+	if restored.Archived || restored.Empty {
+		t.Fatalf("expected restored non-empty session, got %+v", restored)
+	}
+}

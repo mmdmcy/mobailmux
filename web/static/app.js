@@ -17,7 +17,7 @@
   const DRAFTS_STORAGE_KEY = "mbx-web-drafts";
   const MAX_STORED_DRAFTS = 40;
   const VALID_VOICE_LANGS = new Set(["", "en-US", "nl-NL"]);
-  const VALID_STATUS_FILTERS = new Set(["all", "active", "done"]);
+  const VALID_STATUS_FILTERS = new Set(["all", "active", "done", "archived"]);
   const MESSAGE_PAGE_SIZE = 40;
 
   const DEFAULT_PREFS = Object.freeze({
@@ -304,6 +304,7 @@
     chatModelSelect: document.getElementById("chat-model-select"),
     chatModelLabel: document.getElementById("chat-model-label"),
     btnCall: document.getElementById("btn-call"),
+    btnArchiveSession: document.getElementById("btn-archive-session"),
     btnDeleteSession: document.getElementById("btn-delete-session"),
     messagesWrap: document.getElementById("messages-wrap"),
     messages: document.getElementById("messages"),
@@ -1906,7 +1907,7 @@
       state.collapsedGroups.delete(grp);
       saveCollapsedGroups(state.collapsedGroups);
     }
-    if (state.statusFilter === "active") {
+    if (state.statusFilter === "active" || state.statusFilter === "archived") {
       state.statusFilter = "all";
       saveStatusFilter("all");
       renderStatusFilterControls();
@@ -1932,7 +1933,7 @@
   }
 
   function renderStatusFilterControls() {
-    const activeTotal = (state.sessions || []).filter(isSessionRunning).length;
+    const activeTotal = (state.sessions || []).filter((s) => !s.archived && isSessionRunning(s)).length;
     if (el.menuActiveBadge) {
       el.menuActiveBadge.textContent = String(activeTotal);
       el.menuActiveBadge.hidden = activeTotal === 0;
@@ -1941,7 +1942,7 @@
     el.sessionStatusFilter.hidden = !state.prefs.showStatusFilter;
     if (el.statusActiveCount) {
       const count = el.sessionAgent.value
-        ? state.sessions.filter(s => s.harness === el.sessionAgent.value && isSessionRunning(s)).length
+        ? state.sessions.filter(s => !s.archived && s.harness === el.sessionAgent.value && isSessionRunning(s)).length
         : activeTotal;
       el.statusActiveCount.textContent = String(count);
       el.statusActiveCount.hidden = count === 0;
@@ -1970,10 +1971,103 @@
       const s = list[i];
       parts.push(
         `${s.id}|${s.title || ""}|${s.updated_at || ""}|${s.harness || ""}|${s.cwd || ""}|` +
-        `${s.active ? 1 : 0}|${s.open_in_terminal ? 1 : 0}|${s.running_subagents || 0}|${s.queued_count || 0}`
+        `${s.active ? 1 : 0}|${s.archived ? 1 : 0}|${s.empty ? 1 : 0}|${s.open_in_terminal ? 1 : 0}|${s.running_subagents || 0}|${s.queued_count || 0}`
       );
     }
     return parts.join("\n");
+  }
+
+  async function archiveSession(sess, archived) {
+    if (!sess || !sess.id) return;
+    try {
+      const res = await apiFetch(`/api/sessions/${encodeURIComponent(sess.id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ archived: Boolean(archived) }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setStatus(data.error || (archived ? "Could not archive session." : "Could not restore session."), true);
+        return;
+      }
+      if (state.activeSession && (state.activeSession.id === sess.id || state.activeSession.id === data.id)) {
+        if (archived) {
+          beginViewTransition(null, { skipSaveDraft: false });
+          setStreaming(false);
+          state.activeId = null;
+          state.activeSession = null;
+          state.messages = [];
+          state.totalMessages = 0;
+          state.hasMoreMessages = false;
+          state.nextBefore = 0;
+          renderHeader();
+          renderMessages();
+        } else {
+          state.activeSession = { ...state.activeSession, ...data, archived: false };
+          state.activeId = data.id || state.activeId;
+          renderHeader();
+        }
+      }
+      await loadSessions(true);
+    } catch (err) {
+      if (err && err.message !== "Authentication required") {
+        setStatus(formatFetchError(err, archived ? "Could not archive session." : "Could not restore session."), true);
+      }
+    }
+  }
+
+  async function deleteSession(sess, { skipConfirm = false } = {}) {
+    if (!sess || sess.source !== "managed") return false;
+    const isEmpty = Boolean(sess.empty);
+    if (!skipConfirm && !isEmpty) {
+      const label = sess.title || "this conversation";
+      if (!window.confirm(`Delete "${label}" from Mobailmux? (Tip: use Archive if you may want it back.)`)) {
+        return false;
+      }
+    }
+    const id = sess.id;
+    try {
+      const res = await apiFetch(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        setStatus(data.error || "Could not delete session.", true);
+        return false;
+      }
+      clearDraft(id);
+      state.dismissedTerminalNotices.delete(id);
+      state.dismissedContextNotices.delete(id);
+      if (state.activeSession && state.activeSession.id === id) {
+        beginViewTransition(null, { skipSaveDraft: true });
+        setStreaming(false);
+        state.activeId = null;
+        state.activeSession = null;
+        state.messages = [];
+        state.totalMessages = 0;
+        state.hasMoreMessages = false;
+        state.nextBefore = 0;
+        renderHeader();
+        renderMessages();
+      }
+      await loadSessions(true);
+      return true;
+    } catch (err) {
+      if (err && err.message !== "Authentication required") {
+        setStatus(formatFetchError(err, "Could not delete session."), true);
+      }
+      return false;
+    }
+  }
+
+  async function cleanUpEmptySessions(emptyList, btn) {
+    if (!Array.isArray(emptyList) || emptyList.length === 0) return;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Cleaning…";
+    }
+    for (const s of emptyList) {
+      await deleteSession(s, { skipConfirm: true });
+    }
+    await loadSessions(true);
   }
 
   function renderSessions(force = false) {
@@ -1988,8 +2082,13 @@
     };
     const list = state.sessions.filter((s) => {
       if (el.sessionAgent.value && s.harness !== el.sessionAgent.value) return false;
-      if (sf === "active" && !isSessionRunning(s)) return false;
-      if (sf === "done" && isSessionRunning(s)) return false;
+      if (sf === "archived") {
+        if (!s.archived) return false;
+      } else {
+        if (s.archived) return false;
+        if (sf === "active" && !isSessionRunning(s)) return false;
+        if (sf === "done" && isSessionRunning(s)) return false;
+      }
       if (!q) return true;
       return (s.title || "").toLowerCase().includes(q) ||
         (s.cwd || "").toLowerCase().includes(q) ||
@@ -2014,6 +2113,8 @@
       empty.className = "session-empty";
       if (state.sessions.length === 0) {
         empty.textContent = "No conversations yet.";
+      } else if (sf === "archived" && !q) {
+        empty.textContent = "No archived conversations.";
       } else if (sf === "active" && !q) {
         empty.textContent = "No active sessions.";
       } else if (sf === "done" && !q) {
@@ -2025,7 +2126,37 @@
       return;
     }
 
+    const buildArchiveIconSvg = () => {
+      const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      svg.setAttribute("viewBox", "0 0 24 24");
+      svg.setAttribute("width", "14");
+      svg.setAttribute("height", "14");
+      svg.setAttribute("fill", "none");
+      svg.setAttribute("stroke", "currentColor");
+      svg.setAttribute("stroke-width", "1.9");
+      svg.setAttribute("stroke-linecap", "round");
+      svg.setAttribute("stroke-linejoin", "round");
+      svg.setAttribute("aria-hidden", "true");
+      const poly = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
+      poly.setAttribute("points", "21 8 21 21 3 21 3 8");
+      const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+      rect.setAttribute("x", "1");
+      rect.setAttribute("y", "3");
+      rect.setAttribute("width", "22");
+      rect.setAttribute("height", "5");
+      const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
+      line.setAttribute("x1", "10");
+      line.setAttribute("y1", "12");
+      line.setAttribute("x2", "14");
+      line.setAttribute("y2", "12");
+      svg.append(poly, rect, line);
+      return svg;
+    };
+
     const buildSessionRow = (s, showFolderChip = false) => {
+      const row = document.createElement("div");
+      row.className = "session-item-row";
+
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "session-item" + (s.id === state.activeId ? " active" : "");
@@ -2101,8 +2232,107 @@
         showActivity(metrics, s.activity);
         btn.appendChild(metrics);
       }
-      return btn;
+      row.appendChild(btn);
+
+      if (!isSessionRunning(s)) {
+        const actions = document.createElement("div");
+        actions.className = "session-item-actions";
+        if (s.archived) {
+          const restoreBtn = document.createElement("button");
+          restoreBtn.type = "button";
+          restoreBtn.className = "session-item-action restore";
+          restoreBtn.textContent = "Restore";
+          restoreBtn.title = "Restore conversation";
+          restoreBtn.setAttribute("aria-label", "Restore conversation");
+          restoreBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            archiveSession(s, false);
+          });
+          actions.appendChild(restoreBtn);
+          if (s.source === "managed") {
+            const delBtn = document.createElement("button");
+            delBtn.type = "button";
+            delBtn.className = "session-item-action danger";
+            delBtn.textContent = "×";
+            delBtn.title = s.empty ? "Delete empty chat" : "Delete conversation";
+            delBtn.setAttribute("aria-label", delBtn.title);
+            delBtn.addEventListener("click", (e) => {
+              e.stopPropagation();
+              deleteSession(s);
+            });
+            actions.appendChild(delBtn);
+          }
+        } else if (s.empty && s.source === "managed") {
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "session-item-action danger";
+          delBtn.textContent = "×";
+          delBtn.title = "Delete empty chat";
+          delBtn.setAttribute("aria-label", "Delete empty chat");
+          delBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            deleteSession(s, { skipConfirm: true });
+          });
+          actions.appendChild(delBtn);
+        } else {
+          const archBtn = document.createElement("button");
+          archBtn.type = "button";
+          archBtn.className = "session-item-action archive";
+          archBtn.title = "Archive conversation";
+          archBtn.setAttribute("aria-label", "Archive conversation");
+          archBtn.appendChild(buildArchiveIconSvg());
+          archBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            archiveSession(s, true);
+          });
+          actions.appendChild(archBtn);
+        }
+        row.appendChild(actions);
+      }
+
+      return row;
     };
+
+    if (sf === "archived") {
+      const archivedItems = list.slice().sort((a, b) => sessionTimestamp(b) - sessionTimestamp(a));
+      const sec = document.createElement("div");
+      sec.className = "recent-done-section";
+      const hdr = document.createElement("div");
+      hdr.className = "recent-done-header";
+      const hdrLeft = document.createElement("span");
+      hdrLeft.className = "recent-done-header-left";
+      hdrLeft.textContent = "Archived";
+      const hdrCount = document.createElement("span");
+      hdrCount.className = "session-group-count";
+      hdrCount.textContent = String(archivedItems.length);
+      hdr.append(hdrLeft, hdrCount);
+      sec.appendChild(hdr);
+      const itemsWrap = document.createElement("div");
+      itemsWrap.className = "session-group-items";
+      for (const s of archivedItems) {
+        itemsWrap.appendChild(buildSessionRow(s, true));
+      }
+      sec.appendChild(itemsWrap);
+      el.sessionList.appendChild(sec);
+      return;
+    }
+
+    const emptyManaged = list.filter((s) => s.empty && s.source === "managed" && !isSessionRunning(s));
+    if (emptyManaged.length > 0 && sf !== "active" && !q) {
+      const bar = document.createElement("div");
+      bar.className = "clean-empty-bar";
+      const label = document.createElement("span");
+      label.textContent = emptyManaged.length === 1
+        ? "1 empty unstarted chat"
+        : `${emptyManaged.length} empty unstarted chats`;
+      const cleanBtn = document.createElement("button");
+      cleanBtn.type = "button";
+      cleanBtn.className = "clean-empty-btn";
+      cleanBtn.textContent = "Clean up";
+      cleanBtn.addEventListener("click", () => cleanUpEmptySessions(emptyManaged, cleanBtn));
+      bar.append(label, cleanBtn);
+      el.sessionList.appendChild(bar);
+    }
 
     // Pinned cross-folder Active now section when enabled in Settings.
     let renderedPinnedActive = false;
@@ -2688,6 +2918,7 @@
       if (el.chatSubtitleRow) el.chatSubtitleRow.hidden = true;
       el.chatTerminalBadge.hidden = true;
       el.chatBadge.hidden = true;
+      if (el.btnArchiveSession) el.btnArchiveSession.hidden = true;
       el.btnDeleteSession.hidden = true;
       renderChatModelControls();
       renderTerminalNotice();
@@ -2700,13 +2931,25 @@
     const subParts = [];
     if (s.cwd) subParts.push(basename(s.cwd));
     if (s.source === "agy-db") subParts.push("imported");
+    if (s.archived) subParts.push("archived");
     el.chatSubtitle.textContent = subParts.join("  ");
     if (el.chatSubtitleRow) el.chatSubtitleRow.hidden = false;
     el.chatTerminalBadge.hidden = !Boolean(s.open_in_terminal);
     el.chatBadge.textContent = s.harness;
     el.chatBadge.className = "harness-pill " + s.harness;
     el.chatBadge.hidden = false;
+    if (el.btnArchiveSession) {
+      el.btnArchiveSession.hidden = false;
+      const isArch = Boolean(s.archived);
+      el.btnArchiveSession.classList.toggle("archived", isArch);
+      const archLabel = isArch ? "Restore conversation" : "Archive conversation";
+      el.btnArchiveSession.title = archLabel;
+      el.btnArchiveSession.setAttribute("aria-label", archLabel);
+    }
     el.btnDeleteSession.hidden = s.source !== "managed";
+    const delLabel = s.empty ? "Delete empty chat" : "Delete conversation";
+    el.btnDeleteSession.title = delLabel;
+    el.btnDeleteSession.setAttribute("aria-label", delLabel);
     renderChatModelControls();
     renderTerminalNotice();
     renderContextNotice();
@@ -7108,26 +7351,16 @@
     }
   });
 
+  if (el.btnArchiveSession) {
+    el.btnArchiveSession.addEventListener("click", () => {
+      if (!state.activeSession) return;
+      archiveSession(state.activeSession, !state.activeSession.archived);
+    });
+  }
+
   el.btnDeleteSession.addEventListener("click", async () => {
     if (!state.activeSession || state.activeSession.source !== "managed") return;
-    const id = state.activeSession.id;
-    const res = await apiFetch(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" });
-    if (res.ok) {
-      clearDraft(id);
-      state.dismissedTerminalNotices.delete(id);
-      state.dismissedContextNotices.delete(id);
-      beginViewTransition(null, { skipSaveDraft: true });
-      setStreaming(false);
-      state.activeId = null;
-      state.activeSession = null;
-      state.messages = [];
-      state.totalMessages = 0;
-      state.hasMoreMessages = false;
-      state.nextBefore = 0;
-      renderHeader();
-      renderMessages();
-      await loadSessions();
-    }
+    await deleteSession(state.activeSession);
   });
 
   try {

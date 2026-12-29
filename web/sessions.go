@@ -83,6 +83,8 @@ type Session struct {
 	Effort           string        `json:"effort,omitempty"`
 	Title            string        `json:"title"`
 	Source           string        `json:"source,omitempty"` // "managed" or "agy-db"
+	Archived         bool          `json:"archived,omitempty"`
+	Empty            bool          `json:"empty,omitempty"`
 	CreatedAt        time.Time     `json:"created_at"`
 	UpdatedAt        time.Time     `json:"updated_at"`
 	Active           bool          `json:"active,omitempty"`
@@ -595,6 +597,36 @@ func (s *SessionStore) update(id string, fn func(*Session)) (*Session, error) {
 	}
 	cp := *sess
 	return &cp, nil
+}
+
+func (s *SessionStore) setArchived(id string, archived bool) (*Session, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sess, ok := s.sessions[id]
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	sess.Archived = archived
+	if err := s.saveLocked(); err != nil {
+		return nil, err
+	}
+	cp := *sess
+	return &cp, nil
+}
+
+func (s *SessionStore) isEmpty(sess *Session) bool {
+	if sess == nil || sess.Source != "managed" || sess.ExternalID != "" {
+		return false
+	}
+	histPath, err := s.historyPath(sess.ID)
+	if err != nil {
+		return false
+	}
+	info, err := os.Stat(histPath)
+	if err != nil {
+		return os.IsNotExist(err)
+	}
+	return info.Size() == 0
 }
 
 func (s *SessionStore) delete(id string) error {

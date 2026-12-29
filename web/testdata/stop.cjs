@@ -404,6 +404,47 @@ async function test(browser) {
     await page.locator(".queue-item .queue-item-remove").first().click();
     await page.waitForSelector("#queue-strip", { state: "hidden" });
 
+    // Archive, restore, and clean up empty unstarted chats.
+    await page.click("#btn-menu");
+    await page.waitForSelector(".clean-empty-btn");
+    const emptyBarText = await page.locator(".clean-empty-bar").innerText();
+    assert.ok(emptyBarText.includes("empty unstarted"));
+    // Delete one empty chat directly from the sidebar row.
+    const beforeCount = await page.locator(".session-group .session-item").count();
+    await page.locator(".session-item-row .session-item-action.danger").first().click();
+    await page.waitForFunction((prev) => {
+      const btn = document.querySelector(".clean-empty-bar");
+      return !btn || btn.textContent !== prev;
+    }, emptyBarText);
+    // Clean up all remaining empty unstarted chats in one click.
+    await page.click(".clean-empty-btn");
+    await page.waitForSelector(".clean-empty-bar", { state: "hidden" });
+    assert.ok(beforeCount >= 1);
+    // Archive a non-empty chat (via API patch on a seeded session) and restore it from Archived tab.
+    const seededId = await page.evaluate(async (cwd) => {
+      const res = await fetch("/api/sessions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ harness: "codex", cwd, title: "Archive target chat" }),
+      });
+      const s = await res.json();
+      await fetch(`/api/sessions/${encodeURIComponent(s.id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ archived: true }),
+      });
+      return s.id;
+    }, chat.cwd);
+    assert.ok(seededId);
+    await page.click("#btn-refresh");
+    await page.click('#session-status-filter button[data-status="archived"]');
+    await page.waitForSelector(".recent-done-section .session-item");
+    assert.equal(await page.locator(".recent-done-section .session-item-title").first().innerText(), "Archive target chat");
+    await page.locator(".recent-done-section .session-item-action.restore").first().click();
+    await page.waitForSelector(".session-empty");
+    await page.click('#session-status-filter button[data-status="all"]');
+    await page.locator(".session-group .session-item-title", { hasText: "Archive target chat" }).waitFor();
+
     assert.deepEqual(errors, []);
     return;
   }

@@ -782,6 +782,7 @@ func (s *server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	for _, sess := range managed {
 		sess.Activity = s.runs.activity(sess.ID)
 		sess.Active = sess.Activity != nil
+		sess.Empty = !sess.Active && s.sessions.isEmpty(sess)
 		sess.QueuedCount = s.runs.queueCount(sess.ID)
 		s.markSessionPresence(sess, pres)
 		s.enrichManagedAgyTitle(sess, svcTitles)
@@ -875,6 +876,7 @@ func (s *server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	sess.Empty = s.sessions.isEmpty(sess)
 	s.populateModelLabel(sess)
 	writeJSON(w, http.StatusCreated, sess)
 }
@@ -882,8 +884,9 @@ func (s *server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 func (s *server) handleUpdateSession(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var req struct {
-		Model  *string `json:"model"`
-		Effort *string `json:"effort"`
+		Model    *string `json:"model"`
+		Effort   *string `json:"effort"`
+		Archived *bool   `json:"archived"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
@@ -896,6 +899,22 @@ func (s *server) handleUpdateSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if req.Archived != nil && *req.Archived && s.runs.isActive(sess.ID) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "Stop the running turn before archiving."})
+		return
+	}
+	if req.Archived != nil && req.Model == nil && req.Effort == nil {
+		updated, err := s.sessions.setArchived(sess.ID, *req.Archived)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to update session"})
+			return
+		}
+		updated.Active = s.runs.isActive(updated.ID)
+		updated.Empty = !updated.Active && s.sessions.isEmpty(updated)
+		s.populateModelLabel(updated)
+		writeJSON(w, http.StatusOK, updated)
 		return
 	}
 	nextModel := sess.Model
@@ -923,6 +942,9 @@ func (s *server) handleUpdateSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		cur.Model, cur.Effort = validModel, validEffort
+		if req.Archived != nil {
+			cur.Archived = *req.Archived
+		}
 	})
 	if conflict {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "Model choice changed elsewhere. Refresh and retry."})
@@ -933,6 +955,7 @@ func (s *server) handleUpdateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	updated.Active = s.runs.isActive(updated.ID)
+	updated.Empty = !updated.Active && s.sessions.isEmpty(updated)
 	updated.QueuedCount = s.runs.queueCount(updated.ID)
 	s.populateModelLabel(updated)
 	writeJSON(w, http.StatusOK, updated)
@@ -1116,6 +1139,7 @@ func (s *server) serveManagedSession(w http.ResponseWriter, r *http.Request, ses
 		activeRun = s.runs.snapshot(sess.ID)
 	}
 	sess.Active = activeRun != nil
+	sess.Empty = !sess.Active && s.sessions.isEmpty(sess)
 	sess.Activity = s.runs.activity(sess.ID)
 	queued := s.runs.listQueue(sess.ID)
 	sess.QueuedCount = len(queued)
@@ -1276,6 +1300,10 @@ func (s *server) ensureManagedSession(r *http.Request, id string) (*Session, err
 			return nil, errors.New("no allowed workspace root for resumed session")
 		}
 		cwd = roots[0]
+	} else if _, err := s.sessions.validateCwd(cwd); err != nil {
+		if roots := s.sessions.roots(); len(roots) > 0 {
+			cwd = roots[0]
+		}
 	}
 	model := readAgyTranscriptLatestModelFromBase(s.agyBaseDir(), extID)
 	return s.sessions.create("agy", cwd, model, "", title, extID)
