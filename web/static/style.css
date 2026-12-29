@@ -225,6 +225,15 @@ body {
   flex-direction: column;
 }
 
+.session-group.is-stale > .session-group-header {
+  opacity: 0.72;
+}
+
+.session-group.is-stale[open] > .session-group-header,
+.session-group.is-stale > .session-group-header:hover {
+  opacity: 1;
+}
+
 .session-group + .session-group {
   padding-top: 4px;
   border-top: 1px solid rgba(46, 52, 64, 0.55);

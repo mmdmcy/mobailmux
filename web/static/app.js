@@ -5,6 +5,7 @@
   const FOLDER_PREVIEW_LIMIT = 3;
   const RECENT_DONE_PREVIEW_LIMIT = 10;
   const FOLDER_LOAD_MORE_STEP = 10;
+  const RECENT_SESSION_WINDOW_MS = 24 * 60 * 60 * 1000;
   const VALID_SESSION_SORTS = new Set(["recent", "done", "oldest", "title"]);
   const DICTATION_START_TIMEOUT_MS = 6000;
   const DICTATION_IDLE_TIMEOUT_MS = 15000;
@@ -242,6 +243,7 @@
     sessionsController: null,
     scrollPositions: new Map(), // Map<sessionId, { atBottom: boolean, scrollTop: number }>
     collapsedGroups: loadCollapsedGroups(),
+    openedOlderGroups: new Set(),
     folderLimits: new Map(),
     selectedCwd: "",
     cwdFilter: "",
@@ -1063,6 +1065,21 @@
     if (!s || !s.updated_at) return 0;
     const t = new Date(s.updated_at).getTime();
     return Number.isFinite(t) ? t : 0;
+  }
+
+  function sessionRecency(s, nowMs = Date.now()) {
+    const base = sessionTimestamp(s);
+    if (!s || !s.active) return base;
+    const quietSec = Number(s.activity && s.activity.quiet_sec);
+    const liveAt = Number.isFinite(quietSec) && quietSec >= 0 ? nowMs - quietSec * 1000 : nowMs;
+    return Math.max(base, liveAt);
+  }
+
+  function isRecentSession(s, nowMs = Date.now()) {
+    if (!s) return false;
+    if (isSessionRunning(s) || s.id === state.activeId) return true;
+    const ts = sessionRecency(s, nowMs);
+    return ts > 0 && (nowMs - ts) <= RECENT_SESSION_WINDOW_MS;
   }
 
   function sessionGroupName(s) {
@@ -1965,6 +1982,7 @@
       state.activeId || "",
       String(minuteBucket),
       String(state.collapsedGroups.size),
+      String(state.openedOlderGroups.size),
       Array.from(state.folderLimits.entries()).map(([k, v]) => `${k}:${v}`).join(","),
     ];
     for (let i = 0; i < list.length; i++) {
@@ -2075,10 +2093,11 @@
     const q = state.filter.trim().toLowerCase();
     const sf = state.statusFilter || "all";
     const order = el.sessionSort.value;
+    const nowMs = Date.now();
     const compareChats = (a, b) => {
       if (order === "title") return (a.title || "").localeCompare(b.title || "");
-      const diff = sessionTimestamp(b) - sessionTimestamp(a);
-      return order === "oldest" ? -diff : diff;
+      if (order === "oldest") return sessionTimestamp(a) - sessionTimestamp(b);
+      return sessionRecency(b, nowMs) - sessionRecency(a, nowMs);
     };
     const list = state.sessions.filter((s) => {
       if (el.sessionAgent.value && s.harness !== el.sessionAgent.value) return false;
@@ -2469,22 +2488,35 @@
     for (const group of groups) group.items.sort(compareChats);
     groups.sort((a, b) => {
       const byName = a.name.localeCompare(b.name);
-      return order === "title" ? byName : compareChats(a.items[0], b.items[0]) || byName;
+      if (order === "title") return byName;
+      if (order === "oldest") return sessionTimestamp(a.items[0]) - sessionTimestamp(b.items[0]) || byName;
+      return sessionRecency(b.items[0], nowMs) - sessionRecency(a.items[0], nowMs) || byName;
     });
 
     for (const group of groups) {
+      const hasRecent = group.items.some((s) => isRecentSession(s, nowMs));
+      const use24hWindow = order === "recent" && q === "" && sf === "all" && !el.sessionAgent.value;
+      const staleFolder = use24hWindow && !hasRecent;
+
       const det = document.createElement("details");
-      det.className = "session-group";
-      const shouldOpen = q !== "" || el.sessionAgent.value || sf !== "all" || !state.collapsedGroups.has(group.key);
+      det.className = "session-group" + (staleFolder ? " is-stale" : "");
+      const shouldOpen = q !== "" || Boolean(el.sessionAgent.value) || sf !== "all" || order !== "recent"
+        ? true
+        : (staleFolder ? state.openedOlderGroups.has(group.key) : !state.collapsedGroups.has(group.key));
       let lastOpen = shouldOpen;
       det.open = shouldOpen;
       det.addEventListener("toggle", () => {
-        if (state.filter.trim() !== "" || el.sessionAgent.value || state.statusFilter !== "all") return;
+        if (state.filter.trim() !== "" || el.sessionAgent.value || state.statusFilter !== "all" || el.sessionSort.value !== "recent") return;
         if (det.open === lastOpen) return;
         lastOpen = det.open;
-        if (det.open) state.collapsedGroups.delete(group.key);
-        else state.collapsedGroups.add(group.key);
-        saveCollapsedGroups(state.collapsedGroups);
+        if (staleFolder) {
+          if (det.open) state.openedOlderGroups.add(group.key);
+          else state.openedOlderGroups.delete(group.key);
+        } else {
+          if (det.open) state.collapsedGroups.delete(group.key);
+          else state.collapsedGroups.add(group.key);
+          saveCollapsedGroups(state.collapsedGroups);
+        }
       });
 
       const sum = document.createElement("summary");
@@ -2547,15 +2579,33 @@
       const itemsWrap = document.createElement("div");
       itemsWrap.className = "session-group-items";
 
-      const baseLimit = state.folderLimits.get(group.key) || FOLDER_PREVIEW_LIMIT;
-      const expanded = baseLimit > FOLDER_PREVIEW_LIMIT;
+      const expandedLimit = state.folderLimits.get(group.key) || 0;
+      const expanded = expandedLimit > 0;
       const showAll = q !== "" || sf === "active";
       let visibleItems = group.items;
       let hiddenCount = 0;
-      if (!showAll && group.items.length > baseLimit) {
+      let hiddenAllOlder = false;
+      if (!showAll) {
         const picked = new Set();
-        for (let i = 0; i < Math.min(baseLimit, group.items.length); i++) {
-          picked.add(group.items[i].id);
+        if (expanded) {
+          for (let i = 0; i < Math.min(expandedLimit, group.items.length); i++) {
+            picked.add(group.items[i].id);
+          }
+        } else if (order === "recent" && hasRecent) {
+          // Only show recent (<24h) chats by default, up to FOLDER_PREVIEW_LIMIT (3),
+          // without padding with older chats from previous days.
+          let recentShown = 0;
+          for (const s of group.items) {
+            if (recentShown >= FOLDER_PREVIEW_LIMIT) break;
+            if (isRecentSession(s, nowMs)) {
+              picked.add(s.id);
+              recentShown++;
+            }
+          }
+        } else {
+          for (let i = 0; i < Math.min(FOLDER_PREVIEW_LIMIT, group.items.length); i++) {
+            picked.add(group.items[i].id);
+          }
         }
         for (const s of group.items) {
           if (isSessionRunning(s) || s.id === state.activeId) {
@@ -2564,22 +2614,30 @@
         }
         visibleItems = group.items.filter((s) => picked.has(s.id));
         hiddenCount = group.items.length - visibleItems.length;
+        if (hiddenCount > 0 && order === "recent" && hasRecent && !expanded) {
+          hiddenAllOlder = group.items.every((s) => picked.has(s.id) || !isRecentSession(s, nowMs));
+        }
       }
 
       for (const s of visibleItems) {
         itemsWrap.appendChild(buildSessionRow(s, false));
       }
 
-      if (!showAll && (hiddenCount > 0 || (expanded && group.items.length > FOLDER_PREVIEW_LIMIT))) {
+      const defaultCount = (!showAll && order === "recent" && hasRecent)
+        ? Math.min(FOLDER_PREVIEW_LIMIT, group.items.filter((s) => isRecentSession(s, nowMs)).length)
+        : Math.min(FOLDER_PREVIEW_LIMIT, group.items.length);
+      if (!showAll && (hiddenCount > 0 || (expanded && group.items.length > defaultCount))) {
         const moreRow = document.createElement("div");
         moreRow.className = "folder-more-row";
         if (hiddenCount > 0) {
           const moreBtn = document.createElement("button");
           moreBtn.type = "button";
           moreBtn.className = "folder-more-btn";
-          moreBtn.textContent = `Show more (${hiddenCount})`;
+          moreBtn.textContent = hiddenAllOlder
+            ? `Show ${hiddenCount} older`
+            : `Show more (${hiddenCount})`;
           moreBtn.addEventListener("click", () => {
-            const nextLimit = Math.max(baseLimit, visibleItems.length) + FOLDER_LOAD_MORE_STEP;
+            const nextLimit = Math.max(expandedLimit, visibleItems.length) + FOLDER_LOAD_MORE_STEP;
             state.folderLimits.set(group.key, nextLimit);
             renderSessions(true);
           });
@@ -7131,6 +7189,7 @@
     state.nextBefore = 0;
     state.dismissedTerminalNotices.clear();
     state.dismissedContextNotices.clear();
+    state.openedOlderGroups.clear();
     state.folderLimits.clear();
     renderSessions();
     renderHeader();

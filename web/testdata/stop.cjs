@@ -445,6 +445,51 @@ async function test(browser) {
     await page.click('#session-status-filter button[data-status="all"]');
     await page.locator(".session-group .session-item-title", { hasText: "Archive target chat" }).waitFor();
 
+    // 24h recency cutoff & top-to-bottom folder recency ordering:
+    // - Folder with 1 recent (<24h) chat + 3 old (3d) chats shows ONLY the 1 recent chat + "Show 3 older"
+    // - Folder with only old (4d) chats starts collapsed below recent folders, sorted by recency.
+    const nowIso = new Date().toISOString();
+    const recentIso = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
+    const old3dIso = new Date(Date.now() - 3 * 24 * 3600 * 1000).toISOString();
+    const old4dIso = new Date(Date.now() - 4 * 24 * 3600 * 1000).toISOString();
+    await page.route("**/api/sessions", route => {
+      if (route.request().method() === "GET") {
+        return route.fulfill({
+          status: 200,
+          json: {
+            sessions: [
+              { id: "old-f-1", harness: "codex", cwd: "/tmp/oldproj", title: "Four days old", source: "managed", created_at: old4dIso, updated_at: old4dIso },
+              { id: "mid-r-1", harness: "agy", cwd: "/tmp/midproj", title: "Two hours ago", source: "managed", created_at: recentIso, updated_at: recentIso },
+              { id: "mid-o-1", harness: "codex", cwd: "/tmp/midproj", title: "Old mid 1", source: "managed", created_at: old3dIso, updated_at: old3dIso },
+              { id: "mid-o-2", harness: "codex", cwd: "/tmp/midproj", title: "Old mid 2", source: "managed", created_at: old3dIso, updated_at: old3dIso },
+              { id: "mid-o-3", harness: "codex", cwd: "/tmp/midproj", title: "Old mid 3", source: "managed", created_at: old3dIso, updated_at: old3dIso },
+              { id: "top-r-1", harness: "agy", cwd: "/tmp/topproj", title: "Just now", source: "managed", created_at: nowIso, updated_at: nowIso },
+            ],
+          },
+        });
+      }
+      return route.continue();
+    });
+    await page.click("#btn-refresh");
+    await page.waitForSelector('.session-group.is-stale');
+    // Folders ordered strictly by recency from top to bottom: topproj -> midproj -> oldproj.
+    const groupNames = await page.locator(".session-group .session-group-name").allInnerTexts();
+    assert.deepEqual(groupNames, ["topproj", "midproj", "oldproj"]);
+    // midproj shows ONLY its 1 recent (<24h) chat + "Show 3 older" (NOT padded to 3 with old chats!).
+    const midGroup = page.locator(".session-group").nth(1);
+    assert.equal(await midGroup.locator(".session-item").count(), 1);
+    assert.equal(await midGroup.locator(".folder-more-btn").innerText(), "Show 3 older");
+    await midGroup.locator(".folder-more-btn").click();
+    assert.equal(await midGroup.locator(".session-item").count(), 4);
+    assert.equal(await midGroup.locator(".folder-less-btn").innerText(), "Show fewer");
+    // oldproj (all >24h) starts collapsed; clicking header opens it to show its chat.
+    const oldGroup = page.locator(".session-group.is-stale");
+    assert.equal(await oldGroup.evaluate(el => el.open), false);
+    await oldGroup.locator("summary").click();
+    assert.equal(await oldGroup.evaluate(el => el.open), true);
+    assert.equal(await oldGroup.locator(".session-item").count(), 1);
+    await page.unroute("**/api/sessions");
+
     assert.deepEqual(errors, []);
     return;
   }
