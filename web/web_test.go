@@ -68,6 +68,7 @@ func newTestServer(t *testing.T, agyBin, codexBin string) (*server, *httptest.Se
 		runs:     newRunManager(),
 		agyBin:   agyBin,
 		codexBin: codexBin,
+		agyBase:  filepath.Join(tmp, "agy-base"),
 	}
 	ts := httptest.NewServer(srv.handler())
 	t.Cleanup(ts.Close)
@@ -988,7 +989,7 @@ func TestIsAgySessionLockedAndPresenceAPI(t *testing.T) {
 func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 	checks := map[string][]string{
 		"static/sw.js": {
-			"mbx-web-shell-v44",
+			"mbx-web-shell-v45",
 			"/auth/",
 			"Response.error()",
 		},
@@ -1002,6 +1003,8 @@ func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 			".app-shell.keyboard-open .terminal-notice",
 			"max(6px, calc(env(safe-area-inset-bottom) - 22px))",
 			".status-dot",
+			".status-cancel-btn",
+			".mic-icon-stop",
 			".msg-empty-done",
 			".disclosure-hint",
 			".call-bar",
@@ -1022,6 +1025,7 @@ func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 			"id=\"btn-dismiss-context-notice\"",
 			"id=\"chat-terminal-badge\"",
 			"id=\"codex-controls\"",
+			"id=\"new-cwd-field\"",
 			"id=\"new-effort-field\"",
 			"id=\"effort-options\"",
 			"id=\"sidebar-device-select\"",

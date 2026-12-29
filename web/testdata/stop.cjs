@@ -8,6 +8,25 @@ async function test(browser) {
     serviceWorkers: "block",
     extraHTTPHeaders: { Authorization: "Bearer " + require("node:fs").readFileSync(0, "utf8") },
   });
+  if (scenario === "mobile") {
+    await page.addInitScript(() => {
+      const instances = [];
+      window.__speechRecs = instances;
+      class FakeSpeechRecognition {
+        constructor() {
+          this.started = false;
+          this.aborted = false;
+          this.stopped = false;
+          instances.push(this);
+        }
+        start() { this.started = true; }
+        abort() { this.aborted = true; }
+        stop() { this.stopped = true; }
+      }
+      window.SpeechRecognition = FakeSpeechRecognition;
+      window.webkitSpeechRecognition = FakeSpeechRecognition;
+    });
+  }
   page.setDefaultTimeout(5000);
   const errors = [];
   page.on("pageerror", err => errors.push(err.message));
@@ -51,6 +70,70 @@ async function test(browser) {
     await page.click("#chat-model-label");
     await page.waitForSelector("#codex-controls");
     await page.click("#chat-model-label");
+
+    // Voice dictation: never stuck on Listening... across every exit path.
+    await page.waitForSelector("#btn-mic");
+    const assertMicIdle = async () => {
+      assert.equal(await page.getAttribute("#btn-mic", "aria-pressed"), "false");
+      assert.ok(!(await page.locator("#btn-mic").evaluate(el => el.classList.contains("listening"))));
+      assert.ok(await page.isHidden("#status-line"));
+    };
+    const startMic = async () => {
+      await page.click("#btn-mic");
+      assert.equal(await page.getAttribute("#btn-mic", "aria-pressed"), "true");
+      assert.ok(await page.locator("#btn-mic").evaluate(el => el.classList.contains("listening")));
+      await page.waitForSelector("#status-line.dictating .status-cancel-btn");
+      assert.ok((await page.innerText("#status-line")).includes("Listening…"));
+    };
+    // 1. Toggle off by tapping mic again -> calls abort() and clears Listening…
+    await startMic();
+    await page.click("#btn-mic");
+    await assertMicIdle();
+    assert.equal(await page.evaluate(() => window.__speechRecs.at(-1).aborted), true);
+    // 2. Tap inline Stop button next to Listening…
+    await startMic();
+    await page.click("#status-line .status-cancel-btn");
+    await assertMicIdle();
+    assert.equal(await page.evaluate(() => window.__speechRecs.at(-1).aborted), true);
+    // 3. no-speech error clears Listening… instead of sticking
+    await startMic();
+    await page.evaluate(() => window.__speechRecs.at(-1).onerror?.({ error: "no-speech" }));
+    await assertMicIdle();
+    // 4. Backgrounding the mobile app aborts and clears Listening…
+    await startMic();
+    await page.evaluate(() => {
+      Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
+      document.dispatchEvent(new Event("visibilitychange"));
+      delete document.visibilityState;
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await assertMicIdle();
+    assert.equal(await page.evaluate(() => window.__speechRecs.at(-1).aborted), true);
+    // 5. Escape stops dictation cleanly
+    await startMic();
+    await page.keyboard.press("Escape");
+    await assertMicIdle();
+    // 6. Typing in the prompt input stops dictation cleanly and preserves text
+    await startMic();
+    await page.fill("#prompt-input", "typed instead");
+    await assertMicIdle();
+    assert.equal(await page.inputValue("#prompt-input"), "typed instead");
+    // 7. Dictation result + natural end preserves text and clears Listening…
+    await page.fill("#prompt-input", "");
+    await startMic();
+    await page.evaluate(() => {
+      const rec = window.__speechRecs.at(-1);
+      rec.onstart?.();
+      rec.onresult?.({
+        resultIndex: 0,
+        results: [Object.assign([{ transcript: "hello from voice" }], { isFinal: true })],
+      });
+      rec.onend?.();
+    });
+    await assertMicIdle();
+    assert.equal(await page.inputValue("#prompt-input"), "hello from voice");
+    await page.fill("#prompt-input", "draft");
+
     await page.click("#btn-menu");
     await page.fill("#session-search", "missing");
     await page.waitForSelector(".session-empty");
@@ -59,6 +142,7 @@ async function test(browser) {
     await page.selectOption("#session-agent", "agy");
     await page.waitForSelector(".session-empty");
     await page.selectOption("#session-agent", "codex");
+    // Folder + opens New chat dialog locked to that folder so user can pick agy or codex.
     await page.route("**/api/sessions", route => {
       if (route.request().method() === "POST") {
         return route.fulfill({ status: 400, json: { error: "Unavailable" } });
@@ -66,25 +150,51 @@ async function test(browser) {
       return route.continue();
     });
     await page.click(".folder-new");
-    await page.waitForSelector("#folder-error");
-    assert.equal(await page.innerText("#folder-error"), "Unavailable");
+    await page.waitForSelector("#new-dialog[open]");
+    assert.ok((await page.innerText("#new-title")).includes("codex"));
+    assert.ok(await page.isHidden("#new-cwd-field"));
+    // Both agy and codex are selectable inside the folder dialog.
+    assert.equal(await page.locator('#harness-options button[data-harness="agy"]').isVisible(), true);
+    assert.equal(await page.locator('#harness-options button[data-harness="codex"]').isVisible(), true);
+    await page.click('#new-form [type="submit"]');
+    await page.waitForSelector("#new-error");
+    assert.equal(await page.innerText("#new-error"), "Unavailable");
     await page.unroute("**/api/sessions");
-    const created = page.waitForResponse(r => r.url().endsWith("/api/sessions") && r.request().method() === "POST");
+    // Switch from codex to agy inside the existing codex folder, then start!
+    await page.click('#harness-options button[data-harness="agy"]');
+    const createdAgy = page.waitForResponse(r => r.url().endsWith("/api/sessions") && r.request().method() === "POST");
+    await page.click('#new-form [type="submit"]');
+    const agyChat = await (await createdAgy).json();
+    assert.ok(agyChat.cwd.endsWith("/codex"));
+    assert.equal(agyChat.harness, "agy");
+    await page.waitForSelector("#new-dialog", { state: "hidden" });
+    await page.waitForFunction(() => document.querySelector("#prompt-input").value === "");
+
+    // Now open folder + again and start a codex chat for the streaming recovery test below.
+    await page.click("#btn-menu");
     await page.click(".folder-new");
+    await page.waitForSelector("#new-dialog[open]");
+    await page.click('#harness-options button[data-harness="codex"]');
+    const created = page.waitForResponse(r => r.url().endsWith("/api/sessions") && r.request().method() === "POST");
+    await page.click('#new-form [type="submit"]');
     const chat = await (await created).json();
     assert.ok(chat.cwd.endsWith("/codex"));
     assert.equal(chat.harness, "codex");
+    await page.waitForSelector("#new-dialog", { state: "hidden" });
     await page.waitForFunction(() => document.querySelector("#prompt-input").value === "");
     await page.click("#btn-menu");
     const titles = page.locator(".session-group .session-item-title");
-    await titles.nth(1).waitFor();
+    await titles.nth(2).waitFor();
     await page.selectOption("#session-sort", "oldest");
     assert.equal(await titles.first().innerText(), "codex");
     await page.selectOption("#session-sort", "recent");
     assert.equal(await titles.last().innerText(), "codex");
     await page.selectOption("#session-sort", "title");
     assert.equal(await titles.first().innerText(), "codex");
+    // Full New chat button restores workspace folder picker.
     await page.click("#btn-new-session");
+    assert.equal(await page.isVisible("#new-cwd-field"), true);
+    assert.equal(await page.innerText("#new-title"), "New conversation");
     await page.fill("#new-cwd-search", "codex");
     await page.evaluate(() => {
       Object.defineProperty(visualViewport, "height", { value: 430, configurable: true });

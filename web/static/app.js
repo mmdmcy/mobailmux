@@ -1,7 +1,9 @@
 (() => {
   "use strict";
 
-  const CLIENT_SHELL_VERSION = "mbx-web-shell-v44";
+  const CLIENT_SHELL_VERSION = "mbx-web-shell-v45";
+  const DICTATION_START_TIMEOUT_MS = 6000;
+  const DICTATION_IDLE_TIMEOUT_MS = 15000;
   const SHELL_RELOAD_GUARD_KEY = "mbx-web-reloaded-for";
   const REOPEN_SESSION_KEY = "mbx-web-reopen-session";
   const COLLAPSED_GROUPS_KEY = "mbx-web-collapsed-groups";
@@ -234,6 +236,8 @@
     dictating: false,
     dictationRec: null,
     dictationPrefix: "",
+    dictationTimer: null,
+    dictationOwnsStatus: false,
     callActive: false,
     callPhase: "idle", // idle | listening | thinking | speaking | paused
     callMuted: false,
@@ -332,8 +336,10 @@
     authToken: document.getElementById("auth-token"),
     authError: document.getElementById("auth-error"),
     newDialog: document.getElementById("new-dialog"),
+    newTitle: document.getElementById("new-title"),
     newForm: document.getElementById("new-form"),
     harnessOptions: document.getElementById("harness-options"),
+    newCwdField: document.getElementById("new-cwd-field"),
     newCwdInput: document.getElementById("new-cwd-input"),
     newCwdSearch: document.getElementById("new-cwd-search"),
     newCwdSelected: document.getElementById("new-cwd-selected"),
@@ -361,7 +367,7 @@
 
   function canAutoReloadNow() {
     if (shellReloading) return false;
-    if (state.stops.size || state.streaming || state.recovering || voice.callActive) return false;
+    if (state.stops.size || state.streaming || state.recovering || voice.callActive || voice.dictating) return false;
     if (state.activeId && !state.followBottom) return false;
     if (el.promptInput && el.promptInput.value.trim() !== "") return false;
     if (Array.isArray(state.pendingImages) && state.pendingImages.length > 0) return false;
@@ -584,6 +590,8 @@
   }
 
   function setStatus(text, isError = false, livePhase = "") {
+    voice.dictationOwnsStatus = false;
+    el.statusLine.classList.remove("dictating");
     if (!text) {
       el.statusLine.hidden = true;
       el.statusLine.textContent = "";
@@ -624,7 +632,7 @@
   }
 
   function renderLiveTick() {
-    if (document.hidden || state.stops.has(state.activeId)) return;
+    if (document.hidden || state.stops.has(state.activeId) || voice.dictating) return;
     const lr = state.liveRun;
     if (!lr) return;
     const label = formatLiveRunLabel(lr);
@@ -678,6 +686,7 @@
   }
 
   function openDrawer(open) {
+    if (open && voice.dictating) stopDictation();
     el.sidebar.classList.remove("dragging");
     el.drawerScrim.classList.remove("dragging");
     el.sidebar.style.transform = "";
@@ -2182,14 +2191,19 @@
         add.type = "button";
         add.className = "folder-new";
         add.textContent = "+";
-        add.title = "New chat in " + latest.cwd + " with " + latest.harness;
+        add.title = "New chat in " + latest.cwd;
         add.setAttribute("aria-label", add.title);
         add.addEventListener("click", event => {
           event.preventDefault();
           event.stopPropagation();
-          createChat({
-            cwd: latest.cwd, harness: latest.harness, ...turnSelection(latest), title: "",
-          }, add, false);
+          const preferredHarness = el.sessionAgent.value || latest.harness;
+          const selection = preferredHarness === latest.harness ? turnSelection(latest) : {};
+          openDrawer(false);
+          openNewDialog({
+            cwd: latest.cwd,
+            harness: preferredHarness,
+            ...selection,
+          });
         });
         rightWrap.appendChild(add);
       }
@@ -4284,6 +4298,9 @@
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "seg-btn" + (state.selectedHarness === h.id ? " selected" : "");
+      btn.dataset.harness = h.id;
+      btn.setAttribute("role", "radio");
+      btn.setAttribute("aria-checked", state.selectedHarness === h.id ? "true" : "false");
       btn.disabled = !h.available;
       btn.textContent = h.available ? h.label : `${h.label} (missing)`;
       btn.addEventListener("click", () => {
@@ -4582,8 +4599,14 @@
     }).catch(() => {});
   }
 
-  function openNewDialog() {
+  function openNewDialog(opts) {
+    if (voice.dictating) stopDictation();
     cancelCreate();
+    const lockedCwd = opts && typeof opts.cwd === "string" ? normalizePath(opts.cwd) : "";
+    const preferredHarness = opts && typeof opts.harness === "string" ? opts.harness : "";
+    const preferredModel = opts && typeof opts.model === "string" ? opts.model : "";
+    const preferredEffort = opts && typeof opts.effort === "string" ? opts.effort : "";
+
     el.newError.hidden = true;
     el.newTitleInput.value = "";
     document.getElementById("new-options").open = false;
@@ -4593,29 +4616,52 @@
     state.selectedEffort = "";
     state.newModelEdited = false;
 
+    if (el.newTitle) {
+      el.newTitle.textContent = lockedCwd
+        ? `New chat in ${basename(lockedCwd) || lockedCwd}`
+        : "New conversation";
+    }
+    if (el.newCwdField) {
+      el.newCwdField.hidden = Boolean(lockedCwd);
+    }
+
     const populate = () => {
+      if (preferredHarness && getHarnessMeta(preferredHarness)?.available) {
+        state.selectedHarness = preferredHarness;
+      }
+      const matchPreferred = Boolean(preferredHarness && state.selectedHarness === preferredHarness);
+      if (matchPreferred && preferredEffort) {
+        state.selectedEffort = preferredEffort;
+      }
       renderHarnessControls();
-      renderModelOptions();
+      renderModelOptions(matchPreferred ? preferredModel : "");
       renderEffortControls();
+      if (matchPreferred && (preferredModel || preferredEffort)) {
+        state.newModelEdited = true;
+      }
 
       const groups = getWorkspaceGroups();
       const index = buildWorkspaceIndex(groups);
-      const recent = getRecentWorkspaces(index);
-      if (recent.length > 0) {
-        state.selectedCwd = recent[0].path;
+      if (lockedCwd) {
+        state.selectedCwd = lockedCwd;
       } else {
-        let fallback = "";
-        for (const g of groups) {
-          const nonRoot = g.items.find((it) => !it.is_root);
-          if (nonRoot) {
-            fallback = nonRoot.path;
-            break;
+        const recent = getRecentWorkspaces(index);
+        if (recent.length > 0) {
+          state.selectedCwd = recent[0].path;
+        } else {
+          let fallback = "";
+          for (const g of groups) {
+            const nonRoot = g.items.find((it) => !it.is_root);
+            if (nonRoot) {
+              fallback = nonRoot.path;
+              break;
+            }
           }
+          if (!fallback && groups.length > 0 && groups[0].items.length > 0) {
+            fallback = groups[0].items[0].path;
+          }
+          state.selectedCwd = fallback;
         }
-        if (!fallback && groups.length > 0 && groups[0].items.length > 0) {
-          fallback = groups[0].items[0].path;
-        }
-        state.selectedCwd = fallback;
       }
       renderCwdPicker(true);
     };
@@ -4631,7 +4677,7 @@
         refreshNewChoices();
       }).catch(() => {});
     }
-    if (window.matchMedia && window.matchMedia("(pointer: fine)").matches) {
+    if (!lockedCwd && window.matchMedia && window.matchMedia("(pointer: fine)").matches) {
       setTimeout(() => el.newCwdSearch.focus(), 0);
     }
   }
@@ -5908,9 +5954,9 @@
       rec.onerror = null;
       rec.onend = null;
       try {
-        rec.stop();
+        rec.abort();
       } catch {
-        try { rec.abort(); } catch { /* ignore */ }
+        try { rec.stop(); } catch { /* ignore */ }
       }
     }
   }
@@ -5919,24 +5965,77 @@
   function renderMicButton() {
     el.btnMic.classList.toggle("listening", voice.dictating);
     el.btnMic.setAttribute("aria-pressed", voice.dictating ? "true" : "false");
-    el.btnMic.title = voice.dictating ? "Stop dictation" : "Dictate message";
+    const label = voice.dictating ? "Stop dictation" : "Dictate message";
+    el.btnMic.title = label;
+    el.btnMic.setAttribute("aria-label", label);
   }
 
-  function stopDictation() {
+  function clearDictationTimer() {
+    if (voice.dictationTimer) {
+      clearTimeout(voice.dictationTimer);
+      voice.dictationTimer = null;
+    }
+  }
+
+  function showDictationStatus() {
+    voice.dictationOwnsStatus = true;
+    state.statusErrorUntil = 0;
+    el.statusLine.classList.remove("error", "running");
+    delete el.statusLine.dataset.phase;
+    el.statusLine.classList.add("dictating");
+    el.statusLine.textContent = "";
+
+    const dot = document.createElement("span");
+    dot.className = "status-dot";
+    dot.setAttribute("aria-hidden", "true");
+
+    const txt = document.createElement("span");
+    txt.className = "status-text";
+    txt.textContent = "Listening…";
+
+    const stopBtn = document.createElement("button");
+    stopBtn.type = "button";
+    stopBtn.className = "status-cancel-btn";
+    stopBtn.textContent = "Stop";
+    stopBtn.setAttribute("aria-label", "Stop voice dictation");
+    stopBtn.addEventListener("pointerdown", (e) => {
+      if (document.activeElement === el.promptInput) e.preventDefault();
+    });
+    stopBtn.addEventListener("click", () => stopDictation());
+
+    el.statusLine.append(dot, txt, stopBtn);
+    el.statusLine.hidden = false;
+  }
+
+  function stopDictation({ preserveStatus = false } = {}) {
+    const wasDictating = voice.dictating || Boolean(voice.dictationRec) || voice.dictationOwnsStatus;
     voice.dictating = false;
+    clearDictationTimer();
     if (voice.dictationRec) {
       const rec = voice.dictationRec;
       voice.dictationRec = null;
+      rec.onstart = null;
+      rec.onaudiostart = null;
       rec.onresult = null;
       rec.onerror = null;
       rec.onend = null;
       try {
-        rec.stop();
+        rec.abort();
       } catch {
-        // ignore
+        try { rec.stop(); } catch { /* ignore */ }
       }
     }
     renderMicButton();
+    const ownsStatus = voice.dictationOwnsStatus || el.statusLine.classList.contains("dictating");
+    voice.dictationOwnsStatus = false;
+    el.statusLine.classList.remove("dictating");
+    if (!preserveStatus && ownsStatus) {
+      setStatus("");
+      if (state.liveRun) renderLiveTick();
+    }
+    if (wasDictating) {
+      maybeApplyPendingReload();
+    }
   }
 
   function toggleDictation() {
@@ -5961,11 +6060,37 @@
     voice.dictationRec = rec;
     voice.dictating = true;
     renderMicButton();
-    setStatus("Listening…");
+    showDictationStatus();
+
+    const armIdleWatchdog = () => {
+      clearDictationTimer();
+      voice.dictationTimer = setTimeout(() => {
+        if (voice.dictationRec !== rec) return;
+        stopDictation();
+      }, DICTATION_IDLE_TIMEOUT_MS);
+    };
+
+    // Guard against mobile Safari/PWA SpeechRecognition hanging before start.
+    clearDictationTimer();
+    voice.dictationTimer = setTimeout(() => {
+      if (voice.dictationRec !== rec) return;
+      stopDictation({ preserveStatus: true });
+      setStatus("Voice input timed out. Tap mic to retry.", true);
+    }, DICTATION_START_TIMEOUT_MS);
+
+    rec.onstart = () => {
+      if (voice.dictationRec !== rec) return;
+      armIdleWatchdog();
+    };
+    rec.onaudiostart = () => {
+      if (voice.dictationRec !== rec) return;
+      armIdleWatchdog();
+    };
 
     let finalText = "";
     rec.onresult = (event) => {
       if (voice.dictationRec !== rec) return;
+      armIdleWatchdog();
       let interim = "";
       for (let i = event.resultIndex; i < event.results.length; i++) {
         const res = event.results[i];
@@ -5975,6 +6100,7 @@
       }
       el.promptInput.value = voice.dictationPrefix + (finalText + interim).trimStart();
       autoResizePrompt();
+      saveCurrentDraft();
     };
 
     rec.onerror = (event) => {
@@ -5982,27 +6108,25 @@
       const err = event && event.error;
       if (err === "not-allowed" || err === "service-not-allowed") {
         setStatus("Microphone permission denied. Allow mic access in browser settings.", true);
+        stopDictation({ preserveStatus: true });
       } else if (err && err !== "aborted" && err !== "no-speech") {
         setStatus(`Voice input error: ${err}`, true);
+        stopDictation({ preserveStatus: true });
+      } else {
+        stopDictation();
       }
-      stopDictation();
     };
 
     rec.onend = () => {
       if (voice.dictationRec !== rec) return;
-      voice.dictationRec = null;
-      voice.dictating = false;
-      renderMicButton();
-      if (el.statusLine.textContent === "Listening…") {
-        setStatus("");
-      }
+      stopDictation();
     };
 
     try {
       rec.start();
     } catch {
-      stopDictation();
       setStatus("Could not start microphone.", true);
+      stopDictation({ preserveStatus: true });
     }
   }
 
@@ -6551,6 +6675,7 @@
 
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState !== "visible") {
+      if (voice.dictating) stopDictation();
       persistStoredDraftsNow(state.drafts);
       pauseBackgroundTimers();
       return;
@@ -6558,6 +6683,7 @@
     handlePageResume();
   });
   window.addEventListener("pagehide", () => {
+    if (voice.dictating) stopDictation();
     try {
       if (state.activeId) sessionStorage.setItem(REOPEN_SESSION_KEY, state.activeId);
       else sessionStorage.removeItem(REOPEN_SESSION_KEY);
@@ -6725,10 +6851,17 @@
   el.btnStop.addEventListener("click", stopTurn);
 
   el.promptInput.addEventListener("input", () => {
+    if (voice.dictating) stopDictation();
     scheduleAutoResizePrompt();
     saveCurrentDraft();
     if (!el.promptInput.value.trim()) {
       maybeApplyPendingReload();
+    }
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && voice.dictating) {
+      e.preventDefault();
+      stopDictation();
     }
   });
   el.promptInput.addEventListener("keydown", (e) => {
