@@ -989,7 +989,7 @@ func TestIsAgySessionLockedAndPresenceAPI(t *testing.T) {
 func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 	checks := map[string][]string{
 		"static/sw.js": {
-			"mbx-web-shell-v45",
+			"mbx-web-shell-v46",
 			"/auth/",
 			"Response.error()",
 		},
@@ -1842,7 +1842,7 @@ func TestParseAgyToolInfoAndNonFatalToolError(t *testing.T) {
 
 	// 1. Live agy tool_info format parses parameters + output.
 	okLine := `{"event":"step_update","step_update":{"conversation_id":"c1","step_index":3,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/etc/hostname"},"output":"1 lines, 10 bytes"}}}`
-	evs := parseAgyLine(okLine, false)
+	evs := parseAgyLine(okLine)
 	var sawTool *ToolEntry
 	for _, ev := range evs {
 		if ev.Type == "error" {
@@ -1858,7 +1858,7 @@ func TestParseAgyToolInfoAndNonFatalToolError(t *testing.T) {
 
 	// 2. Tool step error attaches to ToolEntry and does NOT emit fatal turn-level error.
 	toolErrLine := `{"event":"step_update","step_update":{"conversation_id":"c1","step_index":4,"state":"ERROR","step_type":"tool","tool_name":"run_command","error":"permission denied for git add","tool_info":{"name":"run_command","parameters":{"CommandLine":"git add ."}}}}`
-	errEvs := parseAgyLine(toolErrLine, false)
+	errEvs := parseAgyLine(toolErrLine)
 	if len(errEvs) == 0 {
 		t.Fatal("expected events from tool error step")
 	}
@@ -1877,7 +1877,7 @@ func TestParseAgyToolInfoAndNonFatalToolError(t *testing.T) {
 
 	// 3. ToolInfo.Error also stays on ToolEntry without emitting fatal error.
 	nestedErrLine := `{"event":"step_update","step_update":{"conversation_id":"c1","step_index":5,"state":"DONE","step_type":"tool","tool_name":"edit_file","tool_info":{"name":"edit_file","error":"target not found"}}}`
-	nestedEvs := parseAgyLine(nestedErrLine, false)
+	nestedEvs := parseAgyLine(nestedErrLine)
 	for _, ev := range nestedEvs {
 		if ev.Type == "error" {
 			t.Fatalf("nested tool_info error must not emit fatal error: %+v", ev)
@@ -1889,7 +1889,7 @@ func TestParseAgyToolInfoAndNonFatalToolError(t *testing.T) {
 
 	// 4. Non-tool step error still emits turn-level error.
 	fatalStepLine := `{"event":"step_update","step_update":{"conversation_id":"c1","step_index":6,"state":"ERROR","step_type":"agent_response","error":"rate limit exceeded"}}`
-	fatalEvs := parseAgyLine(fatalStepLine, false)
+	fatalEvs := parseAgyLine(fatalStepLine)
 	sawFatal := false
 	for _, ev := range fatalEvs {
 		if ev.Type == "error" && ev.Error == "rate limit exceeded" {
@@ -2123,7 +2123,7 @@ func TestModelNormalizationAndPatchPersistence(t *testing.T) {
 	}
 
 	// parseAgyLine extracts init.model from stream-json init event.
-	initEvs := parseAgyLine(`{"event":"init","conversation_id":"conv-1","init":{"model":"gemini-helium-low"}}`, false)
+	initEvs := parseAgyLine(`{"event":"init","conversation_id":"conv-1","init":{"model":"gemini-helium-low"}}`)
 	if len(initEvs) != 1 || initEvs[0].Type != "meta" || initEvs[0].ExternalID != "conv-1" || initEvs[0].Model != "gemini-helium-low" {
 		t.Fatalf("unexpected init events: %+v", initEvs)
 	}

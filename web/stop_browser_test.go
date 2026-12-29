@@ -66,3 +66,10 @@ echo '{"type":"turn.completed"}'
 		t.Fatalf("browser: %v\n%s", err, out)
 	}
 }
+
+func TestDraftTabsBrowser(t *testing.T) {
+	if os.Getenv("MBX_BROWSER_TEST") != "1" {
+		t.Skip("opt-in Chromium test")
+	}
+	testStopBrowser(t, "codex", "draft-tabs")
+}

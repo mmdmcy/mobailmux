@@ -18,6 +18,7 @@ import (
 
 // StreamEvent is emitted to SSE subscribers and persisted as turns complete.
 type StreamEvent struct {
+	finalReply     bool            // terminal provider snapshot, reconciled before delivery
 	Type           string          `json:"type"` // meta, delta, thinking, tool, usage, subagents, queue, done, error
 	ExternalID     string          `json:"external_id,omitempty"`
 	Model          string          `json:"model,omitempty"`
@@ -905,13 +906,21 @@ func executeTurn(ctx context.Context, run *ActiveRun, req RunRequest, onEvent fu
 	go run.monitor(monitorCtx, cmd.Process.Pid, scope)
 
 	var (
-		sawDelta     bool
+		final        string
+		streamed     strings.Builder
+		lastBreak    int
 		sawError     bool
 		sawCancelled bool
 	)
 	emit := func(ev StreamEvent) {
-		if ev.Type == "delta" && ev.Text != "" {
-			sawDelta = true
+		switch ev.Type {
+		case "delta":
+			if req.Harness == "codex" {
+				lastBreak = streamed.Len()
+			}
+			streamed.WriteString(ev.Text)
+		case "thinking", "tool":
+			lastBreak = streamed.Len()
 		}
 		if ev.Type == "error" {
 			// AGY reports SIGTERM as an error. On explicit Stop the cancelled
@@ -936,13 +945,14 @@ func executeTurn(ctx context.Context, run *ActiveRun, req RunRequest, onEvent fu
 		}
 		var events []StreamEvent
 		if req.Harness == "agy" {
-			events = parseAgyLine(line, sawDelta)
+			events = parseAgyLine(line)
 		} else {
 			events = parseCodexLine(line)
 		}
 		for _, ev := range events {
-			if ev.Type == "delta" && ev.Text != "" {
-				sawDelta = true
+			if ev.finalReply {
+				final = ev.Text
+				continue
 			}
 			emit(ev)
 		}
@@ -975,19 +985,42 @@ func executeTurn(ctx context.Context, run *ActiveRun, req RunRequest, onEvent fu
 		}
 		return
 	}
-	// Safety net: if codex exited 0 without streaming an agent_message delta,
-	// recover the final reply from --output-last-message.
-	if req.Harness == "codex" && !sawDelta && codexLastMsgTmp != "" {
-		if raw, err := os.ReadFile(codexLastMsgTmp); err == nil {
-			if fallback := strings.TrimSpace(string(raw)); fallback != "" {
-				emit(StreamEvent{Type: "delta", Text: fallback})
-			}
-		}
-	}
+	// A progress message can arrive even if the final stream event was lost.
 	if sawCancelled {
 		return
 	}
+	if !sawError {
+		if req.Harness == "codex" && codexLastMsgTmp != "" {
+			if raw, err := os.ReadFile(codexLastMsgTmp); err == nil {
+				final = string(raw)
+			}
+		}
+		if fallback := missingReply(streamed.String(), lastBreak, final); fallback != "" {
+			emit(StreamEvent{Type: "delta", Text: fallback})
+		}
+	}
 	onEvent(StreamEvent{Type: "done"})
+}
+
+// Both providers can repeat a completed reply, finish a partial stream,
+// or supply a separate answer following progress messages.
+func missingReply(streamed string, lastBreak int, final string) string {
+	final = strings.TrimSpace(final)
+	if final == "" || strings.TrimSpace(streamed) == final || strings.TrimSpace(streamed[lastBreak:]) == final {
+		return ""
+	}
+	if streamed == "" {
+		return final
+	}
+	for _, prefix := range []string{streamed, streamed[lastBreak:]} {
+		if prefix != "" && strings.HasPrefix(final, prefix) {
+			return final[len(prefix):]
+		}
+	}
+	if lastBreak == len(streamed) {
+		return final
+	}
+	return "\n\n" + final
 }
 
 func parseAgyErrorField(raw json.RawMessage) string {
@@ -1024,7 +1057,7 @@ func parseAgyErrorField(raw json.RawMessage) string {
 }
 
 // parseAgyLine parses verified `agy --output-format stream-json` NDJSON lines.
-func parseAgyLine(line string, sawDelta bool) []StreamEvent {
+func parseAgyLine(line string) []StreamEvent {
 	var env struct {
 		Event          string          `json:"event"`
 		ConversationID string          `json:"conversation_id"`
@@ -1206,8 +1239,8 @@ func parseAgyLine(line string, sawDelta bool) []StreamEvent {
 		if res.ConversationID != "" {
 			out = append(out, StreamEvent{Type: "meta", ExternalID: res.ConversationID})
 		}
-		if !sawDelta && res.Response != "" && (res.Status == "" || strings.EqualFold(res.Status, "SUCCESS")) {
-			out = append(out, StreamEvent{Type: "delta", Text: res.Response})
+		if res.Response != "" && (res.Status == "" || strings.EqualFold(res.Status, "SUCCESS")) {
+			out = append(out, StreamEvent{Type: "delta", Text: res.Response, finalReply: true})
 		}
 		if res.Usage != nil {
 			out = append(out, StreamEvent{Type: "usage", Usage: res.Usage.toUsage()})

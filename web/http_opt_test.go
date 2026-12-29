@@ -507,7 +507,7 @@ func TestActiveRunEmitPreservesTerminalEvent(t *testing.T) {
 
 func TestParseAgyResultEmitsResponseWhenStatusEmpty(t *testing.T) {
 	line := `{"event":"result","result":{"conversation_id":"conv-1","response":"Final fallback answer"}}`
-	evs := parseAgyLine(line, false)
+	evs := parseAgyLine(line)
 	sawDelta := false
 	for _, ev := range evs {
 		if ev.Type == "delta" && ev.Text == "Final fallback answer" {
@@ -660,13 +660,13 @@ fi
 
 func TestParseAgyCheckpointUsageIgnoredAndCanceledStatus(t *testing.T) {
 	cpLine := `{"event":"step_update","step_update":{"step_index":3,"step_type":"checkpoint","state":"DONE","usage":{"input_tokens":120,"output_tokens":3,"total_tokens":123}}}`
-	for _, ev := range parseAgyLine(cpLine, false) {
+	for _, ev := range parseAgyLine(cpLine) {
 		if ev.Type == "usage" {
 			t.Fatalf("checkpoint step_update should not overwrite live usage: %+v", ev)
 		}
 	}
 	cancelLine := `{"event":"result","result":{"conversation_id":"conv-c","status":"CANCELED"}}`
-	evs := parseAgyLine(cancelLine, false)
+	evs := parseAgyLine(cancelLine)
 	sawCancelled := false
 	for _, ev := range evs {
 		if ev.Type == "error" {

@@ -505,7 +505,7 @@ func TestStaticAssetsIncludeSubagentsQueueAndDrafts(t *testing.T) {
 func TestParseAgyLineToolErrorObjectAndSubagentInfo(t *testing.T) {
 	// Real agy stream-json emits tool_info.error as an object {type, message}.
 	errLine := `{"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":5,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"rm -rf /nope"},"error":{"type":"PERMISSION_DENIED","message":"blocked by policy"}}}}`
-	evs := parseAgyLine(errLine, false)
+	evs := parseAgyLine(errLine)
 	var toolEv *ToolEntry
 	for _, ev := range evs {
 		if ev.Type == "tool" && ev.Tool != nil {
@@ -521,7 +521,7 @@ func TestParseAgyLineToolErrorObjectAndSubagentInfo(t *testing.T) {
 
 	// Real agy stream-json emits subagent_info.subagents on subagent-spawning steps.
 	subLine := `{"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":6,"state":"DONE","step_type":"tool","tool_name":"invoke_subagent","subagent_info":{"subagents":[{"type_name":"research","role":"Codebase Auditor","conversation_id":"sub-aaa-111","log_uri":"file:///tmp/a"},{"type_name":"self","role":"UI Tester","conversation_id":"sub-bbb-222","log_uri":"file:///tmp/b"}]}}}`
-	subEvs := parseAgyLine(subLine, false)
+	subEvs := parseAgyLine(subLine)
 	var subTool *ToolEntry
 	for _, ev := range subEvs {
 		if ev.Type == "tool" && ev.Tool != nil {

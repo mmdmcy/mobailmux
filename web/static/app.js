@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const CLIENT_SHELL_VERSION = "mbx-web-shell-v45";
+  const CLIENT_SHELL_VERSION = "mbx-web-shell-v46";
   const DICTATION_START_TIMEOUT_MS = 6000;
   const DICTATION_IDLE_TIMEOUT_MS = 15000;
   const SHELL_RELOAD_GUARD_KEY = "mbx-web-reloaded-for";
@@ -84,6 +84,9 @@
     return map;
   }
 
+  // Keep the last local snapshot separate from the shared browser storage.
+  // A stale tab must never flush another tab's drafts on hide or reload.
+  let savedDrafts = loadStoredDrafts();
   let draftPersistTimer = null;
 
   function persistStoredDraftsNow(draftsMap) {
@@ -92,18 +95,24 @@
       draftPersistTimer = null;
     }
     try {
-      const entries = [];
-      for (const [k, v] of draftsMap.entries()) {
-        if (k && v && typeof v.text === "string" && v.text !== "") {
-          entries.push([k, v.text]);
-        }
+      const changed = new Set([...savedDrafts.keys(), ...draftsMap.keys()]);
+      for (const id of changed) {
+        if (savedDrafts.get(id)?.text === draftsMap.get(id)?.text) changed.delete(id);
       }
-      const trimmed = entries.slice(-MAX_STORED_DRAFTS);
-      if (trimmed.length === 0) {
+      if (!changed.size) return;
+      const merged = loadStoredDrafts();
+      for (const id of changed) {
+        const draft = draftsMap.get(id);
+        merged.delete(id);
+        if (id && draft?.text) merged.set(id, draft);
+      }
+      const entries = [...merged].slice(-MAX_STORED_DRAFTS).map(([id, draft]) => [id, draft.text]);
+      if (entries.length === 0) {
         localStorage.removeItem(DRAFTS_STORAGE_KEY);
       } else {
-        localStorage.setItem(DRAFTS_STORAGE_KEY, JSON.stringify(Object.fromEntries(trimmed)));
+        localStorage.setItem(DRAFTS_STORAGE_KEY, JSON.stringify(Object.fromEntries(entries)));
       }
+      savedDrafts = new Map(draftsMap);
     } catch {
       // ignore storage errors
     }
@@ -195,7 +204,7 @@
     statusErrorUntil: 0,
     drainingQueue: false,
     pendingImages: [], // {id, url, name, mime}
-    drafts: loadStoredDrafts(), // Map<sessionId, { text, images }>
+    drafts: new Map(savedDrafts), // Map<sessionId, { text, images }>
     openDisclosures: new Set(),
     subagents: [],
     subagentsExpanded: false,
@@ -3292,7 +3301,14 @@
 
   function clearAllDrafts() {
     state.drafts.clear();
-    persistStoredDrafts(state.drafts, true);
+    savedDrafts.clear();
+    clearTimeout(draftPersistTimer);
+    draftPersistTimer = null;
+    try {
+      localStorage.removeItem(DRAFTS_STORAGE_KEY);
+    } catch {
+      // Storage may be disabled.
+    }
     el.promptInput.value = "";
     state.pendingImages = [];
     autoResizePrompt();

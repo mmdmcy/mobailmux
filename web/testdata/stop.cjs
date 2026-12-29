@@ -3,11 +3,12 @@ const { chromium } = require("playwright-core");
 const [url, harness, scenario] = process.argv.slice(2);
 
 async function test(browser) {
-  const page = await browser.newPage({
+  const context = await browser.newContext({
     ...(scenario === "mobile" ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true } : {}),
     serviceWorkers: "block",
     extraHTTPHeaders: { Authorization: "Bearer " + require("node:fs").readFileSync(0, "utf8") },
   });
+  const page = await context.newPage();
   if (scenario === "mobile") {
     await page.addInitScript(() => {
       const instances = [];
@@ -38,6 +39,39 @@ async function test(browser) {
   await page.fill("#new-title-input", harness);
   await page.click('#new-form [type="submit"]');
   await page.waitForSelector("#new-dialog", { state: "hidden" });
+  if (scenario === "draft-tabs") {
+    const other = await page.context().newPage();
+    other.setDefaultTimeout(5000);
+    other.on("pageerror", err => errors.push(err.message));
+    await other.goto(url);
+    const hide = tab => tab.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide")));
+    const drafts = () => page.evaluate(() => Object.values(JSON.parse(localStorage.getItem("mbx-web-drafts") || "{}")).sort());
+    await page.fill("#prompt-input", "alpha draft");
+    await hide(page);
+    assert.deepEqual(await drafts(), ["alpha draft"]);
+    await hide(other);
+    assert.deepEqual(await drafts(), ["alpha draft"], "idle tab lost another draft");
+    await other.click("#btn-new-session");
+    await other.locator(`[data-path$="/${harness}"]`).first().click();
+    await other.locator("#harness-options button").filter({ hasText: /codex/i }).click();
+    await other.fill("#new-title-input", "beta");
+    await other.click('#new-form [type="submit"]');
+    await other.waitForSelector("#new-dialog", { state: "hidden" });
+    await other.fill("#prompt-input", "beta draft");
+    await hide(other);
+    assert.deepEqual(await drafts(), ["alpha draft", "beta draft"]);
+    await page.fill("#prompt-input", "");
+    await hide(page);
+    await hide(other);
+    assert.deepEqual(await drafts(), ["beta draft"], "deleted draft returned or peer draft lost");
+    await other.reload();
+    await other.waitForFunction(() => document.querySelector("#prompt-input").value === "beta draft");
+    await page.click("#btn-sign-out");
+    await hide(other);
+    assert.deepEqual(await drafts(), [], "sign-out must clear drafts across tabs");
+    assert.deepEqual(errors, []);
+    return;
+  }
   if (scenario === "mobile") {
     await page.fill("#prompt-input", "draft");
     // Simulate restoring an iOS tab with no visualViewport resize event.
