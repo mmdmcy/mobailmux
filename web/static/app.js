@@ -263,6 +263,7 @@
     openedOlderGroups: new Set(),
     folderLimits: new Map(),
     justFinished: loadJustFinishedState(),
+    sessionViewCache: new Map(), // LRU Map<sessionId, responseData> for instant chat switches
     selectedCwd: "",
     cwdFilter: "",
     cwdActiveIdx: -1,
@@ -2302,6 +2303,7 @@
         return false;
       }
       clearDraft(id);
+      state.sessionViewCache.delete(id);
       state.dismissedTerminalNotices.delete(id);
       state.dismissedContextNotices.delete(id);
       if (state.activeSession && state.activeSession.id === id) {
@@ -3638,12 +3640,6 @@
     const det = document.createElement("details");
     det.className = className + (runningTool ? " is-live" : "");
     if (foldKey && state.openDisclosures.has(foldKey)) det.open = true;
-    if (foldKey) {
-      det.addEventListener("toggle", () => {
-        if (det.open) state.openDisclosures.add(foldKey);
-        else state.openDisclosures.delete(foldKey);
-      });
-    }
 
     const sum = document.createElement("summary");
     const left = document.createElement("span");
@@ -3683,26 +3679,46 @@
 
     const body = document.createElement("div");
     body.className = className === "activity-group" ? "activity-group-body" : "activity-fold-body";
-    for (const it of items) {
-      const baseKey = it.baseKey || it.msg.id || `idx-${it.index}`;
-      appendMessageDisclosures(body, it.msg, baseKey);
-    }
+    let bodyPopulated = false;
+    const populateBody = () => {
+      if (bodyPopulated) return;
+      bodyPopulated = true;
+      for (const it of items) {
+        const baseKey = it.baseKey || it.msg.id || `idx-${it.index}`;
+        appendMessageDisclosures(body, it.msg, baseKey);
+      }
 
-    const collapseBtn = document.createElement("button");
-    collapseBtn.type = "button";
-    collapseBtn.className = "activity-collapse-btn";
-    const totalCount = allTools.length + thinkingCount;
-    collapseBtn.textContent = totalCount > 1 ? `Group ${totalCount} steps` : "Collapse activity";
-    collapseBtn.addEventListener("click", () => {
-      det.open = false;
-      if (foldKey) state.openDisclosures.delete(foldKey);
-      const wrapRect = el.messagesWrap.getBoundingClientRect();
-      const detRect = det.getBoundingClientRect();
-      if (detRect.top < wrapRect.top) {
-        det.scrollIntoView({ block: "nearest" });
+      const collapseBtn = document.createElement("button");
+      collapseBtn.type = "button";
+      collapseBtn.className = "activity-collapse-btn";
+      const totalCount = allTools.length + thinkingCount;
+      collapseBtn.textContent = totalCount > 1 ? `Group ${totalCount} steps` : "Collapse activity";
+      collapseBtn.addEventListener("click", () => {
+        det.open = false;
+        if (foldKey) state.openDisclosures.delete(foldKey);
+        const wrapRect = el.messagesWrap.getBoundingClientRect();
+        const detRect = det.getBoundingClientRect();
+        if (detRect.top < wrapRect.top) {
+          det.scrollIntoView({ block: "nearest" });
+        }
+      });
+      body.appendChild(collapseBtn);
+    };
+
+    if (det.open) {
+      populateBody();
+    }
+    sum.addEventListener("click", () => {
+      if (!det.open) populateBody();
+    });
+    det.addEventListener("toggle", () => {
+      if (det.open) {
+        populateBody();
+        if (foldKey) state.openDisclosures.add(foldKey);
+      } else if (foldKey) {
+        state.openDisclosures.delete(foldKey);
       }
     });
-    body.appendChild(collapseBtn);
 
     det.appendChild(body);
     return det;
@@ -5258,7 +5274,8 @@
         await showAuth();
         return;
       }
-      await loadMeta();
+      // Start metadata and session list in parallel so opening a conversation never waits on CLI model discovery.
+      const metaPromise = loadMeta().catch(() => false);
       // Clean transient auth query parameters once signed in.
       const q = currentAuthQuery();
       if (q.local || q.loggedOut || q.authError) {
@@ -5275,6 +5292,7 @@
       if (reopenId && state.sessions.some((s) => s.id === reopenId)) {
         selectSession(reopenId);
       }
+      await metaPromise;
     } catch (err) {
       if (err && err.message !== "Authentication required") {
         setStatus(formatFetchError(err, "Could not connect to mbx-web."), true);
@@ -5478,9 +5496,26 @@
     return serverMsgs;
   }
 
+  function cacheSessionView(id, data) {
+    if (!id || !data || !data.session) return;
+    state.sessionViewCache.delete(id);
+    state.sessionViewCache.set(id, data);
+    if (data.session.id && data.session.id !== id) {
+      state.sessionViewCache.delete(data.session.id);
+      state.sessionViewCache.set(data.session.id, data);
+    }
+    while (state.sessionViewCache.size > 12) {
+      const oldestKey = state.sessionViewCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      state.sessionViewCache.delete(oldestKey);
+    }
+  }
+
   async function selectSession(id, keepScroll = false) {
     if (!id) return;
-    let myToken;
+    let viewSeq;
+    let paintedFromCache = false;
+    const cachedData = !keepScroll ? state.sessionViewCache.get(id) : null;
     if (keepScroll) {
       if (state.activeId && id !== state.activeId) return;
       stopPoll();
@@ -5488,9 +5523,34 @@
         state.selectAbort.abort();
         state.selectAbort = null;
       }
-      myToken = state.viewToken;
+      viewSeq = state.viewToken;
     } else {
-      myToken = beginViewTransition(id, { loading: true });
+      viewSeq = beginViewTransition(id, { loading: !cachedData });
+      if (cachedData && cachedData.session) {
+        paintedFromCache = true;
+        state.activeSession = mergeSelection(cachedData.session, selectionRevision);
+        state.activeSession.active = Boolean(cachedData.active);
+        syncModelSwitchBaseline(state.activeSession);
+        state.totalMessages = typeof cachedData.total_messages === "number" ? cachedData.total_messages : (cachedData.messages || []).length;
+        state.hasMoreMessages = Boolean(cachedData.has_more);
+        state.nextBefore = typeof cachedData.next_before === "number" ? cachedData.next_before : 0;
+        setQueuedMessages(cachedData.queued_messages || []);
+        state.messages = cachedData.active ? buildMessagesWithActiveRun(cachedData) : (cachedData.messages || []);
+        setStreaming(Boolean(cachedData.active));
+        const cachedSubs = Array.isArray(cachedData.subagents) ? cachedData.subagents : [];
+        setSubagents(cachedSubs);
+        syncComposerAvailability();
+        renderHeader();
+        const savedScroll = state.scrollPositions.get(id);
+        state.followBottom = !savedScroll || savedScroll.atBottom;
+        renderMessages(false);
+        if (savedScroll && !savedScroll.atBottom) {
+          setScrollTopSafely(savedScroll.scrollTop);
+          updateLatestPill();
+        } else {
+          scrollToBottom(true);
+        }
+      }
       renderSessions();
     }
 
@@ -5504,7 +5564,7 @@
         `/api/sessions/${encodeURIComponent(id)}?limit=${MESSAGE_PAGE_SIZE}`,
         { signal: ac.signal }
       );
-      if (ac.signal.aborted || myToken !== state.viewToken) return;
+      if (ac.signal.aborted || viewSeq !== state.viewToken) return;
       if (!res.ok) {
         state.loadingSession = false;
         syncComposerAvailability();
@@ -5513,10 +5573,11 @@
         return;
       }
       const data = await res.json();
-      if (ac.signal.aborted || myToken !== state.viewToken) return;
+      if (ac.signal.aborted || viewSeq !== state.viewToken) return;
       if (keepScroll && state.activeId && state.activeId !== id && state.activeId !== data.session.id) {
         return;
       }
+      cacheSessionView(id, data);
 
       const idChanged = Boolean(data.session && data.session.id && data.session.id !== id);
       if (idChanged) {
@@ -5553,12 +5614,12 @@
       if (!keepScroll || idChanged) {
         renderSessions();
       }
-      const savedScroll = !keepScroll ? state.scrollPositions.get(state.activeId) : null;
-      if (!keepScroll) {
+      const savedScroll = (!keepScroll && !paintedFromCache) ? state.scrollPositions.get(state.activeId) : null;
+      if (!keepScroll && !paintedFromCache) {
         state.followBottom = !savedScroll || savedScroll.atBottom;
       }
-      renderMessages(keepScroll);
-      if (!keepScroll) {
+      renderMessages(keepScroll || paintedFromCache);
+      if (!keepScroll && !paintedFromCache) {
         if (savedScroll && !savedScroll.atBottom) {
           setScrollTopSafely(savedScroll.scrollTop);
           updateLatestPill();
@@ -5569,13 +5630,13 @@
 
       const activeSubs = hasActiveSubagents(state.subagents);
       stopPoll();
-      if ((data.active || activeSubs) && !state.streamAbort && myToken === state.viewToken) {
+      if ((data.active || activeSubs) && !state.streamAbort && viewSeq === state.viewToken) {
         if (!document.hidden) {
           const pollId = state.activeId;
-          const pollToken = myToken;
+          const pollSeq = viewSeq;
           const intervalMs = data.active ? 1500 : 2000;
           state.pollTimer = setTimeout(() => {
-            if (!document.hidden && state.viewToken === pollToken && state.activeId === pollId && !state.streamAbort) {
+            if (!document.hidden && state.viewToken === pollSeq && state.activeId === pollId && !state.streamAbort) {
               selectSession(pollId, true);
             }
           }, intervalMs);
@@ -5585,7 +5646,7 @@
       }
       return true;
     } catch (err) {
-      if (state.selectAbort !== ac || myToken !== state.viewToken) return;
+      if (state.selectAbort !== ac || viewSeq !== state.viewToken) return;
       state.loadingSession = false;
       syncComposerAvailability();
       renderMessages();
@@ -7955,6 +8016,7 @@
       window.history.replaceState({}, "", "/?logged_out=1");
     }
     state.sessions = [];
+    state.sessionViewCache.clear();
     state.justFinished = { finished: {}, dismissed: {} };
     try { localStorage.removeItem(JUST_FINISHED_STORAGE_KEY); } catch {}
     state.activeSession = null;

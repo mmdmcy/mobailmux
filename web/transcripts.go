@@ -696,6 +696,11 @@ func queryAgySummariesSQLite(ctx context.Context, base string, limit int) ([]agy
 	return rows, true
 }
 
+var (
+	sqliteSummaryByIDCacheMu sync.Mutex
+	sqliteSummaryByIDCache   = make(map[string]agySummaryRow)
+)
+
 // lookupAgySummaryByID looks up a single conversation's summary row without
 // scanning all 50 conversations in SQLite or reading unrelated annotations.
 func lookupAgySummaryByID(ctx context.Context, base, extID string, svcTitles map[string]agyServiceMeta) (Session, bool) {
@@ -703,40 +708,80 @@ func lookupAgySummaryByID(ctx context.Context, base, extID string, svcTitles map
 		return Session{}, false
 	}
 	dbPath := filepath.Join(base, "conversation_summaries.db")
-	if _, err := os.Stat(dbPath); err == nil {
-		if sqliteBin, err := exec.LookPath("sqlite3"); err == nil {
-			qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			defer cancel()
-			query := "SELECT conversation_id AS id, " +
-				"COALESCE(title, '') AS title, " +
-				"COALESCE(preview, '') AS preview, " +
-				"COALESCE(workspace_uris, '') AS workspace_uris, " +
-				"COALESCE(last_modified_time, '') AS last_modified_time " +
-				"FROM conversation_summaries WHERE conversation_id = '" + extID + "' LIMIT 1;"
-			cmd := exec.CommandContext(qctx, sqliteBin, "-readonly", "-cmd", ".timeout 1000", "-json", dbPath, query)
-			if out, err := cmd.Output(); err == nil && len(strings.TrimSpace(string(out))) > 0 {
-				var rows []agySummaryRow
-				if json.Unmarshal(out, &rows) == nil && len(rows) > 0 {
-					r := rows[0]
-					title := resolveAgyTitleWithService(base, r.ID, r.Title, r.Preview, svcTitles)
-					cwd := parseFirstWorkspaceURI(r.WorkspaceURIs)
-					ts := parseAgyTime(r.Modified)
-					if ts.IsZero() {
-						if sm, ok := svcTitles[r.ID]; ok && !sm.UpdatedAt.IsZero() {
-							ts = sm.UpdatedAt
-						}
+	dbKey, ok := sqliteDBStatKey(dbPath)
+	if !ok {
+		return Session{}, false
+	}
+	toSession := func(r agySummaryRow) Session {
+		title := resolveAgyTitleWithService(base, r.ID, r.Title, r.Preview, svcTitles)
+		cwd := parseFirstWorkspaceURI(r.WorkspaceURIs)
+		ts := parseAgyTime(r.Modified)
+		if ts.IsZero() {
+			if sm, ok := svcTitles[r.ID]; ok && !sm.UpdatedAt.IsZero() {
+				ts = sm.UpdatedAt
+			}
+		}
+		return Session{
+			ID:         agySessionPrefix + r.ID,
+			Harness:    "agy",
+			ExternalID: r.ID,
+			Cwd:        cwd,
+			Title:      title,
+			Source:     "agy-db",
+			CreatedAt:  ts,
+			UpdatedAt:  ts,
+		}
+	}
+
+	cacheKey := dbKey + "|" + extID
+	sqliteSummaryByIDCacheMu.Lock()
+	if cached, hit := sqliteSummaryByIDCache[cacheKey]; hit {
+		sqliteSummaryByIDCacheMu.Unlock()
+		return toSession(cached), true
+	}
+	sqliteSummaryByIDCacheMu.Unlock()
+
+	// Reuse any already-cached list rows for this exact DB version before spawning sqlite3.
+	sqliteSummariesCacheMu.Lock()
+	for k, rows := range sqliteSummariesCache {
+		if strings.HasPrefix(k, dbKey+"|") {
+			for _, r := range rows {
+				if r.ID == extID {
+					sqliteSummariesCacheMu.Unlock()
+					sqliteSummaryByIDCacheMu.Lock()
+					if len(sqliteSummaryByIDCache) >= 128 {
+						sqliteSummaryByIDCache = make(map[string]agySummaryRow)
 					}
-					return Session{
-						ID:         agySessionPrefix + r.ID,
-						Harness:    "agy",
-						ExternalID: r.ID,
-						Cwd:        cwd,
-						Title:      title,
-						Source:     "agy-db",
-						CreatedAt:  ts,
-						UpdatedAt:  ts,
-					}, true
+					sqliteSummaryByIDCache[cacheKey] = r
+					sqliteSummaryByIDCacheMu.Unlock()
+					return toSession(r), true
 				}
+			}
+		}
+	}
+	sqliteSummariesCacheMu.Unlock()
+
+	if sqliteBin, err := exec.LookPath("sqlite3"); err == nil {
+		qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		query := "SELECT conversation_id AS id, " +
+			"COALESCE(title, '') AS title, " +
+			"COALESCE(preview, '') AS preview, " +
+			"COALESCE(workspace_uris, '') AS workspace_uris, " +
+			"COALESCE(last_modified_time, '') AS last_modified_time " +
+			"FROM conversation_summaries WHERE conversation_id = '" + extID + "' LIMIT 1;"
+		cmd := exec.CommandContext(qctx, sqliteBin, "-readonly", "-cmd", ".timeout 1000", "-json", dbPath, query)
+		if out, err := cmd.Output(); err == nil && len(strings.TrimSpace(string(out))) > 0 {
+			var rows []agySummaryRow
+			if json.Unmarshal(out, &rows) == nil && len(rows) > 0 {
+				r := rows[0]
+				sqliteSummaryByIDCacheMu.Lock()
+				if len(sqliteSummaryByIDCache) >= 128 {
+					sqliteSummaryByIDCache = make(map[string]agySummaryRow)
+				}
+				sqliteSummaryByIDCache[cacheKey] = r
+				sqliteSummaryByIDCacheMu.Unlock()
+				return toSession(r), true
 			}
 		}
 	}

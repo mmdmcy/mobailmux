@@ -44,10 +44,19 @@ type parentSubagentLaunch struct {
 	StartedAt time.Time
 }
 
+type pendingSubagentCall struct {
+	role      string
+	typeName  string
+	model     string
+	prompt    string
+	createdAt time.Time
+}
+
 type parentSubagentCacheEntry struct {
 	size     int64
 	modNano  int64
 	launches []parentSubagentLaunch
+	pending  []pendingSubagentCall
 }
 
 type childTranscriptSummary struct {
@@ -202,11 +211,23 @@ func readParentSubagentLaunches(base, parentExternalID string) []parentSubagentL
 	size := info.Size()
 	modNano := info.ModTime().UnixNano()
 
+	var (
+		offset   int64
+		launches []parentSubagentLaunch
+		pending  []pendingSubagentCall
+	)
 	parentSubagentCacheMu.Lock()
-	if cached, ok := parentSubagentCache[path]; ok && cached.size == size && cached.modNano == modNano {
-		out := append([]parentSubagentLaunch(nil), cached.launches...)
-		parentSubagentCacheMu.Unlock()
-		return out
+	if cached, ok := parentSubagentCache[path]; ok {
+		if cached.size == size && cached.modNano == modNano {
+			out := append([]parentSubagentLaunch(nil), cached.launches...)
+			parentSubagentCacheMu.Unlock()
+			return out
+		}
+		if size > cached.size && cached.size > 0 {
+			offset = cached.size
+			launches = append([]parentSubagentLaunch(nil), cached.launches...)
+			pending = append([]pendingSubagentCall(nil), cached.pending...)
+		}
 	}
 	parentSubagentCacheMu.Unlock()
 
@@ -215,22 +236,18 @@ func readParentSubagentLaunches(base, parentExternalID string) []parentSubagentL
 		return nil
 	}
 	defer f.Close()
-
-	type pendingCall struct {
-		role      string
-		typeName  string
-		model     string
-		prompt    string
-		createdAt time.Time
+	if offset > 0 {
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			offset = 0
+			launches = nil
+			pending = nil
+		}
 	}
 
-	var (
-		launches []parentSubagentLaunch
-		pending  []pendingCall
-	)
 	reader := bufio.NewReaderSize(f, 128*1024)
 	for {
 		raw, readErr := reader.ReadBytes('\n')
+		hasNewline := len(raw) > 0 && raw[len(raw)-1] == '\n'
 		line := bytes.TrimSpace(raw)
 		if len(line) > 0 {
 			typ := extractTopLevelJSONString(line, "type")
@@ -250,7 +267,7 @@ func readParentSubagentLaunches(base, parentExternalID string) []parentSubagentL
 						for _, tc := range rec.ToolCalls {
 							if strings.Contains(strings.ToLower(tc.Name), "invoke_subagent") {
 								role, typeName, model, prompt := parseInvokeSubagentArgs(string(tc.Args))
-								pending = append(pending, pendingCall{
+								pending = append(pending, pendingSubagentCall{
 									role:      role,
 									typeName:  typeName,
 									model:     model,
@@ -290,6 +307,9 @@ func readParentSubagentLaunches(base, parentExternalID string) []parentSubagentL
 				pending = nil
 			}
 		}
+		if hasNewline {
+			offset += int64(len(raw))
+		}
 		if readErr != nil {
 			break
 		}
@@ -300,9 +320,10 @@ func readParentSubagentLaunches(base, parentExternalID string) []parentSubagentL
 		parentSubagentCache = make(map[string]parentSubagentCacheEntry)
 	}
 	parentSubagentCache[path] = parentSubagentCacheEntry{
-		size:     size,
+		size:     offset,
 		modNano:  modNano,
 		launches: launches,
+		pending:  pending,
 	}
 	parentSubagentCacheMu.Unlock()
 	return append([]parentSubagentLaunch(nil), launches...)
@@ -741,6 +762,7 @@ func listAgySubagents(ctx context.Context, base, parentExternalID string, active
 		order       int
 		hasDB       bool
 		dbStatus    string
+		dbPreview   string
 		dbNotIdle   bool
 		dbKilled    bool
 		dbWaiting   bool
@@ -813,6 +835,7 @@ func listAgySubagents(ctx context.Context, base, parentExternalID string, active
 			c := ensure(r.ConversationID)
 			c.hasDB = true
 			c.dbStatus = r.Status
+			c.dbPreview = strings.TrimSpace(r.Preview)
 			c.dbNotIdle = r.NotFullyIdle != 0
 			c.dbKilled = r.Killed != 0
 			c.dbWaiting = r.HasWaitingSteps != 0
@@ -847,9 +870,59 @@ func listAgySubagents(ctx context.Context, base, parentExternalID string, active
 		return ordered[i].order < ordered[j].order
 	})
 
-	for _, c := range ordered {
+	type childTranscriptResult struct {
+		sum childTranscriptSummary
+		ok  bool
+	}
+	transcriptRes := make([]childTranscriptResult, len(ordered))
+	// Only read child transcript files on disk for running/waiting subagents,
+	// subagents lacking DB metadata, or the 3 most recent historical children;
+	// older finished children already have status/title/steps in SQLite and full
+	// transcripts load on demand via GET /api/sessions/{id}/subagents/{subid}.
+	recentCutoffIdx := len(ordered) - 3
+	if recentCutoffIdx < 0 {
+		recentCutoffIdx = 0
+	}
+	var toRead []int
+	for idx, c := range ordered {
+		locked := isAgySessionLockedInBaseWithLocks(base, c.info.ID, procLocks)
+		dbActive := isDBStatusRunning(c.dbStatus) || c.dbNotIdle || c.dbWaiting || locked
+		if !c.hasDB || dbActive || idx >= recentCutoffIdx {
+			toRead = append(toRead, idx)
+		}
+	}
+	if len(toRead) <= 1 {
+		for _, idx := range toRead {
+			sum, ok := readChildTranscriptSummary(base, ordered[idx].info.ID)
+			transcriptRes[idx] = childTranscriptResult{sum: sum, ok: ok}
+		}
+	} else {
+		workers := 4
+		if len(toRead) < workers {
+			workers = len(toRead)
+		}
+		jobs := make(chan int, len(toRead))
+		for _, idx := range toRead {
+			jobs <- idx
+		}
+		close(jobs)
+		var rwg sync.WaitGroup
+		rwg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer rwg.Done()
+				for idx := range jobs {
+					sum, ok := readChildTranscriptSummary(base, ordered[idx].info.ID)
+					transcriptRes[idx] = childTranscriptResult{sum: sum, ok: ok}
+				}
+			}()
+		}
+		rwg.Wait()
+	}
+
+	for idx, c := range ordered {
 		info := c.info
-		sum, hasTranscript := readChildTranscriptSummary(base, info.ID)
+		sum, hasTranscript := transcriptRes[idx].sum, transcriptRes[idx].ok
 		if hasTranscript {
 			if !sum.StartedAt.IsZero() {
 				info.StartedAt = sum.StartedAt
@@ -873,6 +946,8 @@ func listAgySubagents(ctx context.Context, base, parentExternalID string, active
 				info.Error = sum.Error
 			}
 			info.Tools = sum.Tools
+		} else if c.dbPreview != "" && info.CurrentActivity == "" {
+			info.CurrentActivity = firstLineTitle(c.dbPreview, 120)
 		}
 		if !c.dbUpdatedAt.IsZero() && (info.UpdatedAt.IsZero() || c.dbUpdatedAt.After(info.UpdatedAt)) {
 			info.UpdatedAt = c.dbUpdatedAt
@@ -899,18 +974,15 @@ func listAgySubagents(ctx context.Context, base, parentExternalID string, active
 			info.Status = "done"
 		}
 
-		// Finalize tool statuses when subagent is no longer running.
-		if info.Status != "running" && info.Status != "waiting" && len(info.Tools) > 0 {
-			termStatus := "done"
-			if info.Status == "cancelled" {
-				termStatus = "stopped"
-			} else if info.Status == "error" {
-				termStatus = "error"
+		// Keep parent session payloads lean: finished/cancelled subagents omit
+		// detailed tool arrays here since full transcripts load on demand.
+		if info.Status != "running" && info.Status != "waiting" {
+			info.Tools = nil
+			if len(info.Prompt) > 200 {
+				info.Prompt = truncateRaw(info.Prompt, 200)
 			}
-			for i := range info.Tools {
-				if !isTerminalToolStatus(info.Tools[i].Status) {
-					info.Tools[i].Status = termStatus
-				}
+			if len(info.LatestOutput) > 240 {
+				info.LatestOutput = truncateRaw(info.LatestOutput, 240)
 			}
 		}
 

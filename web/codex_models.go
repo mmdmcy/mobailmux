@@ -58,7 +58,7 @@ func (s *server) codexInfo(ctx context.Context) harnessInfo {
 				}
 				c.expires = time.Now().Add(10 * time.Second)
 			} else {
-				c.expires = time.Now().Add(time.Minute)
+				c.expires = time.Now().Add(5 * time.Minute)
 			}
 			c.info = info
 			close(c.ready)
@@ -73,6 +73,24 @@ func (s *server) codexInfo(ctx context.Context) harnessInfo {
 	case <-ctx.Done():
 		return empty
 	}
+}
+
+// codexInfoFast serves cached models immediately (stale-while-revalidate) for
+// /api/meta so routine metadata fetches never block on spawning codex app-server.
+func (s *server) codexInfoFast(ctx context.Context) harnessInfo {
+	c := &s.catalog
+	c.mu.Lock()
+	hasCached := len(c.info.Models) > 0 || c.info.ModelWarning != ""
+	cached := c.info
+	expired := !time.Now().Before(c.expires)
+	c.mu.Unlock()
+	if hasCached {
+		if expired {
+			go s.codexInfo(context.Background())
+		}
+		return cached
+	}
+	return s.codexInfo(ctx)
 }
 
 // Use the signed-in CLI's stdio app server. Never forward raw config,

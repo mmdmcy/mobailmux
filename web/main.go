@@ -469,10 +469,12 @@ func main() {
 		}
 	}()
 
-	// Pre-warm agy model discovery in the background so the first /api/meta is instant.
+	// Pre-warm agy, codex, and grok model discovery in parallel so the first /api/meta is instant.
 	if agyPath, ok := srv.resolveBinary(srv.agyBin); ok {
 		go srv.triggerAgyModelsRefresh(agyPath)
 	}
+	go srv.codexInfo(context.Background())
+	go srv.grokInfo(context.Background())
 
 	log.Printf("mbx-web listening on http://%s", *listen)
 	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -728,20 +730,44 @@ func (s *server) discoverAgyModels(ctx context.Context, bin string) []modelOptio
 }
 
 func (s *server) handleMeta(w http.ResponseWriter, r *http.Request) {
-	_, hasAgy := s.resolveBinary(s.agyBin)
+	ctx := r.Context()
+	agyBin, hasAgy := s.resolveBinary(s.agyBin)
 
-	agyModels := []modelOption{{ID: "", Label: "Default"}}
+	var (
+		wg              sync.WaitGroup
+		agyModels       = []modelOption{{ID: "", Label: "Default"}}
+		codexH          harnessInfo
+		grokH           harnessInfo
+		dirs            []string
+		workspaceGroups []WorkspaceGroup
+	)
 	if hasAgy {
-		if agyBin, ok := s.resolveBinary(s.agyBin); ok {
-			agyModels = append(agyModels, s.discoverAgyModels(r.Context(), agyBin)...)
-		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			agyModels = append(agyModels, s.discoverAgyModels(ctx, agyBin)...)
+		}()
 	}
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		codexH = s.codexInfoFast(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		grokH = s.grokInfoFast(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		dirs, workspaceGroups = s.sessions.discoverWorkspaces()
+	}()
+	wg.Wait()
+
 	harnesses := []harnessInfo{
 		{ID: "agy", Label: "agy", Available: hasAgy, Models: agyModels},
-		s.codexInfo(r.Context()),
-		s.grokInfo(r.Context()),
+		codexH,
+		grokH,
 	}
-	dirs, workspaceGroups := s.sessions.discoverWorkspaces()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"host":             s.hostName,
 		"version":          embeddedBuildVersion(),
