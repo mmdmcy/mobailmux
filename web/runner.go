@@ -286,6 +286,37 @@ func (m *RunManager) removeQueued(sessionID, msgID string) (bool, []QueuedMessag
 	return true, out
 }
 
+func (m *RunManager) updateQueued(sessionID, msgID, text string) (*QueuedMessage, []QueuedMessage, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	q := m.queues[sessionID]
+	idx := -1
+	for i := range q {
+		if q[i].ID == msgID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		out := append([]QueuedMessage(nil), q...)
+		if out == nil {
+			out = []QueuedMessage{}
+		}
+		return nil, out, os.ErrNotExist
+	}
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" && len(q[idx].Images) == 0 {
+		return nil, append([]QueuedMessage(nil), q...), errors.New("queued message text cannot be empty")
+	}
+	q[idx].Text = trimmed
+	updated := q[idx]
+	out := append([]QueuedMessage(nil), q...)
+	if activeRun, ok := m.runs[sessionID]; ok {
+		activeRun.emit(StreamEvent{Type: "queue", QueuedMessages: out})
+	}
+	return &updated, out, nil
+}
+
 func (m *RunManager) clearQueue(sessionID string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

@@ -2316,6 +2316,7 @@ body {
 .icon-btn,
 .session-item,
 .compact-seg-btn,
+.queue-item-edit,
 .queue-item-remove,
 .cwd-option,
 .seg-btn {
@@ -3297,6 +3298,35 @@ a:focus-visible {
   flex-shrink: 0;
 }
 
+.queue-item-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.queue-item-edit {
+  min-height: 28px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--ink-muted);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 550;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.queue-item-edit:hover,
+.queue-item-edit:focus-visible {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--ink-primary);
+}
+
 .queue-item-remove {
   width: 28px;
   height: 28px;
@@ -3313,9 +3343,48 @@ a:focus-visible {
   justify-content: center;
 }
 
-.queue-item-remove:hover {
-  background: rgba(255, 255, 255, 0.08);
+.queue-item-remove:hover,
+.queue-item-remove:focus-visible {
+  background: rgba(212, 106, 106, 0.16);
+  color: #f4c1c1;
+}
+
+.queue-item.editing {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: 7px 8px;
+}
+
+.queue-edit-input {
+  width: 100%;
+  min-height: 44px;
+  max-height: 120px;
+  resize: vertical;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-canvas);
   color: var(--ink-primary);
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.4;
+  padding: 6px 8px;
+  outline: none;
+}
+
+.queue-edit-input:focus {
+  border-color: var(--accent-amber);
+}
+
+.queue-edit-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.queue-strip.editing .queue-strip-items {
+  max-height: 220px;
 }
 
 .btn-queue-drain {
@@ -3419,10 +3488,20 @@ a:focus-visible {
     max-height: 68px;
   }
 
+  .queue-item-edit {
+    min-height: 36px;
+    padding: 4px 10px;
+    font-size: 12px;
+  }
+
   .queue-item-remove {
     width: 36px;
     height: 36px;
     min-width: 36px;
+  }
+
+  .queue-edit-input {
+    font-size: 16px;
   }
 
   .compact-seg-btn {

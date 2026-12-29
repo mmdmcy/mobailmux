@@ -381,6 +381,29 @@ async function test(browser) {
     await status.filter({ hasNotText: "Reconnecting" }).waitFor();
     assert.ok(await page.isVisible("#btn-stop"));
     assert.equal(await page.locator(".live-run-indicator").count(), 0);
+
+    // Queued follow-up messages: enqueue two while active, edit #1 inline, cancel #2.
+    await page.fill("#prompt-input", "First queued prompt");
+    await page.click("#btn-send");
+    await page.waitForSelector(".queue-item");
+    await page.fill("#prompt-input", "Second queued prompt");
+    await page.click("#btn-send");
+    await page.waitForFunction(() => document.querySelectorAll(".queue-item").length === 2);
+    // Edit #1 inline and save.
+    await page.locator(".queue-item .queue-item-edit").first().click();
+    await page.waitForSelector(".queue-edit-input");
+    await page.fill(".queue-edit-input", "Edited first prompt");
+    await page.click(".queue-edit-save");
+    await page.waitForFunction(() => document.querySelector(".queue-item-text")?.textContent === "Edited first prompt");
+    // Cancel #2 while composer input is focused (mobile keyboard open scenario).
+    await page.focus("#prompt-input");
+    await page.locator(".queue-item .queue-item-remove").nth(1).click();
+    await page.waitForFunction(() => document.querySelectorAll(".queue-item").length === 1);
+    assert.equal(await page.locator(".queue-item-text").first().innerText(), "Edited first prompt");
+    // Cancel remaining #1 -> queue strip hides cleanly.
+    await page.locator(".queue-item .queue-item-remove").first().click();
+    await page.waitForSelector("#queue-strip", { state: "hidden" });
+
     assert.deepEqual(errors, []);
     return;
   }

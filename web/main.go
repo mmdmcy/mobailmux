@@ -514,6 +514,7 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("DELETE /api/sessions/{id}", s.auth.require(s.handleDeleteSession))
 	mux.HandleFunc("POST /api/sessions/{id}/send", s.auth.require(s.handleSend))
 	mux.HandleFunc("POST /api/sessions/{id}/queue", s.auth.require(s.handleEnqueueMessage))
+	mux.HandleFunc("PATCH /api/sessions/{id}/queue/{qid}", s.auth.require(s.handleUpdateQueuedMessage))
 	mux.HandleFunc("DELETE /api/sessions/{id}/queue/{qid}", s.auth.require(s.handleDeleteQueuedMessage))
 	mux.HandleFunc("POST /api/sessions/{id}/queue/drain", s.auth.require(s.handleDrainQueue))
 	mux.HandleFunc("POST /api/sessions/{id}/cancel", s.auth.require(s.handleCancel))
@@ -1812,6 +1813,34 @@ func (s *server) handleDeleteQueuedMessage(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"removed": true, "queued_messages": remaining})
+}
+
+func (s *server) handleUpdateQueuedMessage(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	qid := r.PathValue("qid")
+	if strings.HasPrefix(id, agySessionPrefix) {
+		extID := strings.TrimPrefix(id, agySessionPrefix)
+		if existing, ok := s.sessions.findByExternalID("agy", extID); ok {
+			id = existing.ID
+		}
+	}
+	var req struct {
+		Text string `json:"text"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	updated, remaining, err := s.runs.updateQueued(id, qid, req.Text)
+	if err != nil {
+		code := http.StatusBadRequest
+		if errors.Is(err, os.ErrNotExist) {
+			code = http.StatusNotFound
+		}
+		writeJSON(w, code, map[string]any{"error": err.Error(), "queued_messages": remaining})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"updated": true, "item": updated, "queued_messages": remaining})
 }
 
 func (s *server) handleDrainQueue(w http.ResponseWriter, r *http.Request) {

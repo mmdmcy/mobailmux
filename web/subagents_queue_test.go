@@ -564,3 +564,87 @@ func TestTrimInProgressAgyTailPreventsActiveDuplicates(t *testing.T) {
 		t.Fatalf("expected last message to be active turn user input, got %+v", trimmed.Messages[2])
 	}
 }
+
+func TestQueuedMessageEditAndCancel(t *testing.T) {
+	srv, _, token, ws, _ := newTestServer(t, "/bin/true", "/bin/true")
+	sess, err := srv.sessions.create("agy", ws, "", "", "", "Queue edit test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := srv.runs.start(sess.ID, func() {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.runs.finish(sess.ID, run)
+
+	enq1 := authedRequest(t, srv, token, http.MethodPost, "/api/sessions/"+sess.ID+"/queue", map[string]any{
+		"text": "Original follow-up",
+	})
+	if enq1.Code != http.StatusAccepted {
+		t.Fatalf("enqueue 1: %d %s", enq1.Code, enq1.Body.String())
+	}
+	enq2 := authedRequest(t, srv, token, http.MethodPost, "/api/sessions/"+sess.ID+"/queue", map[string]any{
+		"text": "Second follow-up",
+	})
+	if enq2.Code != http.StatusAccepted {
+		t.Fatalf("enqueue 2: %d %s", enq2.Code, enq2.Body.String())
+	}
+	var enqResp struct {
+		QueuedMessages []QueuedMessage `json:"queued_messages"`
+	}
+	if err := json.Unmarshal(enq2.Body.Bytes(), &enqResp); err != nil || len(enqResp.QueuedMessages) != 2 {
+		t.Fatalf("unexpected queue after enqueue: %v %s", err, enq2.Body.String())
+	}
+	q1, q2 := enqResp.QueuedMessages[0].ID, enqResp.QueuedMessages[1].ID
+
+	// Reject empty text update when there are no images.
+	badPatch := authedRequest(t, srv, token, http.MethodPatch, "/api/sessions/"+sess.ID+"/queue/"+q1, map[string]any{
+		"text": "   ",
+	})
+	if badPatch.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on empty queued edit, got %d %s", badPatch.Code, badPatch.Body.String())
+	}
+
+	// Edit first queued message text in place, keeping queue order intact.
+	patchRes := authedRequest(t, srv, token, http.MethodPatch, "/api/sessions/"+sess.ID+"/queue/"+q1, map[string]any{
+		"text": "Updated follow-up text",
+	})
+	if patchRes.Code != http.StatusOK {
+		t.Fatalf("PATCH queued message: %d %s", patchRes.Code, patchRes.Body.String())
+	}
+	var patchBody struct {
+		Updated        bool            `json:"updated"`
+		Item           QueuedMessage   `json:"item"`
+		QueuedMessages []QueuedMessage `json:"queued_messages"`
+	}
+	if err := json.Unmarshal(patchRes.Body.Bytes(), &patchBody); err != nil {
+		t.Fatal(err)
+	}
+	if !patchBody.Updated || patchBody.Item.Text != "Updated follow-up text" || len(patchBody.QueuedMessages) != 2 || patchBody.QueuedMessages[0].Text != "Updated follow-up text" || patchBody.QueuedMessages[1].ID != q2 {
+		t.Fatalf("unexpected PATCH response: %+v", patchBody)
+	}
+
+	// Cancel second queued message.
+	delRes := authedRequest(t, srv, token, http.MethodDelete, "/api/sessions/"+sess.ID+"/queue/"+q2, nil)
+	if delRes.Code != http.StatusOK {
+		t.Fatalf("DELETE queued message: %d %s", delRes.Code, delRes.Body.String())
+	}
+	var delBody struct {
+		Removed        bool            `json:"removed"`
+		QueuedMessages []QueuedMessage `json:"queued_messages"`
+	}
+	if err := json.Unmarshal(delRes.Body.Bytes(), &delBody); err != nil {
+		t.Fatal(err)
+	}
+	if !delBody.Removed || len(delBody.QueuedMessages) != 1 || delBody.QueuedMessages[0].ID != q1 {
+		t.Fatalf("unexpected DELETE response: %+v", delBody)
+	}
+
+	// Editing a missing/cancelled queued message returns 404.
+	missingPatch := authedRequest(t, srv, token, http.MethodPatch, "/api/sessions/"+sess.ID+"/queue/"+q2, map[string]any{
+		"text": "Too late",
+	})
+	if missingPatch.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on missing queued message, got %d %s", missingPatch.Code, missingPatch.Body.String())
+	}
+}

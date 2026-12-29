@@ -218,6 +218,10 @@
     subagentsSawRunningInView: false,
     subagentTimer: null,
     queuedMessages: [],
+    editingQueueId: null,
+    savingQueueId: null,
+    removingQueueIds: new Set(),
+    lastRenderedQueueKey: "",
     followBottom: true,
     pollTimer: null,
     recovering: false,
@@ -3915,13 +3919,46 @@
   // --- Queued follow-up messages UI ---
   function setQueuedMessages(items) {
     state.queuedMessages = Array.isArray(items) ? items.slice() : [];
+    const present = new Set(state.queuedMessages.map((x) => x && x.id));
+    if (state.editingQueueId && !present.has(state.editingQueueId)) {
+      state.editingQueueId = null;
+      state.savingQueueId = null;
+    }
+    for (const rid of Array.from(state.removingQueueIds)) {
+      if (!present.has(rid)) state.removingQueueIds.delete(rid);
+    }
     if (!state.queuedMessages.length && state.activeSession) state.activeSession.queue_paused = false;
     renderQueueStrip();
   }
 
-  function renderQueueStrip() {
-    el.queueStrip.textContent = "";
+  function computeQueueRenderKey(items) {
+    const paused = Boolean(!state.streaming || state.stops.has(state.activeId) || state.activeSession?.queue_paused);
+    const parts = [
+      state.activeId || "",
+      state.streaming ? "1" : "0",
+      paused ? "1" : "0",
+      state.drainingQueue ? "1" : "0",
+      state.editingQueueId || "",
+      state.savingQueueId || "",
+      Array.from(state.removingQueueIds).sort().join(","),
+    ];
+    for (let i = 0; i < items.length; i++) {
+      const q = items[i];
+      parts.push(`${q.id}|${q.text || ""}|${(q.images && q.images.length) || 0}`);
+    }
+    return parts.join("\n");
+  }
+
+  function renderQueueStrip(force = false) {
     const items = state.queuedMessages || [];
+    const key = computeQueueRenderKey(items);
+    if (!force && key === state.lastRenderedQueueKey) {
+      return;
+    }
+    state.lastRenderedQueueKey = key;
+
+    el.queueStrip.textContent = "";
+    el.queueStrip.classList.toggle("editing", Boolean(state.editingQueueId));
     if (items.length === 0) {
       el.queueStrip.hidden = true;
       return;
@@ -3932,7 +3969,7 @@
     header.className = "queue-strip-header";
     const title = document.createElement("span");
     title.textContent = state.streaming && !state.stops.has(state.activeId) && !state.activeSession?.queue_paused
-      ? `Queued (${items.length}) — sends automatically when current turn finishes`
+      ? `Queued (${items.length}) — sends when current turn finishes`
       : `Queued (${items.length}) — paused`;
     header.appendChild(title);
 
@@ -3940,8 +3977,9 @@
       const drainBtn = document.createElement("button");
       drainBtn.type = "button";
       drainBtn.className = "btn btn-primary btn-queue-drain";
-      drainBtn.disabled = state.drainingQueue;
+      drainBtn.disabled = state.drainingQueue || Boolean(state.editingQueueId);
       drainBtn.textContent = state.drainingQueue ? "Sending…" : "Send now";
+      keepComposerFocusOnTap(drainBtn);
       drainBtn.addEventListener("click", drainQueuedMessages);
       header.appendChild(drainBtn);
     }
@@ -3949,12 +3987,68 @@
 
     const list = document.createElement("div");
     list.className = "queue-strip-items";
+    let focusEditEl = null;
     for (let i = 0; i < items.length; i++) {
       const q = items[i];
       const row = document.createElement("div");
       row.className = "queue-item";
       row.dataset.queueId = q.id;
 
+      if (state.editingQueueId === q.id) {
+        row.classList.add("editing");
+        const saving = state.savingQueueId === q.id;
+
+        const editInput = document.createElement("textarea");
+        editInput.className = "queue-edit-input";
+        editInput.rows = 2;
+        editInput.value = q.text || "";
+        editInput.disabled = saving;
+        editInput.setAttribute("aria-label", "Edit queued message");
+        editInput.placeholder = "Edit queued message…";
+
+        const actions = document.createElement("div");
+        actions.className = "queue-edit-actions";
+
+        const cancelEditBtn = document.createElement("button");
+        cancelEditBtn.type = "button";
+        cancelEditBtn.className = "btn btn-ghost btn-sm queue-edit-cancel";
+        cancelEditBtn.disabled = saving;
+        cancelEditBtn.textContent = "Cancel";
+        cancelEditBtn.addEventListener("click", () => {
+          state.editingQueueId = null;
+          renderQueueStrip(true);
+        });
+
+        const saveEditBtn = document.createElement("button");
+        saveEditBtn.type = "button";
+        saveEditBtn.className = "btn btn-primary btn-sm queue-edit-save";
+        saveEditBtn.disabled = saving;
+        saveEditBtn.textContent = saving ? "Saving…" : "Save";
+        const submitEdit = () => updateQueuedMessage(q.id, editInput.value, q);
+        saveEditBtn.addEventListener("click", submitEdit);
+
+        editInput.addEventListener("keydown", (e) => {
+          if (e.key === "Escape") {
+            e.preventDefault();
+            e.stopPropagation();
+            if (!saving) {
+              state.editingQueueId = null;
+              renderQueueStrip(true);
+            }
+          } else if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+            e.preventDefault();
+            submitEdit();
+          }
+        });
+
+        actions.append(cancelEditBtn, saveEditBtn);
+        row.append(editInput, actions);
+        list.appendChild(row);
+        focusEditEl = editInput;
+        continue;
+      }
+
+      const removing = state.removingQueueIds.has(q.id);
       const left = document.createElement("div");
       left.className = "queue-item-left";
 
@@ -3976,18 +4070,42 @@
         left.appendChild(imgBadge);
       }
 
+      const actions = document.createElement("div");
+      actions.className = "queue-item-actions";
+
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "queue-item-edit";
+      editBtn.disabled = removing;
+      editBtn.setAttribute("aria-label", "Edit queued message");
+      editBtn.title = "Edit queued message";
+      editBtn.textContent = "Edit";
+      keepComposerFocusOnTap(editBtn);
+      editBtn.addEventListener("click", () => {
+        state.editingQueueId = q.id;
+        renderQueueStrip(true);
+      });
+
       const rm = document.createElement("button");
       rm.type = "button";
       rm.className = "queue-item-remove";
-      rm.setAttribute("aria-label", "Remove queued message");
-      rm.title = "Remove from queue";
-      rm.textContent = "×";
+      rm.disabled = removing;
+      rm.setAttribute("aria-label", "Cancel queued message");
+      rm.title = "Cancel queued message";
+      rm.textContent = removing ? "…" : "×";
+      keepComposerFocusOnTap(rm);
       rm.addEventListener("click", () => removeQueuedMessage(q.id));
 
-      row.append(left, rm);
+      actions.append(editBtn, rm);
+      row.append(left, actions);
       list.appendChild(row);
     }
     el.queueStrip.appendChild(list);
+    if (focusEditEl) {
+      focusEditEl.focus();
+      const len = focusEditEl.value.length;
+      try { focusEditEl.setSelectionRange(len, len); } catch { /* ignore */ }
+    }
   }
 
   function syncComposerAvailability() {
@@ -4253,6 +4371,10 @@
     state.subagentsExpanded = false;
     state.subagents = [];
     state.queuedMessages = [];
+    state.editingQueueId = null;
+    state.savingQueueId = null;
+    state.removingQueueIds.clear();
+    state.lastRenderedQueueKey = "";
     syncModelSwitchBaseline(state.activeSession);
     setStreaming(false);
     setStatus("");
@@ -5186,24 +5308,92 @@
     }
   }
 
-  async function removeQueuedMessage(qid) {
-    if (!state.activeSession || !qid) return;
+  async function updateQueuedMessage(qid, nextText, item) {
+    if (!state.activeSession || !qid || state.savingQueueId === qid) return;
+    const trimmed = String(nextText || "").trim();
+    const hasImages = Boolean(item && Array.isArray(item.images) && item.images.length > 0);
+    if (!trimmed && !hasImages) {
+      setStatus("Message text cannot be empty. Tap × to cancel it.", true);
+      return;
+    }
     const id = state.activeSession.id;
-    const myToken = state.viewToken;
+    const viewSeq = state.viewToken;
+    state.savingQueueId = qid;
+    renderQueueStrip(true);
+    try {
+      const res = await apiFetch(`/api/sessions/${encodeURIComponent(id)}/queue/${encodeURIComponent(qid)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: trimmed }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (viewSeq !== state.viewToken) return;
+      state.savingQueueId = null;
+      if (!res.ok) {
+        if (Array.isArray(data.queued_messages)) {
+          setQueuedMessages(data.queued_messages);
+        }
+        if (res.status === 404) {
+          state.editingQueueId = null;
+          renderQueueStrip(true);
+          setStatus("Queued message already started.", true);
+        } else {
+          renderQueueStrip(true);
+          setStatus(data.error || "Could not update queued message.", true);
+        }
+        return;
+      }
+      state.editingQueueId = null;
+      if (Array.isArray(data.queued_messages)) {
+        setQueuedMessages(data.queued_messages);
+      } else {
+        setQueuedMessages(state.queuedMessages.map((x) => (x.id === qid ? { ...x, text: trimmed } : x)));
+      }
+      setStatus("");
+      loadSessions();
+    } catch (err) {
+      if (viewSeq === state.viewToken) {
+        state.savingQueueId = null;
+        renderQueueStrip(true);
+        if (err && err.message !== "Authentication required") {
+          setStatus(formatFetchError(err, "Could not update queued message."), true);
+        }
+      }
+    }
+  }
+
+  async function removeQueuedMessage(qid) {
+    if (!state.activeSession || !qid || state.removingQueueIds.has(qid)) return;
+    const id = state.activeSession.id;
+    const viewSeq = state.viewToken;
+    state.removingQueueIds.add(qid);
+    if (state.editingQueueId === qid) state.editingQueueId = null;
+    renderQueueStrip(true);
     try {
       const res = await apiFetch(`/api/sessions/${encodeURIComponent(id)}/queue/${encodeURIComponent(qid)}`, {
         method: "DELETE",
       });
       const data = await res.json().catch(() => ({}));
-      if (myToken !== state.viewToken) return;
+      if (viewSeq !== state.viewToken) return;
+      state.removingQueueIds.delete(qid);
       if (Array.isArray(data.queued_messages)) {
         setQueuedMessages(data.queued_messages);
       } else if (res.ok) {
         setQueuedMessages(state.queuedMessages.filter((x) => x.id !== qid));
+      } else {
+        renderQueueStrip(true);
+        setStatus(data.error || "Could not cancel queued message.", true);
+        return;
       }
       loadSessions();
-    } catch {
-      // ignore
+    } catch (err) {
+      if (viewSeq === state.viewToken) {
+        state.removingQueueIds.delete(qid);
+        renderQueueStrip(true);
+        if (err && err.message !== "Authentication required") {
+          setStatus(formatFetchError(err, "Could not cancel queued message."), true);
+        }
+      }
     }
   }
 
@@ -5622,9 +5812,7 @@
             }
             break;
           case "queue":
-            if (Array.isArray(ev.queued_messages)) {
-              setQueuedMessages(ev.queued_messages);
-            }
+            setQueuedMessages(Array.isArray(ev.queued_messages) ? ev.queued_messages : []);
             break;
           case "usage":
             if (ev.usage) {
@@ -7055,7 +7243,7 @@
 
   // Prevent iOS Safari / touch blur of #prompt-input when tapping composer controls,
   // which otherwise shifts the viewport and cancels the click event mid-tap.
-  const keepComposerFocusOnTap = (btn) => {
+  function keepComposerFocusOnTap(btn) {
     if (!btn) return;
     btn.addEventListener("pointerdown", (e) => {
       if (document.activeElement === el.promptInput) {
@@ -7067,7 +7255,7 @@
         e.preventDefault();
       }
     });
-  };
+  }
   keepComposerFocusOnTap(el.btnSend);
   keepComposerFocusOnTap(el.btnStop);
   keepComposerFocusOnTap(el.btnMic);
