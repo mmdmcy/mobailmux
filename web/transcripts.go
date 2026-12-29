@@ -27,9 +27,11 @@ import (
 const (
 	agySessionPrefix     = "agy-"
 	untitledSessionTitle = "Untitled session"
-	maxAutoTitleLen      = 64
-	defaultMessageLimit  = 40
-	maxMessageLimit      = 500
+	maxAutoTitleLen         = 64
+	defaultMessageLimit     = 40
+	maxMessageLimit         = 500
+	defaultMinProseMessages = 3
+	maxAutoExpandMessages   = 200
 )
 
 type messageWindow struct {
@@ -66,17 +68,81 @@ func computeWindowBounds(total, limit int, hasBefore bool, before int) (start, e
 	return start, end, start > 0, start
 }
 
+// expandWindowStartForProse walks start backwards from [start, end) so the
+// returned window includes at least minProse actual non-tool messages (and at
+// least 1 assistant prose message when available within maxAutoExpandMessages).
+// If the soft cap is reached with 0 prose messages, it keeps scanning up to
+// maxMessageLimit so at least 1 actual message is shown instead of a wall of
+// collapsed tool runs.
+func expandWindowStartForProse(start, end, minProse int, hasProse func(i int) (prose, assistantProse bool)) int {
+	if minProse <= 0 || start <= 0 || start >= end {
+		return start
+	}
+	proseCount := 0
+	assistantCount := 0
+	for i := start; i < end; i++ {
+		p, a := hasProse(i)
+		if p {
+			proseCount++
+		}
+		if a {
+			assistantCount++
+		}
+	}
+	if proseCount >= minProse && assistantCount >= 1 {
+		return start
+	}
+	softFloor := end - maxAutoExpandMessages
+	if softFloor < 0 {
+		softFloor = 0
+	}
+	hardFloor := end - maxMessageLimit
+	if hardFloor < 0 {
+		hardFloor = 0
+	}
+	for start > hardFloor {
+		if proseCount >= minProse && assistantCount >= 1 {
+			break
+		}
+		if start <= softFloor && proseCount >= 1 {
+			break
+		}
+		start--
+		p, a := hasProse(start)
+		if p {
+			proseCount++
+		}
+		if a {
+			assistantCount++
+		}
+	}
+	return start
+}
+
 type byteSpan struct {
 	off    int64
 	length int
 }
 
 type transcriptMsgSpan struct {
-	userAt     int64
-	promptHash uint64
-	local      bool
-	main       byteSpan
-	generics   []byteSpan
+	userAt          int64
+	createdAt       int64
+	promptHash      uint64
+	local           bool
+	hasText         bool
+	isAssistantText bool
+	isStopped       bool
+	main            byteSpan
+	generics        []byteSpan
+}
+
+func cloneTranscriptSpans(src []transcriptMsgSpan) []transcriptMsgSpan {
+	dst := make([]transcriptMsgSpan, len(src))
+	for i, sp := range src {
+		sp.generics = append([]byteSpan(nil), sp.generics...)
+		dst[i] = sp
+	}
+	return dst
 }
 
 type transcriptIndexEntry struct {
@@ -1128,21 +1194,12 @@ func getOrBuildTranscriptIndex(path string) ([]transcriptMsgSpan, error) {
 			}
 			if size > entry.size && modNano >= entry.modNano {
 				// Append-only growth: clone existing spans and scan only the appended tail.
-				clonedSpans := make([]transcriptMsgSpan, len(entry.spans))
-				for i, sp := range entry.spans {
-					clonedSpans[i] = transcriptMsgSpan{
-						main:       sp.main,
-						userAt:     sp.userAt,
-						promptHash: sp.promptHash,
-						generics:   append([]byteSpan(nil), sp.generics...),
-					}
-				}
 				baseEntry = &transcriptIndexEntry{
 					path:         entry.path,
 					size:         entry.size,
 					modNano:      entry.modNano,
 					lastHasTools: entry.lastHasTools,
-					spans:        clonedSpans,
+					spans:        cloneTranscriptSpans(entry.spans),
 				}
 			}
 			break
@@ -1187,22 +1244,30 @@ func getOrBuildTranscriptIndex(path string) ([]transcriptMsgSpan, error) {
 						Content   string `json:"content"`
 					}
 					if json.Unmarshal(trimmed, &rec) == nil && strings.TrimSpace(unwrapUserRequest(rec.Content)) != "" {
+						ts := parseAgyTime(rec.CreatedAt).UnixNano()
 						spans = append(spans, transcriptMsgSpan{
 							promptHash: agyPromptHash(unwrapUserRequest(rec.Content)),
-							userAt:     parseAgyTime(rec.CreatedAt).UnixNano(),
+							userAt:     ts,
+							createdAt:  ts,
+							hasText:    true,
 							main:       byteSpan{off: offset, length: lineLen},
 						})
 						lastHasTools = false
 					}
 				case "PLANNER_RESPONSE":
 					var rec struct {
+						CreatedAt string            `json:"created_at"`
 						Content   string            `json:"content"`
 						Thinking  string            `json:"thinking"`
 						ToolCalls []json.RawMessage `json:"tool_calls"`
 					}
 					if json.Unmarshal(trimmed, &rec) == nil && (rec.Content != "" || rec.Thinking != "" || len(rec.ToolCalls) > 0) {
+						hasText := strings.TrimSpace(rec.Content) != ""
 						spans = append(spans, transcriptMsgSpan{
-							main: byteSpan{off: offset, length: lineLen},
+							createdAt:       parseAgyTime(rec.CreatedAt).UnixNano(),
+							hasText:         hasText,
+							isAssistantText: hasText,
+							main:            byteSpan{off: offset, length: lineLen},
 						})
 						lastHasTools = len(rec.ToolCalls) > 0
 					}
@@ -1215,11 +1280,14 @@ func getOrBuildTranscriptIndex(path string) ([]transcriptMsgSpan, error) {
 					}
 				case "ERROR_MESSAGE":
 					var rec struct {
-						Error string `json:"error"`
+						CreatedAt string `json:"created_at"`
+						Error     string `json:"error"`
 					}
 					if json.Unmarshal(trimmed, &rec) == nil && rec.Error != "" {
 						spans = append(spans, transcriptMsgSpan{
-							main: byteSpan{off: offset, length: lineLen},
+							createdAt: parseAgyTime(rec.CreatedAt).UnixNano(),
+							hasText:   true,
+							main:      byteSpan{off: offset, length: lineLen},
 						})
 						lastHasTools = false
 					}
@@ -1237,21 +1305,12 @@ func getOrBuildTranscriptIndex(path string) ([]transcriptMsgSpan, error) {
 
 	transcriptCacheMu.Lock()
 	// Replace any existing entry for path or insert at front (max 16 cached files).
-	cachedSpans := make([]transcriptMsgSpan, len(spans))
-	for i, sp := range spans {
-		cachedSpans[i] = transcriptMsgSpan{
-			main:       sp.main,
-			userAt:     sp.userAt,
-			promptHash: sp.promptHash,
-			generics:   append([]byteSpan(nil), sp.generics...),
-		}
-	}
 	entry := transcriptIndexEntry{
 		path:         path,
 		size:         offset,
 		modNano:      modNano,
 		lastHasTools: lastHasTools,
-		spans:        cachedSpans,
+		spans:        cloneTranscriptSpans(spans),
 	}
 	replaced := false
 	for i := range transcriptCache {
@@ -1393,7 +1452,11 @@ func decodeTranscriptSpan(f *os.File, sp transcriptMsgSpan, buf *[]byte) (Messag
 }
 
 func readAgyTranscriptWindowFromBase(base, conversationID string, limit int, hasBefore bool, before int) (messageWindow, error) {
-	return readManagedAgyWindow(base, conversationID, limit, hasBefore, before, "", nil)
+	return readManagedAgyWindowWithOptions(base, conversationID, limit, hasBefore, before, 0, time.Time{}, "", nil)
+}
+
+func readAgyTranscriptWindowWithProse(base, conversationID string, limit int, hasBefore bool, before int, minProse int) (messageWindow, error) {
+	return readManagedAgyWindowWithOptions(base, conversationID, limit, hasBefore, before, minProse, time.Time{}, "", nil)
 }
 
 // Match prompts in the two in-memory indexes without retaining their text.
@@ -1434,7 +1497,15 @@ func mergeStoppedTurns(agy []transcriptMsgSpan, history []historySpan) []transcr
 			end = len(history)
 		}
 		for _, h := range history[i-1 : end] {
-			merged = append(merged, transcriptMsgSpan{main: h.byteSpan, local: true})
+			merged = append(merged, transcriptMsgSpan{
+				main:            h.byteSpan,
+				local:           true,
+				userAt:          h.userAt,
+				createdAt:       h.createdAt,
+				hasText:         h.hasText,
+				isAssistantText: h.isAssistantText,
+				isStopped:       h.stoppedAt != 0 || h.isStopped,
+			})
 		}
 		if end == len(history) {
 			break
@@ -1446,7 +1517,30 @@ func mergeStoppedTurns(agy []transcriptMsgSpan, history []historySpan) []transcr
 	return append(merged, agy[pos:]...)
 }
 
+func trimInProgressAgySpans(spans []transcriptMsgSpan, cutoff time.Time) []transcriptMsgSpan {
+	if cutoff.IsZero() || len(spans) == 0 {
+		return spans
+	}
+	cutoffNano := cutoff.UnixNano()
+	end := len(spans)
+	for end > 0 {
+		sp := spans[end-1]
+		if sp.userAt != 0 || sp.isStopped {
+			break
+		}
+		if sp.createdAt != 0 && sp.createdAt < cutoffNano {
+			break
+		}
+		end--
+	}
+	return spans[:end]
+}
+
 func readManagedAgyWindow(base, conversationID string, limit int, hasBefore bool, before int, localPath string, history []historySpan) (messageWindow, error) {
+	return readManagedAgyWindowWithOptions(base, conversationID, limit, hasBefore, before, 0, time.Time{}, localPath, history)
+}
+
+func readManagedAgyWindowWithOptions(base, conversationID string, limit int, hasBefore bool, before int, minProse int, inProgressCutoff time.Time, localPath string, history []historySpan) (messageWindow, error) {
 	path, err := fullTranscriptPathForBase(base, conversationID)
 	if err != nil {
 		return messageWindow{}, err
@@ -1456,8 +1550,16 @@ func readManagedAgyWindow(base, conversationID string, limit int, hasBefore bool
 		return messageWindow{}, err
 	}
 	spans = mergeStoppedTurns(spans, history)
+	if !hasBefore && !inProgressCutoff.IsZero() {
+		spans = trimInProgressAgySpans(spans, inProgressCutoff)
+	}
 	total := len(spans)
-	start, end, hasMore, nextBefore := computeWindowBounds(total, limit, hasBefore, before)
+	start, end, _, _ := computeWindowBounds(total, limit, hasBefore, before)
+	start = expandWindowStartForProse(start, end, minProse, func(i int) (bool, bool) {
+		return spans[i].hasText, spans[i].isAssistantText
+	})
+	hasMore := start > 0
+	nextBefore := start
 	win := messageWindow{
 		Messages:   make([]Message, 0, end-start),
 		Total:      total,

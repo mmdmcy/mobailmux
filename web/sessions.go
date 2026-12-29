@@ -148,7 +148,11 @@ type Message struct {
 type historySpan struct {
 	byteSpan
 	userAt, stoppedAt int64 // Unix nanoseconds for merging stopped turns into AGY history.
+	createdAt         int64
 	promptHash        uint64
+	hasText           bool
+	isAssistantText   bool
+	isStopped         bool
 }
 
 type historyIndexEntry struct {
@@ -767,12 +771,33 @@ func (s *SessionStore) getOrBuildHistoryIndex(sessionID string) (string, []histo
 		if lineLen > 0 {
 			trimmed := bytes.TrimSpace(raw)
 			if len(trimmed) > 0 && trimmed[0] == '{' {
-				sp := historySpan{byteSpan: byteSpan{off: offset, length: lineLen}}
-				if extractTopLevelJSONString(trimmed, "role") == "user" {
+				role := extractTopLevelJSONString(trimmed, "role")
+				createdAt := parseAgyTime(extractTopLevelJSONString(trimmed, "created_at")).UnixNano()
+				sp := historySpan{
+					byteSpan:  byteSpan{off: offset, length: lineLen},
+					createdAt: createdAt,
+				}
+				switch role {
+				case "user":
 					sp.promptHash = agyPromptHash(extractTopLevelJSONString(trimmed, "text"))
-					sp.userAt = parseAgyTime(extractTopLevelJSONString(trimmed, "created_at")).UnixNano()
-				} else if bytes.Contains(trimmed, []byte(`"stop_reason"`)) && extractTopLevelJSONString(trimmed, "stop_reason") == "cancelled" {
-					sp.stoppedAt = parseAgyTime(extractTopLevelJSONString(trimmed, "created_at")).UnixNano()
+					sp.userAt = createdAt
+					sp.hasText = true
+				case "error":
+					sp.hasText = true
+				case "assistant":
+					if strings.TrimSpace(extractTopLevelJSONString(trimmed, "text")) != "" {
+						sp.hasText = true
+						sp.isAssistantText = true
+					}
+				}
+				if bytes.Contains(trimmed, []byte(`"stop_reason"`)) {
+					sr := extractTopLevelJSONString(trimmed, "stop_reason")
+					if sr != "" {
+						sp.isStopped = true
+						if sr == "cancelled" {
+							sp.stoppedAt = createdAt
+						}
+					}
 				}
 				spans = append(spans, sp)
 				if sub := extractSubagentToolsFromLine(trimmed); len(sub) > 0 {
@@ -835,8 +860,17 @@ func (s *SessionStore) readHistoryWindow(sessionID string, limit int, hasBefore 
 }
 
 func readLocalWindow(path string, spans []historySpan, limit int, hasBefore bool, before int) (messageWindow, error) {
+	return readLocalWindowWithProse(path, spans, limit, hasBefore, before, 0)
+}
+
+func readLocalWindowWithProse(path string, spans []historySpan, limit int, hasBefore bool, before int, minProse int) (messageWindow, error) {
 	total := len(spans)
-	start, end, hasMore, nextBefore := computeWindowBounds(total, limit, hasBefore, before)
+	start, end, _, _ := computeWindowBounds(total, limit, hasBefore, before)
+	start = expandWindowStartForProse(start, end, minProse, func(i int) (bool, bool) {
+		return spans[i].hasText, spans[i].isAssistantText
+	})
+	hasMore := start > 0
+	nextBefore := start
 	win := messageWindow{
 		Messages:   make([]Message, 0, end-start),
 		Total:      total,

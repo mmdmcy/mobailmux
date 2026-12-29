@@ -1018,27 +1018,47 @@ func (s *server) handleUpdateSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, updated)
 }
 
-func parseMessageWindowQuery(r *http.Request) (limit int, hasBefore bool, before int, err error) {
+type messageWindowQuery struct {
+	limit     int
+	hasBefore bool
+	before    int
+	minProse  int
+}
+
+func parseMessageWindowQuery(r *http.Request) (messageWindowQuery, error) {
 	q := r.URL.Query()
+	var out messageWindowQuery
 	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
 		v, convErr := strconv.Atoi(rawLimit)
 		if convErr != nil || v < 0 {
-			return 0, false, 0, errors.New("limit must be a non-negative integer")
+			return messageWindowQuery{}, errors.New("limit must be a non-negative integer")
 		}
-		limit = v
+		out.limit = v
 	}
 	if q.Has("before") {
 		rawBefore := strings.TrimSpace(q.Get("before"))
 		if rawBefore != "" {
 			v, convErr := strconv.Atoi(rawBefore)
 			if convErr != nil || v < 0 {
-				return 0, false, 0, errors.New("before must be a non-negative integer")
+				return messageWindowQuery{}, errors.New("before must be a non-negative integer")
 			}
-			hasBefore = true
-			before = v
+			out.hasBefore = true
+			out.before = v
 		}
 	}
-	return limit, hasBefore, before, nil
+	if q.Has("min_prose") {
+		rawMin := strings.TrimSpace(q.Get("min_prose"))
+		if rawMin != "" {
+			v, convErr := strconv.Atoi(rawMin)
+			if convErr != nil || v < 0 || v > 20 {
+				return messageWindowQuery{}, errors.New("min_prose must be an integer between 0 and 20")
+			}
+			out.minProse = v
+		}
+	} else if !out.hasBefore && (out.limit == 0 || out.limit >= defaultMessageLimit) {
+		out.minProse = defaultMinProseMessages
+	}
+	return out, nil
 }
 
 // trimInProgressAgyTail strips trailing non-user transcript entries written
@@ -1074,21 +1094,25 @@ func trimInProgressAgyTail(win messageWindow, activeRun *ActiveRunSnapshot) mess
 	return win
 }
 
-func (s *server) loadSessionWindow(sess *Session, limit int, hasBefore bool, before int, activeRun *ActiveRunSnapshot) (messageWindow, error) {
+func (s *server) loadSessionWindow(sess *Session, wq messageWindowQuery, activeRun *ActiveRunSnapshot) (messageWindow, error) {
 	localPath, history, _, err := s.sessions.getOrBuildHistoryIndex(sess.ID)
 	if err != nil {
 		return messageWindow{}, err
 	}
 	if sess.Harness == "agy" && sess.ExternalID != "" {
-		if agyWin, agyErr := readManagedAgyWindow(s.agyBaseDir(), sess.ExternalID, limit, hasBefore, before, localPath, history); agyErr == nil && agyWin.Total > len(history) {
-			if !hasBefore && activeRun != nil {
+		var inProgressCutoff time.Time
+		if !wq.hasBefore && activeRun != nil && !activeRun.StartedAt.IsZero() {
+			inProgressCutoff = activeRun.StartedAt.Add(-2 * time.Second)
+		}
+		if agyWin, agyErr := readManagedAgyWindowWithOptions(s.agyBaseDir(), sess.ExternalID, wq.limit, wq.hasBefore, wq.before, wq.minProse, inProgressCutoff, localPath, history); agyErr == nil && agyWin.Total > len(history) {
+			if !wq.hasBefore && activeRun != nil {
 				agyWin = trimInProgressAgyTail(agyWin, activeRun)
 			}
 			return agyWin, nil
 		}
 	}
-	win, err := readLocalWindow(localPath, history, limit, hasBefore, before)
-	if err == nil && sess.Harness == "codex" && !hasBefore {
+	win, err := readLocalWindowWithProse(localPath, history, wq.limit, wq.hasBefore, wq.before, wq.minProse)
+	if err == nil && sess.Harness == "codex" && !wq.hasBefore {
 		for i := len(win.Messages) - 1; i >= 0; i-- {
 			m := win.Messages[i]
 			if m.Role == "assistant" && m.Usage != nil {
@@ -1188,7 +1212,7 @@ func applyAgyFinishTime(win *messageWindow, updatedAt time.Time, active bool) {
 	}
 }
 
-func (s *server) serveManagedSession(w http.ResponseWriter, r *http.Request, sess *Session, svcTitles map[string]agyServiceMeta, limit int, hasBefore bool, before int, lite bool) {
+func (s *server) serveManagedSession(w http.ResponseWriter, r *http.Request, sess *Session, svcTitles map[string]agyServiceMeta, wq messageWindowQuery, lite bool) {
 	var activeRun *ActiveRunSnapshot
 	if lite {
 		activeRun = s.runs.snapshotLite(sess.ID)
@@ -1206,7 +1230,7 @@ func (s *server) serveManagedSession(w http.ResponseWriter, r *http.Request, ses
 	s.enrichManagedAgyTitle(sess, svcTitles)
 	subagents := s.listSessionSubagents(r.Context(), sess, activeRun, pres)
 	sess.RunningSubagents = countRunningSubagents(subagents)
-	win, err := s.loadSessionWindow(sess, limit, hasBefore, before, activeRun)
+	win, err := s.loadSessionWindow(sess, wq, activeRun)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to read history"})
 		return
@@ -1227,7 +1251,7 @@ func (s *server) serveManagedSession(w http.ResponseWriter, r *http.Request, ses
 
 func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	limit, hasBefore, before, qerr := parseMessageWindowQuery(r)
+	wq, qerr := parseMessageWindowQuery(r)
 	if qerr != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": qerr.Error()})
 		return
@@ -1235,7 +1259,7 @@ func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 
 	lite := r.URL.Query().Get("lite") == "1"
 	if sess, ok := s.sessions.get(id); ok {
-		s.serveManagedSession(w, r, sess, s.agyServiceTitles(r.Context()), limit, hasBefore, before, lite)
+		s.serveManagedSession(w, r, sess, s.agyServiceTitles(r.Context()), wq, lite)
 		return
 	}
 
@@ -1243,10 +1267,10 @@ func (s *server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		extID := strings.TrimPrefix(id, agySessionPrefix)
 		svcTitles := s.agyServiceTitles(r.Context())
 		if existing, ok := s.sessions.findByExternalID("agy", extID); ok {
-			s.serveManagedSession(w, r, existing, svcTitles, limit, hasBefore, before, lite)
+			s.serveManagedSession(w, r, existing, svcTitles, wq, lite)
 			return
 		}
-		win, err := readAgyTranscriptWindowFromBase(s.agyBaseDir(), extID, limit, hasBefore, before)
+		win, err := readAgyTranscriptWindowWithProse(s.agyBaseDir(), extID, wq.limit, wq.hasBefore, wq.before, wq.minProse)
 		if err != nil {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
 			return
@@ -1300,7 +1324,7 @@ func (s *server) handleGetSessionSubagent(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid subagent id"})
 		return
 	}
-	limit, hasBefore, before, qerr := parseMessageWindowQuery(r)
+	wq, qerr := parseMessageWindowQuery(r)
 	if qerr != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": qerr.Error()})
 		return
@@ -1351,7 +1375,7 @@ func (s *server) handleGetSessionSubagent(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	win, err := readAgyTranscriptWindowFromBase(s.agyBaseDir(), subID, limit, hasBefore, before)
+	win, err := readAgyTranscriptWindowWithProse(s.agyBaseDir(), subID, wq.limit, wq.hasBefore, wq.before, wq.minProse)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			writeJSON(w, http.StatusOK, map[string]any{

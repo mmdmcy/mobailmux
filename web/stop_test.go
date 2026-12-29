@@ -177,7 +177,7 @@ func TestStopImportedHistory(t *testing.T) {
 			t.Fatal(err)
 		}
 		for i, want := range []string{"earlier", "before", "wrong", "partial", "correction", "answer"} {
-			win, err := s.loadSessionWindow(sess, 1, true, i+1, nil)
+			win, err := s.loadSessionWindow(sess, messageWindowQuery{limit: 1, hasBefore: true, before: i + 1}, nil)
 			if err != nil || win.Total != 6 || len(win.Messages) != 1 || win.Messages[0].Text != want || (i == 3 && win.Messages[0].StopReason != "cancelled") {
 				t.Fatalf("page %d: %+v %v", i, win, err)
 			}

@@ -3026,3 +3026,192 @@ func TestCodexOversizedEventReleasesWriter(t *testing.T) {
 		t.Fatalf("scanner blocked the worker: %v, %q", ctx.Err(), failure)
 	}
 }
+
+func TestSessionWindowKeepsLatestProseMessages(t *testing.T) {
+	base := t.TempDir()
+	convID := "conv-tool-heavy-1"
+	tDir := filepath.Join(base, "brain", convID, ".system_generated", "logs")
+	if err := os.MkdirAll(tDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a transcript with 6 prose messages (3 user + 3 assistant), followed by
+	// 55 tool-only PLANNER_RESPONSE steps, then a user prompt and 45 in-progress
+	// tool-only PLANNER_RESPONSE steps written after activeRun.StartedAt.
+	t0 := time.Date(2026, 12, 29, 20, 0, 0, 0, time.UTC)
+	var lines []string
+	step := 0
+	for i := 0; i < 3; i++ {
+		tsU := t0.Add(time.Duration(step) * time.Second).Format(time.RFC3339)
+		lines = append(lines, `{"step_index":`+itoa(step)+`,"type":"USER_INPUT","created_at":"`+tsU+`","content":"<USER_REQUEST>User turn `+itoa(i)+`</USER_REQUEST>"}`)
+		step++
+		tsA := t0.Add(time.Duration(step) * time.Second).Format(time.RFC3339)
+		lines = append(lines, `{"step_index":`+itoa(step)+`,"type":"PLANNER_RESPONSE","created_at":"`+tsA+`","content":"Assistant reply `+itoa(i)+`","tool_calls":[{"name":"read_file","args":{"Path":"a.go"}}]}`)
+		step++
+	}
+	for i := 0; i < 55; i++ {
+		ts := t0.Add(time.Duration(step) * time.Second).Format(time.RFC3339)
+		lines = append(lines, `{"step_index":`+itoa(step)+`,"type":"PLANNER_RESPONSE","created_at":"`+ts+`","content":"","thinking":"step `+itoa(i)+`","tool_calls":[{"name":"run_command","args":{"CommandLine":"echo `+itoa(i)+`"}}]}`)
+		step++
+	}
+	// Active turn: user prompt at t0+500s, followed by 45 in-progress tool steps at t0+505s..549s.
+	activeStart := t0.Add(500 * time.Second)
+	lines = append(lines, `{"step_index":`+itoa(step)+`,"type":"USER_INPUT","created_at":"`+activeStart.Format(time.RFC3339)+`","content":"<USER_REQUEST>Current active prompt</USER_REQUEST>"}`)
+	step++
+	for i := 0; i < 45; i++ {
+		ts := activeStart.Add(time.Duration(5+i) * time.Second).Format(time.RFC3339)
+		lines = append(lines, `{"step_index":`+itoa(step)+`,"type":"PLANNER_RESPONSE","created_at":"`+ts+`","content":"","thinking":"live `+itoa(i)+`","tool_calls":[{"name":"run_command","args":{"CommandLine":"go test"}}]}`)
+		step++
+	}
+	if err := os.WriteFile(filepath.Join(tDir, "transcript.jsonl"), []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, ts, tok, rootDir, _ := newTestServer(t, "nonexistent-agy", "nonexistent-codex")
+	srv.agyBase = base
+
+	getJSON := func(path string) (int, map[string]any) {
+		t.Helper()
+		req, _ := http.NewRequest("GET", ts.URL+path, nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(res.Body).Decode(&out)
+		return res.StatusCode, out
+	}
+
+	strField := func(m map[string]any, k string) string {
+		s, _ := m[k].(string)
+		return s
+	}
+
+	// 1. External/idle read of the same transcript has 45 trailing tool steps after
+	// "Current active prompt" and 55 tool steps before it. With default min_prose=3,
+	// it must expand past the tool runs to include at least 3 prose messages
+	// (including an assistant prose message).
+	code, body := getJSON("/api/sessions/agy-" + convID + "?limit=40")
+	if code != http.StatusOK {
+		t.Fatalf("external get status=%d want 200", code)
+	}
+	extMsgs := body["messages"].([]any)
+	proseCount := 0
+	assistantProse := 0
+	for _, raw := range extMsgs {
+		m := raw.(map[string]any)
+		txt := strings.TrimSpace(strField(m, "text"))
+		if txt != "" {
+			proseCount++
+			if strField(m, "role") == "assistant" {
+				assistantProse++
+			}
+		}
+	}
+	if proseCount < 3 || assistantProse < 1 {
+		t.Fatalf("expected >=3 prose messages & >=1 assistant prose, got prose=%d assistant=%d len=%d", proseCount, assistantProse, len(extMsgs))
+	}
+
+	// 2. Managed active session with 45 in-progress tool steps: must trim in-progress
+	// spans BEFORE windowing so win.Messages is NOT wiped empty, and must include
+	// "Current active prompt" plus prior actual Gemini replies.
+	managed, err := srv.sessions.create("agy", rootDir, "", "", "Active tool heavy", convID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.sessions.appendMessage(managed.ID, Message{Role: "user", Text: "Current active prompt", CreatedAt: activeStart}); err != nil {
+		t.Fatal(err)
+	}
+	run, err := srv.runs.start(managed.ID, func() {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run.mu.Lock()
+	run.started = activeStart
+	run.mu.Unlock()
+	defer srv.runs.finish(managed.ID, run)
+
+	code2, body2 := getJSON("/api/sessions/" + managed.ID + "?limit=40&min_prose=3")
+	if code2 != http.StatusOK {
+		t.Fatalf("managed active get status=%d want 200", code2)
+	}
+	activeMsgs := body2["messages"].([]any)
+	if len(activeMsgs) == 0 {
+		t.Fatalf("managed active session returned empty messages after in-progress tail trim")
+	}
+	var gotTexts []string
+	for _, raw := range activeMsgs {
+		m := raw.(map[string]any)
+		if txt := strings.TrimSpace(strField(m, "text")); txt != "" {
+			gotTexts = append(gotTexts, strField(m, "role")+":"+txt)
+		}
+	}
+	if len(gotTexts) < 3 {
+		t.Fatalf("expected >=3 actual messages above live active run, got %v", gotTexts)
+	}
+	if gotTexts[len(gotTexts)-1] != "user:Current active prompt" {
+		t.Fatalf("expected last historical message before live run to be user prompt, got %v", gotTexts)
+	}
+
+	// 3. Hard-cap fallback: 260 consecutive tool-only steps (> maxAutoExpandMessages)
+	// still surfaces at least 1 actual prose message instead of an empty tool wall.
+	convDeep := "conv-deep-tools-2"
+	dDir := filepath.Join(base, "brain", convDeep, ".system_generated", "logs")
+	if err := os.MkdirAll(dDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var deepLines []string
+	deepLines = append(deepLines, `{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-29T20:00:00Z","content":"<USER_REQUEST>Deep task</USER_REQUEST>"}`)
+	deepLines = append(deepLines, `{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-29T20:00:01Z","content":"Starting deep audit now."}`)
+	for i := 0; i < 260; i++ {
+		deepLines = append(deepLines, `{"step_index":`+itoa(2+i)+`,"type":"PLANNER_RESPONSE","created_at":"2026-12-29T20:01:00Z","content":"","tool_calls":[{"name":"run_command","args":{"CommandLine":"step"}}]}`)
+	}
+	if err := os.WriteFile(filepath.Join(dDir, "transcript.jsonl"), []byte(strings.Join(deepLines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dCode, dBody := getJSON("/api/sessions/agy-" + convDeep + "?limit=40&min_prose=3")
+	if dCode != http.StatusOK {
+		t.Fatalf("deep get status=%d want 200", dCode)
+	}
+	deepMsgs := dBody["messages"].([]any)
+	foundDeepProse := false
+	for _, raw := range deepMsgs {
+		m := raw.(map[string]any)
+		if strField(m, "text") == "Starting deep audit now." {
+			foundDeepProse = true
+			break
+		}
+	}
+	if !foundDeepProse {
+		t.Fatalf("expected hard-cap fallback to include latest prose message across 260 tool steps, got %d messages", len(deepMsgs))
+	}
+
+	// 4. Local JSONL history (Codex/Grok) also expands past tool-only steps.
+	codexSess, err := srv.sessions.create("codex", rootDir, "", "", "Codex tool heavy", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = srv.sessions.appendMessage(codexSess.ID, Message{Role: "user", Text: "Fix build"})
+	_ = srv.sessions.appendMessage(codexSess.ID, Message{Role: "assistant", Text: "Inspecting compiler output."})
+	for i := 0; i < 50; i++ {
+		_ = srv.sessions.appendMessage(codexSess.ID, Message{Role: "assistant", Text: "", Tools: []ToolEntry{{Name: "shell", Status: "done"}}})
+	}
+	cxCode, cxBody := getJSON("/api/sessions/" + codexSess.ID + "?limit=40&min_prose=3")
+	if cxCode != http.StatusOK {
+		t.Fatalf("codex get status=%d want 200", cxCode)
+	}
+	cxMsgs := cxBody["messages"].([]any)
+	if len(cxMsgs) != 52 {
+		t.Fatalf("expected local history window to expand to all 52 messages to include prose, got %d", len(cxMsgs))
+	}
+
+	// 5. Invalid min_prose values are rejected with 400.
+	for _, bad := range []string{"?min_prose=-1", "?min_prose=25", "?min_prose=abc"} {
+		bCode, _ := getJSON("/api/sessions/agy-" + convID + bad)
+		if bCode != http.StatusBadRequest {
+			t.Fatalf("%s got status %d want 400", bad, bCode)
+		}
+	}
+}

@@ -4093,7 +4093,7 @@
     }
     try {
       const res = await apiFetch(
-        `/api/sessions/${encodeURIComponent(sessionId)}?limit=${MESSAGE_PAGE_SIZE}&before=${before}`
+        `/api/sessions/${encodeURIComponent(sessionId)}?limit=${MESSAGE_PAGE_SIZE}&before=${before}&min_prose=2`
       );
       if (myToken !== state.viewToken) return;
       if (!res.ok) {
@@ -4581,7 +4581,7 @@
 
     try {
       const res = await apiFetch(
-        `/api/sessions/${encodeURIComponent(motherId)}/subagents/${encodeURIComponent(subId)}?limit=${MESSAGE_PAGE_SIZE}`,
+        `/api/sessions/${encodeURIComponent(motherId)}/subagents/${encodeURIComponent(subId)}?limit=${MESSAGE_PAGE_SIZE}&min_prose=3`,
         { signal: ac.signal }
       );
       if (seq !== state.subagentViewSeq || viewSeq !== state.viewToken || state.viewingSubagentId !== subId) return;
@@ -4636,7 +4636,7 @@
     const before = state.subagentViewNextBefore;
     try {
       const res = await apiFetch(
-        `/api/sessions/${encodeURIComponent(motherId)}/subagents/${encodeURIComponent(subId)}?limit=${MESSAGE_PAGE_SIZE}&before=${before}`
+        `/api/sessions/${encodeURIComponent(motherId)}/subagents/${encodeURIComponent(subId)}?limit=${MESSAGE_PAGE_SIZE}&before=${before}&min_prose=2`
       );
       if (viewSeq !== state.viewToken || state.viewingSubagentId !== subId || !res.ok) return;
       const data = await res.json().catch(() => ({}));
@@ -5666,7 +5666,7 @@
 
     try {
       const res = await apiFetch(
-        `/api/sessions/${encodeURIComponent(id)}?limit=${MESSAGE_PAGE_SIZE}`,
+        `/api/sessions/${encodeURIComponent(id)}?limit=${MESSAGE_PAGE_SIZE}&min_prose=3`,
         { signal: ac.signal }
       );
       if (ac.signal.aborted || viewSeq !== state.viewToken) return;
@@ -6342,7 +6342,7 @@
         }
         try {
           const revision = selectionRevision;
-          const res = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}?limit=${MESSAGE_PAGE_SIZE}`);
+          const res = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}?limit=${MESSAGE_PAGE_SIZE}&min_prose=3`);
           if (expectedToken !== state.viewToken) return "switched";
           if (!res.ok) {
             updateLiveRun({ reconnecting: true });
