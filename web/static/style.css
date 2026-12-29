@@ -353,7 +353,8 @@ body {
 .status-filter-btn.selected {
   background: var(--bg-surface);
   color: var(--ink-primary);
-  font-weight: 600;
+  font-weight: 650;
+  box-shadow: inset 0 0 0 1.5px var(--ink-primary);
 }
 
 .status-filter-count {
@@ -393,12 +394,14 @@ body {
 }
 
 .session-group-running-dot {
-  width: 5px;
-  height: 5px;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
-  background: var(--accent-amber);
-  will-change: transform, opacity;
-  animation: live-pulse 1.5s ease-in-out infinite;
+  border: 2px solid var(--accent-amber);
+  border-top-color: transparent;
+  background: transparent;
+  flex-shrink: 0;
+  animation: mbx-spin 1s linear infinite;
 }
 
 .session-group-count {
@@ -445,7 +448,12 @@ body {
 
 .session-item.active {
   background: var(--bg-surface);
-  border-left-color: var(--accent-amber);
+  border-left-color: var(--ink-primary);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+
+.session-item.active .session-item-title {
+  font-weight: 650;
 }
 
 .session-item-title {
@@ -573,11 +581,23 @@ body {
 }
 
 .session-group-done-dot {
-  width: 7px;
-  height: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 13px;
+  height: 13px;
   border-radius: 50%;
-  background: var(--status-ok);
+  border: 1.5px solid var(--status-ok);
+  background: transparent;
+  color: var(--status-ok);
   flex-shrink: 0;
+}
+
+.session-group-done-dot::after {
+  content: "✓";
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
 }
 
 .pinned-finished-actions {
@@ -755,16 +775,19 @@ body {
 .harness-pill.agy {
   color: var(--badge-agy);
   background: rgba(123, 166, 214, 0.14);
+  border: 1px solid rgba(123, 166, 214, 0.45);
 }
 
 .harness-pill.codex {
   color: var(--badge-codex);
   background: rgba(114, 179, 155, 0.14);
+  border: 1px dashed rgba(114, 179, 155, 0.55);
 }
 
 .harness-pill.grok {
   color: var(--badge-grok);
   background: rgba(212, 155, 106, 0.16);
+  border: 1.5px solid rgba(212, 155, 106, 0.6);
 }
 
 .terminal-pill {
@@ -985,12 +1008,14 @@ body {
 }
 
 .activity-live-dot {
-  width: 7px;
-  height: 7px;
+  width: 9px;
+  height: 9px;
   border-radius: 50%;
-  background: var(--accent-amber);
+  border: 1.8px solid var(--accent-amber);
+  border-top-color: transparent;
+  background: transparent;
   flex-shrink: 0;
-  animation: live-pulse 1.35s ease-in-out infinite;
+  animation: mbx-spin 0.95s linear infinite;
 }
 
 .activity-summary-text {
@@ -1156,13 +1181,19 @@ body {
 .msg-error .msg-bubble {
   width: 100%;
   background: rgba(212, 106, 106, 0.1);
-  border: 1px solid rgba(212, 106, 106, 0.35);
+  border: 1px solid rgba(212, 106, 106, 0.45);
+  border-left: 3px dashed var(--status-err);
   border-radius: 8px;
   padding: 10px 13px;
   color: #f0b2b2;
   font-size: 13.5px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.msg-error .msg-bubble::before {
+  content: "! ";
+  font-weight: 800;
 }
 
 .msg-images {
@@ -1210,6 +1241,12 @@ body {
 .status-line.running[data-phase="streaming"] .status-dot {
   background: var(--badge-codex);
   animation-name: live-pulse-teal;
+}
+
+@keyframes mbx-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 @keyframes live-pulse {
@@ -1806,8 +1843,9 @@ body {
 
 .compact-seg-btn.selected {
   background: rgba(217, 155, 67, 0.18);
-  color: var(--accent-amber);
-  font-weight: 600;
+  color: var(--ink-primary);
+  font-weight: 650;
+  box-shadow: inset 0 0 0 1.5px var(--ink-primary);
 }
 
 .attach-chip {
@@ -2692,9 +2730,10 @@ a:focus-visible {
 }
 
 .seg-btn.selected {
-  border-color: var(--accent-amber);
+  border: 1.5px solid var(--ink-primary);
   color: var(--ink-primary);
-  background: rgba(217, 155, 67, 0.14);
+  font-weight: 650;
+  background: rgba(217, 155, 67, 0.16);
 }
 
 .seg-btn:disabled {
@@ -2706,6 +2745,13 @@ a:focus-visible {
   margin: 0;
   font-size: 13px;
   color: #f0b2b2;
+  padding-left: 8px;
+  border-left: 2px dashed var(--status-err);
+}
+
+.form-error::before {
+  content: "! ";
+  font-weight: 800;
 }
 
 .modal-actions {
@@ -3047,9 +3093,10 @@ a:focus-visible {
 }
 
 .thread-tab.active {
-  background: rgba(217, 155, 67, 0.16);
-  border-color: rgba(217, 155, 67, 0.55);
-  color: #f4e2c2;
+  background: rgba(217, 155, 67, 0.18);
+  border: 1.5px solid var(--ink-primary);
+  color: var(--ink-primary);
+  font-weight: 650;
 }
 
 .thread-tab-label {
@@ -3059,24 +3106,49 @@ a:focus-visible {
 }
 
 .thread-tab-dot {
-  width: 7px;
-  height: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 11px;
+  height: 11px;
   border-radius: 50%;
-  background: var(--ink-subtle);
+  border: 1.5px solid var(--ink-subtle);
+  background: transparent;
+  color: var(--ink-subtle);
   flex-shrink: 0;
 }
 
 .thread-tab-dot.running {
-  background: var(--accent-amber);
-  animation: live-pulse 1.35s ease-in-out infinite;
+  border: 1.8px solid var(--accent-amber);
+  border-top-color: transparent;
+  background: transparent;
+  animation: mbx-spin 0.95s linear infinite;
 }
 
 .thread-tab-dot.done {
-  background: var(--status-ok);
+  border-color: var(--status-ok);
+  color: var(--status-ok);
+}
+
+.thread-tab-dot.done::after {
+  content: "✓";
+  font-size: 8px;
+  font-weight: 700;
+  line-height: 1;
 }
 
 .thread-tab-dot.error {
+  border-radius: 3px;
+  border-color: var(--status-err, #d46a6a);
   background: var(--status-err, #d46a6a);
+  color: var(--bg-canvas);
+}
+
+.thread-tab-dot.error::after {
+  content: "!";
+  font-size: 8.5px;
+  font-weight: 800;
+  line-height: 1;
 }
 
 .subagent-view-banner {
@@ -3228,9 +3300,12 @@ a:focus-visible {
 }
 
 .subagents-panel.has-running .subagents-dot {
-  background: var(--accent-amber);
-  will-change: transform, opacity;
-  animation: live-pulse 1.6s ease-in-out infinite;
+  width: 9px;
+  height: 9px;
+  border: 1.8px solid var(--accent-amber);
+  border-top-color: transparent;
+  background: transparent;
+  animation: mbx-spin 0.95s linear infinite;
 }
 
 .subagents-title {
@@ -3302,29 +3377,54 @@ a:focus-visible {
 }
 
 .subagent-status-dot {
-  width: 7px;
-  height: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
   border-radius: 50%;
+  border: 1.5px solid var(--ink-subtle);
+  background: transparent;
+  color: var(--ink-subtle);
   flex-shrink: 0;
-  background: var(--ink-subtle);
 }
 
 .subagent-card[data-status="running"] .subagent-status-dot {
-  background: var(--accent-amber);
-  animation: live-pulse 1.6s ease-in-out infinite;
+  border: 1.8px solid var(--accent-amber);
+  border-top-color: transparent;
+  background: transparent;
+  animation: mbx-spin 0.95s linear infinite;
 }
 
 .subagent-card[data-status="waiting"] .subagent-status-dot {
-  background: var(--badge-agy);
-  animation: live-pulse 1.8s ease-in-out infinite;
+  border: 1.6px dashed var(--badge-agy);
+  background: transparent;
 }
 
 .subagent-card[data-status="done"] .subagent-status-dot {
-  background: var(--status-ok);
+  border-color: var(--status-ok);
+  color: var(--status-ok);
+}
+
+.subagent-card[data-status="done"] .subagent-status-dot::after {
+  content: "✓";
+  font-size: 8.5px;
+  font-weight: 700;
+  line-height: 1;
 }
 
 .subagent-card[data-status="error"] .subagent-status-dot {
+  border-radius: 3px;
+  border-color: var(--status-err);
   background: var(--status-err);
+  color: var(--bg-canvas);
+}
+
+.subagent-card[data-status="error"] .subagent-status-dot::after {
+  content: "!";
+  font-size: 9px;
+  font-weight: 800;
+  line-height: 1;
 }
 
 .subagent-role {
@@ -4174,6 +4274,8 @@ a:focus-visible {
   .stream-cursor,
   .status-dot,
   .activity-live-dot,
+  .session-group-running-dot,
+  .thread-tab-dot.running,
   .subagents-dot,
   .subagent-status-dot,
   .mic-btn.listening,
