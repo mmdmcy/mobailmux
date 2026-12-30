@@ -101,6 +101,44 @@ async function test(browser) {
       document.activeElement.blur();
       visualViewport.dispatchEvent(new Event("resize"));
     });
+    await page.waitForFunction(() => document.querySelector(".app-shell").clientHeight > 800);
+
+    // Late iOS keyboard shrink (>300ms after focusin, with no visualViewport resize event):
+    // composer must still move above the keyboard rather than stay hidden underneath.
+    await page.focus("#prompt-input");
+    await page.waitForTimeout(300);
+    await page.evaluate(() => {
+      Object.defineProperty(visualViewport, "height", { value: 440, configurable: true });
+    });
+    await page.waitForFunction(() => document.querySelector(".app-shell").clientHeight === 440, { timeout: 1500 });
+    const lateBox = await page.locator("#prompt-input").boundingBox();
+    assert.ok(lateBox.y + lateBox.height <= 440, "late keyboard hid message field at " + lateBox.y);
+    await page.evaluate(() => {
+      delete visualViewport.height;
+      document.activeElement.blur();
+      visualViewport.dispatchEvent(new Event("resize"));
+    });
+    await page.waitForFunction(() => document.querySelector(".app-shell").clientHeight > 800);
+
+    // Boot recovery: if initial app.js fails on iOS wake, boot.js retries and hydrates the app.
+    const recoveryPage = await context.newPage();
+    recoveryPage.setDefaultTimeout(5000);
+    recoveryPage.on("pageerror", err => errors.push(err.message));
+    let blockedInitialApp = false;
+    await recoveryPage.route("**/app.js*", route => {
+      const reqUrl = route.request().url();
+      if (!blockedInitialApp && !reqUrl.includes("retry=")) {
+        blockedInitialApp = true;
+        return route.abort("failed");
+      }
+      return route.continue();
+    });
+    await recoveryPage.goto(url);
+    assert.equal(blockedInitialApp, true, "expected initial app.js load to be aborted");
+    await recoveryPage.waitForFunction(() => Boolean(window.__mbxWeb), { timeout: 4000 });
+    await recoveryPage.waitForSelector("#btn-menu");
+    await recoveryPage.close();
+
     await page.click("#chat-model-label");
     await page.waitForSelector("#codex-controls");
     await page.click("#chat-model-label");

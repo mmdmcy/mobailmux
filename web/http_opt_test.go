@@ -76,7 +76,7 @@ func TestGzipMiddlewareAndStaticETag(t *testing.T) {
 		t.Fatalf("304 should not set Content-Encoding, got %q", got)
 	}
 
-	// 3. Unversioned /sw.js keeps no-cache and still supports ETag.
+	// 3. Unversioned /sw.js and /boot.js keep no-cache; versioned /boot.js is immutable.
 	reqSW := httptest.NewRequest(http.MethodGet, "/sw.js", nil)
 	recSW := httptest.NewRecorder()
 	h.ServeHTTP(recSW, reqSW)
@@ -85,6 +85,12 @@ func TestGzipMiddlewareAndStaticETag(t *testing.T) {
 	}
 	if recSW.Header().Get("ETag") == "" {
 		t.Fatal("missing ETag on /sw.js")
+	}
+	reqBootVer := httptest.NewRequest(http.MethodGet, "/boot.js?v=17", nil)
+	recBootVer := httptest.NewRecorder()
+	h.ServeHTTP(recBootVer, reqBootVer)
+	if recBootVer.Code != http.StatusOK || !strings.Contains(recBootVer.Header().Get("Cache-Control"), "immutable") {
+		t.Fatalf("GET /boot.js?v=17 status=%d cache-control=%q", recBootVer.Code, recBootVer.Header().Get("Cache-Control"))
 	}
 
 	// 4. PNG icons bypass gzip.

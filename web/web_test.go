@@ -994,7 +994,15 @@ func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 		"static/sw.js": {
 			"mbx-web-shell-__MBX_SHELL__",
 			"/auth/",
+			"/boot.js?v=__MBX_SHELL__",
+			"fetchWithRetry",
+			"isValidAssetResponse",
 			"Response.error()",
+		},
+		"static/boot.js": {
+			"window.__mbxWeb",
+			"/app.js?v=__MBX_SHELL__",
+			"mbx-boot-recovery",
 		},
 		"static/style.css": {
 			"--app-top",
@@ -1043,6 +1051,7 @@ func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 			"id=\"app-version-tag\"",
 			"id=\"btn-auth-sso\"",
 			"placeholder=\"Message...\"",
+			"/boot.js?v=__MBX_SHELL__",
 		},
 		"static/app.js": {
 			"visualViewport",
@@ -1075,6 +1084,9 @@ func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 			"buildContextNotice",
 			"handleMessagesWrapResize",
 			"ResizeObserver",
+			"verifyServerReachableForReload",
+			"hadController",
+			"idleViewportHeight",
 		},
 	}
 
@@ -1148,7 +1160,7 @@ func TestHealthAndAPIIncludeShellVersionHeader(t *testing.T) {
 
 	// Served static assets must have __MBX_SHELL__ resolved to the exact embedded shell tag.
 	shellTag := embeddedShellTag()
-	for _, path := range []string{"/", "/sw.js", "/app.js"} {
+	for _, path := range []string{"/", "/sw.js", "/app.js", "/boot.js"} {
 		r, err := http.Get(ts.URL + path)
 		if err != nil {
 			t.Fatalf("GET %s: %v", path, err)

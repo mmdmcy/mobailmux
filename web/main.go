@@ -554,9 +554,9 @@ func (s *server) handler() http.Handler {
 			http.Redirect(w, r, "/auth/oidc/start", http.StatusSeeOther)
 			return
 		}
-		if (p == "/app.js" || p == "/style.css") && r.URL.Query().Get("v") != "" {
+		if (p == "/app.js" || p == "/boot.js" || p == "/style.css") && r.URL.Query().Get("v") != "" {
 			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-		} else if p == "/" || p == "/index.html" || p == "/app.js" || p == "/style.css" || p == "/sw.js" {
+		} else if p == "/" || p == "/index.html" || p == "/app.js" || p == "/boot.js" || p == "/style.css" || p == "/sw.js" {
 			w.Header().Set("Cache-Control", "no-cache")
 		} else if strings.HasPrefix(p, "/icon") {
 			w.Header().Set("Cache-Control", "public, max-age=86400")

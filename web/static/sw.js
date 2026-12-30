@@ -2,6 +2,7 @@ const SHELL_CACHE = "mbx-web-shell-__MBX_SHELL__";
 const CORE_ASSETS = [
   "/style.css?v=__MBX_SHELL__",
   "/app.js?v=__MBX_SHELL__",
+  "/boot.js?v=__MBX_SHELL__",
 ];
 const OPTIONAL_ASSETS = [
   "/manifest.webmanifest",
@@ -12,13 +13,57 @@ const OPTIONAL_ASSETS = [
   "/icon-maskable-512.png",
 ];
 const SHELL_ASSETS = [...CORE_ASSETS, ...OPTIONAL_ASSETS];
+const RETRY_DELAYS_MS = [350, 900];
 
 function isCacheFirstAsset(url) {
   const p = url.pathname;
-  if ((p === "/style.css" || p === "/app.js") && url.searchParams.has("v")) {
+  if ((p === "/style.css" || p === "/app.js" || p === "/boot.js") && url.searchParams.has("v")) {
     return true;
   }
   return p === "/icon.svg" || p.startsWith("/icon-");
+}
+
+function isValidAssetResponse(url, res) {
+  if (!res || !res.ok) return false;
+  const ct = String(res.headers.get("content-type") || "").toLowerCase();
+  const p = url.pathname;
+  if (p.endsWith(".js") && ct.includes("text/html")) return false;
+  if (p.endsWith(".css") && ct.includes("text/html")) return false;
+  return true;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function fetchWithRetry(req) {
+  let lastErr = null;
+  for (let i = 0; i <= RETRY_DELAYS_MS.length; i++) {
+    try {
+      const res = await fetch(req);
+      if (res.status !== 502 && res.status !== 503 && res.status !== 504) {
+        return res;
+      }
+      if (i === RETRY_DELAYS_MS.length) return res;
+    } catch (err) {
+      lastErr = err;
+      if (i === RETRY_DELAYS_MS.length) throw lastErr;
+    }
+    await sleep(RETRY_DELAYS_MS[i]);
+  }
+  throw lastErr || new Error("fetch failed");
+}
+
+async function matchShellCache(req) {
+  try {
+    const cache = await caches.open(SHELL_CACHE);
+    const hit = await cache.match(req);
+    if (hit) return { cache, hit };
+    const anyHit = await caches.match(req);
+    return { cache, hit: anyHit || null };
+  } catch {
+    return { cache: null, hit: null };
+  }
 }
 
 self.addEventListener("install", (event) => {
@@ -45,32 +90,36 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin) return;
   // Never intercept API, auth/OIDC, or uploaded media requests.
   if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/auth/")) return;
+  if (url.searchParams.has("retry")) return;
   if (req.mode === "navigate") return;
 
   if (isCacheFirstAsset(url)) {
-    event.respondWith(
-      caches.open(SHELL_CACHE).then((cache) =>
-        cache.match(req).then((cached) => {
-          if (cached) return cached;
-          return fetch(req).then((res) => {
-            if (res.ok) cache.put(req, res.clone());
-            return res;
-          });
-        })
-      )
-    );
+    event.respondWith((async () => {
+      const { cache, hit } = await matchShellCache(req);
+      if (hit && isValidAssetResponse(url, hit)) return hit;
+      try {
+        const res = await fetchWithRetry(req);
+        if (cache && isValidAssetResponse(url, res)) {
+          cache.put(req, res.clone()).catch(() => {});
+        }
+        return res;
+      } catch {
+        if (hit) return hit;
+        return Response.error();
+      }
+    })());
     return;
   }
 
   event.respondWith(
-    fetch(req)
+    fetchWithRetry(req)
       .then((res) => {
-        if (res.ok && SHELL_ASSETS.includes(url.pathname)) {
+        if (isValidAssetResponse(url, res) && SHELL_ASSETS.includes(url.pathname)) {
           const copy = res.clone();
-          caches.open(SHELL_CACHE).then((cache) => cache.put(req, copy));
+          caches.open(SHELL_CACHE).then((cache) => cache.put(req, copy)).catch(() => {});
         }
         return res;
       })
-      .catch(() => caches.match(req).then((cached) => cached || Response.error()))
+      .catch(() => caches.match(req).then((cached) => cached || Response.error()).catch(() => Response.error()))
   );
 });

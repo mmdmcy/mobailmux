@@ -402,6 +402,7 @@
   let pendingShellReload = false;
   let pendingShellTarget = "";
   let shellReloading = false;
+  let shellReloadChecking = false;
 
   function renderUpdatePill() {
     if (!el.btnUpdateApp) return;
@@ -420,18 +421,10 @@
     return true;
   }
 
-  function reloadIntoUpdatedShell(force = false) {
+  function performShellReload(target, recordGuard) {
     if (shellReloading) return;
-    if (!force && !canAutoReloadNow()) return;
-    const target = pendingShellTarget || "sw-controller";
-    if (!force) {
+    if (recordGuard) {
       try {
-        const prev = JSON.parse(sessionStorage.getItem(SHELL_RELOAD_GUARD_KEY) || "null");
-        if (prev && prev.v === target && Date.now() - Number(prev.at || 0) < 15000) {
-          pendingShellReload = false;
-          renderUpdatePill();
-          return;
-        }
         sessionStorage.setItem(SHELL_RELOAD_GUARD_KEY, JSON.stringify({ v: target, at: Date.now() }));
       } catch {
         // ignore storage errors
@@ -448,6 +441,77 @@
       }
     }
     window.location.reload();
+  }
+
+  async function waitForSwInstallIfAny(timeoutMs = 1800) {
+    const installing = state.swReg && state.swReg.installing;
+    if (!installing) return;
+    await new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        installing.removeEventListener("statechange", onState);
+        clearTimeout(timer);
+        resolve();
+      };
+      const onState = () => {
+        if (installing.state === "installed" || installing.state === "activated" || installing.state === "redundant") {
+          finish();
+        }
+      };
+      const timer = setTimeout(finish, timeoutMs);
+      installing.addEventListener("statechange", onState);
+      onState();
+    });
+  }
+
+  async function verifyServerReachableForReload(timeoutMs = 4000) {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), timeoutMs);
+    try {
+      const res = await fetch("/api/health", {
+        cache: "no-store",
+        credentials: "same-origin",
+        signal: ac.signal,
+      });
+      return res.ok;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function reloadIntoUpdatedShell(force = false) {
+    if (shellReloading) return;
+    const target = pendingShellTarget || "sw-controller";
+    if (force) {
+      performShellReload(target, false);
+      return;
+    }
+    if (shellReloadChecking || !canAutoReloadNow()) return;
+    try {
+      const prev = JSON.parse(sessionStorage.getItem(SHELL_RELOAD_GUARD_KEY) || "null");
+      if (prev && prev.v === target && Date.now() - Number(prev.at || 0) < 15000) {
+        pendingShellReload = false;
+        renderUpdatePill();
+        return;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    shellReloadChecking = true;
+    Promise.all([verifyServerReachableForReload(), waitForSwInstallIfAny()])
+      .then(([reachable]) => {
+        if (!reachable || shellReloading || document.visibilityState !== "visible" || !canAutoReloadNow()) {
+          return;
+        }
+        performShellReload(target, true);
+      })
+      .finally(() => {
+        shellReloadChecking = false;
+      });
   }
 
   function maybeApplyPendingReload() {
@@ -470,7 +534,10 @@
 
   function registerSW() {
     if (!("serviceWorker" in navigator)) return;
+    const hadController = Boolean(navigator.serviceWorker.controller);
     navigator.serviceWorker.addEventListener("controllerchange", () => {
+      // Ignore the initial claim on a fresh page load that had no previous SW controller.
+      if (!hadController) return;
       pendingShellReload = true;
       if (!pendingShellTarget) pendingShellTarget = "sw-controller";
       renderUpdatePill();
@@ -5406,7 +5473,10 @@
   }
 
   // --- Data loading ---
+  let bootstrapping = false;
   async function bootstrap() {
+    if (bootstrapping) return;
+    bootstrapping = true;
     try {
       await fetchAuthInfo();
       if (!state.authInfo.authenticated) {
@@ -5436,6 +5506,8 @@
       if (err && err.message !== "Authentication required") {
         setStatus(formatFetchError(err, "Could not connect to mbx-web."), true);
       }
+    } finally {
+      bootstrapping = false;
     }
   }
 
@@ -5869,7 +5941,13 @@
         return;
       }
       request.finish();
-      if (fromDialog) el.newDialog.close();
+      if (fromDialog) {
+        const activeInDialog = document.activeElement;
+        if (activeInDialog && el.newDialog.contains(activeInDialog) && activeInDialog.matches("input, textarea, select")) {
+          activeInDialog.blur();
+        }
+        el.newDialog.close();
+      }
       openDrawer(false);
       state.filter = el.sessionSearch.value = el.sessionAgent.value = "";
       ensureFolderExpandedForSession(data);
@@ -7331,9 +7409,12 @@
     let dismissedKeyboard = false;
     let wasKeyboardOpen = false;
     let rafId = 0;
+    let scrollResetPending = false;
     const vv0 = window.visualViewport;
     let lastVpW = vv0 ? Math.round(vv0.width) : window.innerWidth;
     let lastVpH = vv0 ? Math.round(vv0.height) : window.innerHeight;
+    let idleViewportWidth = Math.round(window.innerWidth);
+    let idleViewportHeight = Math.max(window.innerHeight, document.documentElement.clientHeight || 0);
 
     const applyViewport = () => {
       rafId = 0;
@@ -7341,14 +7422,45 @@
       const hasCoarsePointer = Boolean(window.matchMedia && window.matchMedia("(pointer: coarse)").matches);
       const isTouchMobile = window.innerWidth <= 820 && hasCoarsePointer;
       const isPinchZoomed = Boolean(vv && typeof vv.scale === "number" && vv.scale > 1.05);
+      const curWidth = Math.round(window.innerWidth);
+      if (Math.abs(curWidth - idleViewportWidth) > 40) {
+        idleViewportWidth = curWidth;
+        idleViewportHeight = Math.max(window.innerHeight, document.documentElement.clientHeight || 0);
+      }
+      if (
+        isTouchMobile &&
+        !promptFocused &&
+        !isPinchZoomed &&
+        vv &&
+        vv.height > 0 &&
+        Math.abs(window.innerHeight - vv.height) <= 80
+      ) {
+        idleViewportHeight = Math.max(
+          idleViewportHeight,
+          window.innerHeight,
+          document.documentElement.clientHeight || 0,
+          Math.round(vv.height)
+        );
+      }
+      const layoutHeight = isTouchMobile
+        ? Math.max(window.innerHeight, document.documentElement.clientHeight || 0, idleViewportHeight)
+        : window.innerHeight;
+      const heightDiff = vv && vv.height > 0 ? layoutHeight - vv.height : 0;
+      if (dismissedKeyboard && vv && vv.height > 0 && heightDiff <= 40) {
+        dismissedKeyboard = false;
+      }
       let kbOpen = false;
-      const vvShrunk = Boolean(!dismissedKeyboard && vv && vv.height > 0 && !isPinchZoomed && window.innerHeight - vv.height > 110);
+      const vvShrunk = Boolean(!dismissedKeyboard && vv && vv.height > 0 && !isPinchZoomed && heightDiff > 110);
+      let scrolledBack = false;
       if (vv && vv.height > 0) {
         kbOpen = vvShrunk || (isTouchMobile && promptFocused);
         // Safari and WKWebView can scroll the layout viewport when focusing or typing
         // in a bottom textarea; reset document scroll when not pinch-zoomed.
         if (!isPinchZoomed && (window.scrollY !== 0 || window.scrollX !== 0)) {
           window.scrollTo(0, 0);
+          scrolledBack = true;
+        } else {
+          scrollResetPending = false;
         }
         // Only pin explicit visualViewport height while a virtual keyboard shrinks
         // the viewport. When idle (especially in iOS standalone PWAs with
@@ -7369,6 +7481,9 @@
       } else {
         if (window.scrollY !== 0 || window.scrollX !== 0) {
           window.scrollTo(0, 0);
+          scrolledBack = true;
+        } else {
+          scrollResetPending = false;
         }
         el.app.classList.remove("viewport-sized");
         document.documentElement.style.removeProperty("--app-top");
@@ -7391,6 +7506,12 @@
       wasKeyboardOpen = kbOpen;
       lastVpW = vpW;
       lastVpH = vpH;
+      // window.scrollTo(0, 0) updates visualViewport.offsetTop asynchronously on iOS;
+      // re-read once on the next frame so --app-top never sticks at the pre-scroll offset.
+      if (scrolledBack && !scrollResetPending) {
+        scrollResetPending = true;
+        syncViewport();
+      }
     };
 
     const syncViewport = () => {
@@ -7433,6 +7554,8 @@
       if (event.target.matches("input, textarea, [contenteditable]")) {
         dismissedKeyboard = false;
         syncViewport();
+        scheduleVpSync(150);
+        scheduleVpSync(400);
       }
     });
     window.addEventListener("pagehide", dismissKeyboard);
@@ -7448,11 +7571,24 @@
     window.addEventListener("scroll", syncViewport, { passive: true });
     el.promptInput.addEventListener("focusin", () => {
       clearVpTimers();
+      dismissedKeyboard = false;
       promptFocused = true;
       applyViewport();
       scheduleVpSync(60);
-      scheduleVpSync(250);
+      scheduleVpSync(180);
+      scheduleVpSync(350);
+      scheduleVpSync(600);
+      scheduleVpSync(900);
     });
+    const resyncIfPromptFocused = () => {
+      if (document.activeElement === el.promptInput) {
+        dismissedKeyboard = false;
+        promptFocused = true;
+        syncViewport();
+      }
+    };
+    el.promptInput.addEventListener("input", resyncIfPromptFocused);
+    el.promptInput.addEventListener("click", resyncIfPromptFocused);
     el.promptInput.addEventListener("focusout", () => {
       clearVpTimers();
       // Delay clearing promptFocused slightly so tapping Send/Stop/Mic on iOS Safari
@@ -7464,7 +7600,18 @@
         }
       }, 180));
       scheduleVpSync(320);
+      scheduleVpSync(600);
     });
+    for (const dlg of [el.newDialog, el.settingsDialog, el.authDialog]) {
+      if (!dlg) continue;
+      dlg.addEventListener("close", () => {
+        dismissedKeyboard = false;
+        promptFocused = document.activeElement === el.promptInput;
+        syncViewport();
+        scheduleVpSync(120);
+        scheduleVpSync(350);
+      });
+    }
     applyViewport();
   }
 
@@ -8292,8 +8439,15 @@
     if (now - state.lastResumeAt < 250) return;
     state.lastResumeAt = now;
 
+    if (el.drawerScrim && el.sidebar && !el.sidebar.classList.contains("open")) {
+      el.drawerScrim.hidden = true;
+    }
     if (state.swReg) {
       state.swReg.update().catch(() => {});
+    }
+    if (!bootstrapping && !state.authInfo.authenticated && metaLoadedAt === 0 && state.sessions.length === 0 && (!el.authDialog || !el.authDialog.open)) {
+      bootstrap();
+      return;
     }
     maybeApplyPendingReload();
     scheduleSessionsRefresh();
