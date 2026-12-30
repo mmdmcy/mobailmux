@@ -323,6 +323,7 @@
     folderLimits: new Map(),
     justFinished: loadJustFinishedState(),
     sessionViewCache: new Map(), // LRU Map<sessionId, responseData> for instant chat switches
+    inFlightSends: new Map(), // Map<sessionId, Promise<string|null>> while POST /send awaits headers
     selectedCwd: "",
     cwdFilter: "",
     cwdActiveIdx: -1,
@@ -2624,7 +2625,7 @@
       state.dismissedTerminalNotices.delete(id);
       state.dismissedContextNotices.delete(id);
       if (state.activeSession && state.activeSession.id === id) {
-        beginViewTransition(null, { skipSaveDraft: true });
+        beginViewTransition(null, { skipSaveDraft: true, skipCacheSnapshot: true });
         setStreaming(false);
         state.activeId = null;
         state.activeSession = null;
@@ -5878,6 +5879,9 @@
 
   function beginViewTransition(nextId, opts = {}) {
     cancelCreate();
+    if (!opts.skipCacheSnapshot && state.activeId && state.activeId !== nextId) {
+      snapshotCurrentSessionView(state.activeId);
+    }
     if (state.activeId && el.messagesWrap && state.messages.length > 0) {
       state.scrollPositions.set(state.activeId, {
         atBottom: state.followBottom || isNearBottom(),
@@ -6002,6 +6006,46 @@
     }
   }
 
+  function snapshotCurrentSessionView(overrideId = "") {
+    const id = overrideId || state.activeId;
+    if (!id || !state.activeSession || state.loadingSession) return;
+    const baseMsgs = [];
+    let liveAssistant = null;
+    for (const m of state.messages) {
+      if (!m) continue;
+      if (m.live) {
+        liveAssistant = m;
+        continue;
+      }
+      baseMsgs.push({ ...m });
+    }
+    const isActive = Boolean(state.streaming || state.activeSession.active);
+    const snap = {
+      session: { ...state.activeSession, id: state.activeSession.id || id, active: isActive },
+      messages: baseMsgs,
+      active: isActive,
+      total_messages: Math.max(state.totalMessages || 0, baseMsgs.length),
+      has_more: Boolean(state.hasMoreMessages),
+      next_before: state.nextBefore || 0,
+      queued_messages: Array.isArray(state.queuedMessages) ? state.queuedMessages.slice() : [],
+      subagents: Array.isArray(state.subagents) ? state.subagents.slice() : [],
+    };
+    if (isActive && liveAssistant) {
+      const startedAtMs = state.liveRun ? state.liveRun.startedAtMs : Date.now();
+      snap.active_run = {
+        turn_id: state.turnId || "",
+        phase: (state.liveRun && state.liveRun.phase) || "starting",
+        current_tool: (state.liveRun && state.liveRun.currentTool) || "",
+        elapsed_sec: Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000)),
+        text: liveAssistant.text || "",
+        thinking: liveAssistant.thinking || "",
+        tools: Array.isArray(liveAssistant.tools) ? liveAssistant.tools.slice() : [],
+        usage: liveAssistant.usage || null,
+      };
+    }
+    cacheSessionView(id, snap);
+  }
+
   async function selectSession(id, keepScroll = false) {
     if (!id) return;
     let viewSeq;
@@ -6051,8 +6095,18 @@
     const timeout = setTimeout(() => ac.abort(), 15000);
 
     try {
+      let fetchId = id;
+      const pendingSend = state.inFlightSends.get(id);
+      if (pendingSend) {
+        const resolvedId = await Promise.race([
+          pendingSend.catch(() => null),
+          new Promise((resolve) => setTimeout(() => resolve(null), 5000)),
+        ]);
+        if (ac.signal.aborted || viewSeq !== state.viewToken) return;
+        if (resolvedId) fetchId = resolvedId;
+      }
       const res = await apiFetch(
-        `/api/sessions/${encodeURIComponent(id)}?limit=${MESSAGE_PAGE_SIZE}&min_prose=3`,
+        `/api/sessions/${encodeURIComponent(fetchId)}?limit=${MESSAGE_PAGE_SIZE}&min_prose=3`,
         { signal: ac.signal }
       );
       if (ac.signal.aborted || viewSeq !== state.viewToken) return;
@@ -7228,8 +7282,9 @@
     state.turnId = "";
     const detachThisStream = () => {
       streamDetached = true;
-      // A pending Stop needs the accepted turn ID even if the user switches chats.
-      if (state.stops.has(targetId) && start) start.then(() => ac.abort(), () => ac.abort());
+      // Wait for POST /send to reach the server before closing the SSE stream so
+      // switching chats right after pressing Send never aborts delivery.
+      if (start) start.then(() => ac.abort(), () => ac.abort());
       else ac.abort();
     };
     state.streamAbort = ac;
@@ -7240,6 +7295,7 @@
     const optimisticStartIso = new Date().toISOString();
     patchSessionInList(targetId, { active: true, active_at: optimisticStartIso, activity: null, updated_at: optimisticStartIso });
     startLiveRun({ startedAtMs: Date.now(), phase: "starting", currentTool: "", reconnecting: false });
+    snapshotCurrentSessionView(targetId);
     renderMessages();
     scrollToBottom(true);
 
@@ -7355,6 +7411,22 @@
       }
     };
 
+    let resolveSendGate = null;
+    const sendGate = new Promise((resolve) => {
+      resolveSendGate = resolve;
+    });
+    const finishSendGate = (resolvedId = null) => {
+      if (resolveSendGate) {
+        const fn = resolveSendGate;
+        resolveSendGate = null;
+        fn(resolvedId);
+      }
+      if (state.inFlightSends.get(targetId) === sendGate) {
+        state.inFlightSends.delete(targetId);
+      }
+    };
+    state.inFlightSends.set(targetId, sendGate);
+
     try {
       const sendPayload = {
         text,
@@ -7370,13 +7442,29 @@
 
       state.streamStart = start;
       const res = await start;
+      const serverSessId = res.ok ? (res.headers.get("X-Mbx-Session-Id") || targetId) : null;
       if (res.ok) {
         if (isStillCurrent()) state.turnId = res.headers.get("X-Mbx-Turn-Id") || "";
         // Clear draft as soon as the server confirms 200 OK even if the user switched away
         // mid-flight (prevents ghost duplicate draft when switching back).
         confirmServerReceipt();
-        if (isStillCurrent()) loadSessions(true);
+        if (serverSessId && serverSessId !== targetId) {
+          migrateDraft(targetId, serverSessId);
+          const cachedSnap = state.sessionViewCache.get(targetId);
+          if (cachedSnap && cachedSnap.session) {
+            cacheSessionView(targetId, {
+              ...cachedSnap,
+              session: { ...cachedSnap.session, id: serverSessId, source: "managed" },
+            });
+          }
+        } else if (isStillCurrent()) {
+          snapshotCurrentSessionView(serverSessId || targetId);
+        }
+        loadSessions(true);
+      } else {
+        state.sessionViewCache.delete(targetId);
       }
+      finishSendGate(serverSessId);
 
       if (!isStillCurrent()) {
         wasDetached = true;
@@ -7628,6 +7716,7 @@
         needsRecovery = true;
       }
     } finally {
+      finishSendGate(null);
       if (renderTimer) {
         clearTimeout(renderTimer);
         renderTimer = null;
@@ -8674,7 +8763,7 @@
         setStatus("Could not sign out. Check connection and try again.", true);
         return;
       }
-      beginViewTransition(null, { skipSaveDraft: true, skipRestoreDraft: true });
+      beginViewTransition(null, { skipSaveDraft: true, skipRestoreDraft: true, skipCacheSnapshot: true });
       setStreaming(false);
       clearAllDrafts();
       endCallMode();

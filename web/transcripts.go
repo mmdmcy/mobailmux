@@ -1645,6 +1645,36 @@ func trimInProgressAgySpans(spans []transcriptMsgSpan, cutoff time.Time) []trans
 	return spans[:end]
 }
 
+// appendPendingLocalUserSpan appends the just-sent local user prompt while an
+// active mbx-web turn is starting up and agy has not written USER_INPUT to
+// transcript.jsonl yet. Once agy records the matching tail USER_INPUT, this is
+// a no-op so the user message is never duplicated.
+func appendPendingLocalUserSpan(spans []transcriptMsgSpan, history []historySpan, cutoff time.Time) []transcriptMsgSpan {
+	if cutoff.IsZero() || len(history) == 0 {
+		return spans
+	}
+	last := history[len(history)-1]
+	cutoffNano := cutoff.UnixNano()
+	if last.userAt == 0 || last.userAt < cutoffNano {
+		return spans
+	}
+	if len(spans) > 0 {
+		tail := spans[len(spans)-1]
+		if tail.userAt >= cutoffNano && (tail.local || (last.promptHash != 0 && tail.promptHash == last.promptHash) || tail.userAt >= last.userAt) {
+			return spans
+		}
+	}
+	return append(spans, transcriptMsgSpan{
+		main:       last.byteSpan,
+		local:      true,
+		userAt:     last.userAt,
+		createdAt:  last.createdAt,
+		promptHash: last.promptHash,
+		hasText:    true,
+		oversized:  last.oversized,
+	})
+}
+
 func readManagedAgyWindow(base, conversationID string, limit int, hasBefore bool, before int, localPath string, history []historySpan) (messageWindow, error) {
 	return readManagedAgyWindowWithOptions(base, conversationID, limit, hasBefore, before, 0, time.Time{}, localPath, history)
 }
@@ -1661,6 +1691,7 @@ func readManagedAgyWindowWithOptions(base, conversationID string, limit int, has
 	spans = mergeStoppedTurns(spans, history)
 	if !hasBefore && !inProgressCutoff.IsZero() {
 		spans = trimInProgressAgySpans(spans, inProgressCutoff)
+		spans = appendPendingLocalUserSpan(spans, history, inProgressCutoff)
 	}
 	total := len(spans)
 	start, end, _, _ := computeWindowBounds(total, limit, hasBefore, before)
