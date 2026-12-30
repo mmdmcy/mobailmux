@@ -1408,6 +1408,28 @@ func (s *server) handleGetSessionSubagent(w http.ResponseWriter, r *http.Request
 
 func (s *server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	emptyOnly := r.URL.Query().Get("empty_only") == "1" || r.URL.Query().Get("empty_only") == "true"
+	if emptyOnly {
+		if !s.runs.tryBeginEmptyDelete(id) {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "Conversation is active or has queued messages. Refreshing list."})
+			return
+		}
+		defer s.runs.endDelete(id)
+		if err := s.sessions.deleteIfEmpty(id); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
+				return
+			}
+			if errors.Is(err, errSessionNotEmpty) {
+				writeJSON(w, http.StatusConflict, map[string]string{"error": "Conversation is no longer empty. Refreshing list."})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to delete session"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
 	s.runs.beginDelete(id)
 	defer s.runs.endDelete(id)
 	if run := s.runs.cancelTurn(id, "", false); run != nil {

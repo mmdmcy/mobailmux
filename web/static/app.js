@@ -76,6 +76,46 @@
     }
   }
 
+  const NEW_DRAFT_KEY = "__new__";
+
+  function sanitizeDraftImages(list) {
+    if (!Array.isArray(list)) return [];
+    const out = [];
+    for (const img of list) {
+      if (!img || typeof img !== "object") continue;
+      const id = typeof img.id === "string" ? img.id.trim() : "";
+      const url = typeof img.url === "string" ? img.url.trim() : "";
+      if (!id || !url || !url.startsWith("/")) continue;
+      out.push({
+        id,
+        url,
+        name: typeof img.name === "string" ? img.name : "",
+        mime: typeof img.mime === "string" ? img.mime : "",
+      });
+    }
+    return out;
+  }
+
+  function serializeDraftValue(draft) {
+    const text = draft && typeof draft.text === "string" ? draft.text : "";
+    const images = sanitizeDraftImages(draft && draft.images);
+    if (!images.length) return text;
+    return { text, images };
+  }
+
+  function draftsEqual(a, b) {
+    const at = a && typeof a.text === "string" ? a.text : "";
+    const bt = b && typeof b.text === "string" ? b.text : "";
+    if (at !== bt) return false;
+    const ai = sanitizeDraftImages(a && a.images);
+    const bi = sanitizeDraftImages(b && b.images);
+    if (ai.length !== bi.length) return false;
+    for (let i = 0; i < ai.length; i++) {
+      if (ai[i].id !== bi[i].id || ai[i].url !== bi[i].url) return false;
+    }
+    return true;
+  }
+
   function loadStoredDrafts() {
     const map = new Map();
     try {
@@ -84,8 +124,15 @@
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         for (const [k, v] of Object.entries(parsed)) {
-          if (typeof k === "string" && typeof v === "string" && v !== "") {
+          if (typeof k !== "string" || !k) continue;
+          if (typeof v === "string" && v !== "") {
             map.set(k, { text: v, images: [] });
+          } else if (v && typeof v === "object" && !Array.isArray(v)) {
+            const text = typeof v.text === "string" ? v.text : "";
+            const images = sanitizeDraftImages(v.images);
+            if (text !== "" || images.length > 0) {
+              map.set(k, { text, images });
+            }
           }
         }
       }
@@ -108,16 +155,18 @@
     try {
       const changed = new Set([...savedDrafts.keys(), ...draftsMap.keys()]);
       for (const id of changed) {
-        if (savedDrafts.get(id)?.text === draftsMap.get(id)?.text) changed.delete(id);
+        if (draftsEqual(savedDrafts.get(id), draftsMap.get(id))) changed.delete(id);
       }
       if (!changed.size) return;
       const merged = loadStoredDrafts();
       for (const id of changed) {
         const draft = draftsMap.get(id);
         merged.delete(id);
-        if (id && draft?.text) merged.set(id, draft);
+        const text = draft && typeof draft.text === "string" ? draft.text : "";
+        const images = sanitizeDraftImages(draft && draft.images);
+        if (id && (text || images.length)) merged.set(id, { text, images });
       }
-      const entries = [...merged].slice(-MAX_STORED_DRAFTS).map(([id, draft]) => [id, draft.text]);
+      const entries = [...merged].slice(-MAX_STORED_DRAFTS).map(([id, draft]) => [id, serializeDraftValue(draft)]);
       if (entries.length === 0) {
         localStorage.removeItem(DRAFTS_STORAGE_KEY);
       } else {
@@ -215,6 +264,10 @@
     statusErrorUntil: 0,
     drainingQueue: false,
     pendingImages: [], // {id, url, name, mime}
+    pendingUploads: new Map(), // Map<draftKey, number>
+    selectRetryCount: 0,
+    selectRetryTimer: null,
+    lightboxReturnFocus: null,
     drafts: new Map(savedDrafts), // Map<sessionId, { text, images }>
     pendingSubmissions: new Map(), // Map<sessionId, { text, images, draftRef }>
     openDisclosures: new Set(),
@@ -400,6 +453,7 @@
     newTitleInput: document.getElementById("new-title-input"),
     newError: document.getElementById("new-error"),
     lightbox: document.getElementById("lightbox"),
+    lightboxClose: document.getElementById("lightbox-close"),
     lightboxImg: document.getElementById("lightbox-img"),
   };
 
@@ -413,12 +467,32 @@
     el.btnUpdateApp.hidden = !pendingShellReload;
   }
 
+  function hasAnyDraftImages() {
+    if (Array.isArray(state.pendingImages) && state.pendingImages.length > 0) return true;
+    for (const draft of state.drafts.values()) {
+      if (draft && Array.isArray(draft.images) && draft.images.length > 0) return true;
+    }
+    return false;
+  }
+
+  function hasLocalDraft(sessionId) {
+    if (!sessionId) return false;
+    if (state.activeId === sessionId) {
+      if ((el.promptInput && el.promptInput.value.trim() !== "") || state.pendingImages.length > 0) {
+        return true;
+      }
+    }
+    const draft = state.drafts.get(sessionId);
+    return Boolean(draft && ((draft.text && draft.text.trim() !== "") || (Array.isArray(draft.images) && draft.images.length > 0)));
+  }
+
   function canAutoReloadNow() {
     if (shellReloading) return false;
     if (state.stops.size || state.streaming || state.recovering || voice.callActive || voice.dictating || state.editingQueueId) return false;
+    if (state.pendingUploads && state.pendingUploads.size > 0) return false;
     if (state.activeId && !state.followBottom) return false;
     if (el.promptInput && el.promptInput.value.trim() !== "") return false;
-    if (Array.isArray(state.pendingImages) && state.pendingImages.length > 0) return false;
+    if (hasAnyDraftImages()) return false;
     if (el.newDialog && el.newDialog.open) return false;
     if (el.settingsDialog && el.settingsDialog.open) return false;
     if (el.authDialog && el.authDialog.open) return false;
@@ -491,6 +565,11 @@
     if (shellReloading) return;
     const target = pendingShellTarget || "sw-controller";
     if (force) {
+      if (hasAnyDraftImages() || (state.pendingUploads && state.pendingUploads.size > 0)) {
+        if (!window.confirm("Some drafts contain attached images or active uploads. Reload anyway?")) {
+          return;
+        }
+      }
       performShellReload(target, false);
       return;
     }
@@ -679,9 +758,12 @@
   }
 
   function refreshSelectedActivity() {
+    const selected = state.sessions.find(s => s.id === state.activeId && s.active);
+    if (selected && !state.streaming && !state.streamAbort && !state.stops.has(state.activeId) && !state.loadingSession && !document.hidden) {
+      selectSession(state.activeId, true);
+    }
     const node = el.statusLine.querySelector(".status-activity");
     if (!node) return;
-    const selected = state.sessions.find(s => s.id === state.activeId && s.active);
     showActivity(node, selected?.activity, true);
   }
 
@@ -812,12 +894,29 @@
 
   function openDrawer(open) {
     if (open && voice.dictating) stopDictation();
+    const menuBtn = document.getElementById("btn-menu");
     el.sidebar.classList.remove("dragging");
     el.drawerScrim.classList.remove("dragging");
     el.sidebar.style.transform = "";
     el.drawerScrim.style.opacity = "";
     el.sidebar.classList.toggle("open", open);
-    if (!open) el.folderError.hidden = true;
+    if (isMobileDrawerLayout()) {
+      el.sidebar.inert = !open;
+    } else {
+      el.sidebar.inert = false;
+    }
+    if (menuBtn) {
+      menuBtn.setAttribute("aria-expanded", open ? "true" : "false");
+    }
+    if (!open) {
+      el.folderError.hidden = true;
+      if (isMobileDrawerLayout() && menuBtn && el.sidebar.contains(document.activeElement)) {
+        menuBtn.focus();
+      }
+    } else if (isMobileDrawerLayout()) {
+      const firstFocusable = el.sidebar.querySelector("button:not([disabled]), input:not([disabled]), select:not([disabled]), a[href]");
+      if (firstFocusable) firstFocusable.focus();
+    }
     el.drawerScrim.hidden = !open;
   }
 
@@ -828,6 +927,7 @@
     }
     if (open && voice.dictating) stopDictation();
     el.app.classList.toggle("sidebar-collapsed", !open);
+    el.sidebar.inert = !open;
     el.sidebar.classList.remove("open", "dragging");
     el.drawerScrim.classList.remove("dragging");
     el.sidebar.style.transform = "";
@@ -2324,6 +2424,7 @@
       const isSel = btn.dataset.status === state.statusFilter;
       btn.classList.toggle("selected", isSel);
       btn.setAttribute("aria-selected", isSel ? "true" : "false");
+      btn.tabIndex = isSel ? 0 : -1;
     });
   }
 
@@ -2390,9 +2491,16 @@
     }
   }
 
-  async function deleteSession(sess, { skipConfirm = false, skipReload = false } = {}) {
+  async function deleteSession(sess, { skipConfirm = false, skipReload = false, emptyOnly = false } = {}) {
     if (!sess || sess.source !== "managed") return false;
     const isEmpty = Boolean(sess.empty);
+    const enforceEmpty = emptyOnly || (skipConfirm && isEmpty);
+    if (enforceEmpty && hasLocalDraft(sess.id)) {
+      if (!skipReload) {
+        setStatus("Kept conversation because it has an unsent local draft.", true);
+      }
+      return false;
+    }
     if (!skipConfirm && !isEmpty) {
       const label = sess.title || "this conversation";
       if (!window.confirm(`Delete "${label}" from Mobailmux? (Tip: use Archive if you may want it back.)`)) {
@@ -2401,13 +2509,19 @@
     }
     const id = sess.id;
     try {
-      const res = await apiFetch(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" });
+      const url = `/api/sessions/${encodeURIComponent(id)}${enforceEmpty ? "?empty_only=1" : ""}`;
+      const res = await apiFetch(url, { method: "DELETE" });
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
         setStatus(data.error || "Could not delete session.", true);
+        if (res.status === 409 && !skipReload) {
+          await loadSessions(true);
+        }
         return false;
       }
-      clearDraft(id);
+      if (!hasLocalDraft(id)) {
+        clearDraft(id);
+      }
       state.sessionViewCache.delete(id);
       state.dismissedTerminalNotices.delete(id);
       state.dismissedContextNotices.delete(id);
@@ -2442,7 +2556,8 @@
       btn.textContent = "Cleaning…";
     }
     for (const s of emptyList) {
-      await deleteSession(s, { skipConfirm: true, skipReload: true });
+      if (hasLocalDraft(s.id)) continue;
+      await deleteSession(s, { skipConfirm: true, skipReload: true, emptyOnly: true });
     }
     await loadSessions(true);
   }
@@ -2649,7 +2764,7 @@
           delBtn.setAttribute("aria-label", "Delete empty chat");
           delBtn.addEventListener("click", (e) => {
             e.stopPropagation();
-            deleteSession(s, { skipConfirm: true });
+            deleteSession(s, { skipConfirm: true, emptyOnly: true });
           });
           actions.appendChild(delBtn);
         } else {
@@ -2695,7 +2810,7 @@
       return;
     }
 
-    const emptyManaged = list.filter((s) => s.empty && s.source === "managed" && !isSessionRunning(s));
+    const emptyManaged = list.filter((s) => s.empty && s.source === "managed" && !isSessionRunning(s) && !hasLocalDraft(s.id));
     if (emptyManaged.length > 0 && sf !== "active" && !q) {
       const bar = document.createElement("div");
       bar.className = "clean-empty-bar";
@@ -3850,16 +3965,20 @@
         const imgRow = document.createElement("div");
         imgRow.className = "msg-images";
         for (const img of msg.images) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "msg-thumb-btn";
+          btn.setAttribute("aria-label", img.name ? `Open ${img.name}` : "Open attached image");
           const im = document.createElement("img");
           im.src = img.url;
           im.alt = img.name || "Attached image";
           im.className = "msg-thumb";
           im.loading = "lazy";
-          im.addEventListener("click", () => {
-            el.lightboxImg.src = img.url;
-            el.lightbox.hidden = false;
+          btn.addEventListener("click", () => {
+            openLightbox(img.url, img.name || "Attached preview", btn);
           });
-          imgRow.appendChild(im);
+          btn.appendChild(im);
+          imgRow.appendChild(btn);
         }
         wrap.appendChild(imgRow);
       }
@@ -5227,10 +5346,12 @@
 
   function computeQueueRenderKey(items) {
     const paused = Boolean(!state.streaming || state.stops.has(state.activeId) || state.activeSession?.queue_paused);
+    const canDrain = Boolean(!state.streaming && state.activeSession && !state.stops.has(state.activeId));
     const parts = [
       state.activeId || "",
       state.streaming ? "1" : "0",
       paused ? "1" : "0",
+      canDrain ? "1" : "0",
       state.drainingQueue ? "1" : "0",
       state.editingQueueId || "",
       state.savingQueueId || "",
@@ -5277,7 +5398,8 @@
       : `Queued (${items.length}) — paused`;
     header.appendChild(title);
 
-    if (!state.streaming && state.activeSession && !state.stops.has(state.activeId)) {
+    const canDrain = Boolean(!state.streaming && state.activeSession && !state.stops.has(state.activeId));
+    if (canDrain) {
       const drainBtn = document.createElement("button");
       drainBtn.type = "button";
       drainBtn.className = "btn btn-primary btn-queue-drain";
@@ -5419,9 +5541,21 @@
     }
   }
 
+  function currentDraftKey() {
+    return state.activeId || NEW_DRAFT_KEY;
+  }
+
+  function isUploadPendingForCurrent() {
+    return (state.pendingUploads.get(currentDraftKey()) || 0) > 0;
+  }
+
   function syncComposerAvailability() {
     if (el.btnSend) {
-      el.btnSend.disabled = Boolean(state.loadingSession || state.stops.get(state.activeId)?.sending);
+      el.btnSend.disabled = Boolean(
+        state.loadingSession ||
+        state.stops.get(state.activeId)?.sending ||
+        isUploadPendingForCurrent()
+      );
     }
   }
 
@@ -5660,6 +5794,9 @@
       saveCurrentDraft(state.activeId, true);
     }
     if (voice.dictating) stopDictation();
+    clearTimeout(state.selectRetryTimer);
+    state.selectRetryTimer = null;
+    state.selectRetryCount = 0;
     const myToken = ++state.viewToken;
     detachStream();
     stopPoll();
@@ -5894,6 +6031,9 @@
         }
       }
 
+      state.selectRetryCount = 0;
+      clearTimeout(state.selectRetryTimer);
+      state.selectRetryTimer = null;
       const activeSubs = hasActiveSubagents(state.subagents);
       stopPoll();
       if ((data.active || activeSubs) && !state.streamAbort && viewSeq === state.viewToken) {
@@ -5918,6 +6058,18 @@
       renderMessages();
       if (err && err.message !== "Authentication required") {
         setStatus(formatFetchError(err, "Could not load conversation."), true);
+        if (!document.hidden && state.activeId === id && state.selectRetryCount < 5) {
+          const delayMs = Math.min(15000, 2000 * (2 ** state.selectRetryCount));
+          state.selectRetryCount++;
+          clearTimeout(state.selectRetryTimer);
+          const retrySeq = viewSeq;
+          state.selectRetryTimer = setTimeout(() => {
+            state.selectRetryTimer = null;
+            if (!document.hidden && state.viewToken === retrySeq && state.activeId === id && !state.streamAbort) {
+              selectSession(id, true);
+            }
+          }, delayMs);
+        }
       }
     } finally {
       clearTimeout(timeout);
@@ -5998,7 +6150,9 @@
       openDrawer(false);
       state.filter = el.sessionSearch.value = el.sessionAgent.value = "";
       ensureFolderExpandedForSession(data);
-      beginViewTransition(data.id, { session: data });
+      saveCurrentDraft(NEW_DRAFT_KEY, true);
+      migrateDraft(NEW_DRAFT_KEY, data.id);
+      beginViewTransition(data.id, { session: data, skipSaveDraft: true });
       if (!state.sessions.some((s) => s.id === data.id)) {
         state.sessions = [data, ...state.sessions];
       }
@@ -6420,38 +6574,66 @@
   }
 
   // --- Uploads ---
+  function adjustPendingUploads(draftKey, delta) {
+    const next = Math.max(0, (state.pendingUploads.get(draftKey) || 0) + delta);
+    if (next === 0) state.pendingUploads.delete(draftKey);
+    else state.pendingUploads.set(draftKey, next);
+    syncComposerAvailability();
+    return next;
+  }
+
   async function uploadImages(files) {
     // Keep the entire batch in its original conversation, including files
     // still waiting for the first upload when the user switches chats.
     const token = state.viewToken;
+    const draftKey = currentDraftKey();
     for (const file of files) {
       if (token !== state.viewToken) return;
-      await uploadImageFile(file, token);
+      await uploadImageFile(file, token, draftKey);
     }
   }
 
-  async function uploadImageFile(file, token) {
+  async function uploadImageFile(file, token, draftKey = currentDraftKey()) {
     if (!file || !file.type.startsWith("image/")) {
       setStatus("Only image files can be attached.", true);
       return;
     }
-    setStatus(`Uploading ${file.name || "image"}…`);
+    const count = adjustPendingUploads(draftKey, 1);
+    setStatus(count > 1 ? `Uploading ${file.name || "image"} (${count} pending)…` : `Uploading ${file.name || "image"}…`);
     const form = new FormData();
     form.append("file", file, file.name || "image.png");
     try {
       const res = await apiFetch("/api/upload", { method: "POST", body: form });
       const data = await res.json().catch(() => ({}));
-      if (token !== state.viewToken) return;
       if (!res.ok) {
-        setStatus(data.error || "Upload failed.", true);
+        if (token === state.viewToken) {
+          setStatus(data.error || "Upload failed. Remove or retry attachment.", true);
+        }
+        return;
+      }
+      if (token !== state.viewToken) {
+        // Keep uploaded attachment inside the draft that initiated it.
+        const existing = state.drafts.get(draftKey) || { text: "", images: [] };
+        state.drafts.set(draftKey, {
+          text: existing.text || "",
+          images: [...(existing.images || []), data],
+        });
+        persistStoredDrafts(state.drafts, true);
         return;
       }
       state.pendingImages.push(data);
-      saveCurrentDraft();
+      saveCurrentDraft(draftKey);
       renderAttachments();
-      setStatus("");
+      if (adjustPendingUploads(draftKey, 0) === 0) setStatus("");
     } catch {
-      if (token === state.viewToken) setStatus("Upload failed.", true);
+      if (token === state.viewToken) {
+        setStatus("Upload failed. Retry before sending.", true);
+      }
+    } finally {
+      const remaining = adjustPendingUploads(draftKey, -1);
+      if (token === state.viewToken && remaining === 0 && !el.statusLine.classList.contains("error")) {
+        setStatus("");
+      }
     }
   }
 
@@ -6613,6 +6795,10 @@
   // --- Follow-up queueing ---
   async function enqueueMessage(overrideText = null) {
     if (state.loadingSession) return;
+    if (isUploadPendingForCurrent()) {
+      setStatus("Wait for image upload to finish before sending.");
+      return;
+    }
     if (voice.dictating) stopDictation();
     const useOverride = typeof overrideText === "string";
     const rawText = useOverride ? overrideText : el.promptInput.value;
@@ -6621,6 +6807,7 @@
     if (!text && images.length === 0) return;
 
     if (!state.activeSession) {
+      saveCurrentDraft(NEW_DRAFT_KEY, true);
       openNewDialog();
       return;
     }
@@ -6856,6 +7043,10 @@
         return;
       }
     }
+    if (isUploadPendingForCurrent()) {
+      setStatus("Wait for image upload to finish before sending.");
+      return;
+    }
     if (state.streaming) {
       await enqueueMessage(overrideText);
       return;
@@ -6868,6 +7059,7 @@
     if (!text && images.length === 0) return;
 
     if (!state.activeSession) {
+      saveCurrentDraft(NEW_DRAFT_KEY, true);
       openNewDialog();
       return;
     }
@@ -7545,7 +7737,7 @@
         // the composer; letting CSS `inset: 0` size `.app-shell` avoids that gap.
         if (vvShrunk) {
           const top = Math.max(0, Math.round(vv.offsetTop));
-          const height = Math.max(200, Math.round(vv.height));
+          const height = Math.max(80, Math.round(vv.height));
           document.documentElement.style.setProperty("--app-top", `${top}px`);
           document.documentElement.style.setProperty("--app-height", `${height}px`);
           el.app.classList.add("viewport-sized");
@@ -8376,33 +8568,46 @@
   if (el.headerDeviceSelect) {
     el.headerDeviceSelect.addEventListener("change", () => handleDeviceSwitch(el.headerDeviceSelect));
   }
-  document.getElementById("btn-sign-out").addEventListener("click", async () => {
-    beginViewTransition(null, { skipSaveDraft: true, skipRestoreDraft: true });
-    setStreaming(false);
-    clearAllDrafts();
-    endCallMode();
-    await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
-    if (state.authInfo.oidc) {
-      window.history.replaceState({}, "", "/?logged_out=1");
+  const signOutBtn = document.getElementById("btn-sign-out");
+  signOutBtn.addEventListener("click", async () => {
+    if (signOutBtn.disabled) return;
+    signOutBtn.disabled = true;
+    try {
+      const res = await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
+      if (!res.ok) {
+        setStatus("Could not sign out. Check connection and try again.", true);
+        return;
+      }
+      beginViewTransition(null, { skipSaveDraft: true, skipRestoreDraft: true });
+      setStreaming(false);
+      clearAllDrafts();
+      endCallMode();
+      if (state.authInfo.oidc) {
+        window.history.replaceState({}, "", "/?logged_out=1");
+      }
+      state.sessions = [];
+      state.sessionViewCache.clear();
+      state.justFinished = { finished: {}, dismissed: {} };
+      try { localStorage.removeItem(JUST_FINISHED_STORAGE_KEY); } catch {}
+      state.activeSession = null;
+      state.activeId = null;
+      state.messages = [];
+      state.totalMessages = 0;
+      state.hasMoreMessages = false;
+      state.nextBefore = 0;
+      state.dismissedTerminalNotices.clear();
+      state.dismissedContextNotices.clear();
+      state.openedOlderGroups.clear();
+      state.folderLimits.clear();
+      renderSessions();
+      renderHeader();
+      renderMessages();
+      await showAuth();
+    } catch {
+      setStatus("Could not sign out. Check connection and try again.", true);
+    } finally {
+      signOutBtn.disabled = false;
     }
-    state.sessions = [];
-    state.sessionViewCache.clear();
-    state.justFinished = { finished: {}, dismissed: {} };
-    try { localStorage.removeItem(JUST_FINISHED_STORAGE_KEY); } catch {}
-    state.activeSession = null;
-    state.activeId = null;
-    state.messages = [];
-    state.totalMessages = 0;
-    state.hasMoreMessages = false;
-    state.nextBefore = 0;
-    state.dismissedTerminalNotices.clear();
-    state.dismissedContextNotices.clear();
-    state.openedOlderGroups.clear();
-    state.folderLimits.clear();
-    renderSessions();
-    renderHeader();
-    renderMessages();
-    await showAuth();
   });
 
   if (el.btnSubagentsToggle) {
@@ -8668,6 +8873,14 @@
     }, 70);
   });
 
+  window.addEventListener("online", () => {
+    if (!state.authInfo.authenticated || document.hidden) return;
+    loadSessions(true);
+    if (state.activeId && !state.streamAbort && !state.stops.has(state.activeId)) {
+      selectSession(state.activeId, true);
+    }
+  });
+
   if (el.sessionStatusFilter) {
     el.sessionStatusFilter.addEventListener("click", (e) => {
       const btn = e.target.closest(".status-filter-btn");
@@ -8675,6 +8888,25 @@
       state.statusFilter = btn.dataset.status;
       saveStatusFilter(state.statusFilter);
       renderSessions(true);
+    });
+    el.sessionStatusFilter.addEventListener("keydown", (e) => {
+      const tabs = Array.from(el.sessionStatusFilter.querySelectorAll(".status-filter-btn"));
+      const idx = tabs.indexOf(document.activeElement);
+      if (idx < 0 || !tabs.length) return;
+      let nextIdx = -1;
+      if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+      else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+      else if (e.key === "Home") nextIdx = 0;
+      else if (e.key === "End") nextIdx = tabs.length - 1;
+      if (nextIdx < 0) return;
+      e.preventDefault();
+      const target = tabs[nextIdx];
+      if (VALID_STATUS_FILTERS.has(target.dataset.status)) {
+        state.statusFilter = target.dataset.status;
+        saveStatusFilter(state.statusFilter);
+        renderSessions(true);
+        target.focus();
+      }
     });
   }
 
@@ -8787,9 +9019,41 @@
       maybeApplyPendingReload();
     }
   });
+  function openLightbox(url, alt, triggerEl) {
+    state.lightboxReturnFocus = triggerEl || document.activeElement;
+    el.lightboxImg.src = url;
+    el.lightboxImg.alt = alt || "Attached preview";
+    el.lightbox.hidden = false;
+    if (el.lightboxClose) el.lightboxClose.focus();
+  }
+
+  function closeLightbox() {
+    el.lightbox.hidden = true;
+    el.lightboxImg.src = "";
+    const target = state.lightboxReturnFocus;
+    state.lightboxReturnFocus = null;
+    if (target && typeof target.focus === "function") target.focus();
+  }
+
+  function isComposerModalOpen() {
+    return Boolean(el.newDialog?.open || el.settingsDialog?.open || el.authDialog?.open || (el.lightbox && !el.lightbox.hidden));
+  }
+
+  function isUnrelatedEditable(target) {
+    if (!(target instanceof Element)) return false;
+    if (target === el.promptInput || el.promptInput?.contains(target)) return false;
+    return target.matches("input, textarea, [contenteditable='true'], [contenteditable='']");
+  }
+
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
-      if (voice.dictating) {
+      if (el.lightbox && !el.lightbox.hidden) {
+        e.preventDefault();
+        closeLightbox();
+      } else if (isMobileDrawerLayout() && el.sidebar.classList.contains("open") && !isComposerModalOpen()) {
+        e.preventDefault();
+        openDrawer(false);
+      } else if (voice.dictating) {
         e.preventDefault();
         stopDictation();
       } else if (state.viewingSubagentId && !state.editingQueueId && !el.newDialog?.open && !el.settingsDialog?.open && !el.authDialog?.open) {
@@ -8813,6 +9077,7 @@
   });
 
   document.addEventListener("paste", (e) => {
+    if (isComposerModalOpen() || isUnrelatedEditable(document.activeElement)) return;
     const items = e.clipboardData && e.clipboardData.items;
     if (!items) return;
     const files = [];
@@ -8823,12 +9088,13 @@
         if (file) files.push(file);
       }
     }
-    uploadImages(files);
+    if (files.length) uploadImages(files);
   });
 
   // Drag and drop image support
   let dragDepth = 0;
   document.addEventListener("dragenter", (e) => {
+    if (isComposerModalOpen()) return;
     if (e.dataTransfer && Array.from(e.dataTransfer.types).includes("Files")) {
       dragDepth++;
       el.dropHint.hidden = false;
@@ -8839,6 +9105,7 @@
     if (dragDepth === 0) el.dropHint.hidden = true;
   });
   document.addEventListener("dragover", (e) => {
+    if (isComposerModalOpen()) return;
     if (e.dataTransfer && Array.from(e.dataTransfer.types).includes("Files")) {
       e.preventDefault();
     }
@@ -8846,16 +9113,19 @@
   document.addEventListener("drop", (e) => {
     dragDepth = 0;
     el.dropHint.hidden = true;
+    if (isComposerModalOpen()) return;
     const files = e.dataTransfer && e.dataTransfer.files;
     if (!files || files.length === 0) return;
     e.preventDefault();
     uploadImages(Array.from(files).filter((file) => file.type.startsWith("image/")));
   });
 
-  el.lightbox.addEventListener("click", () => {
-    el.lightbox.hidden = true;
-    el.lightboxImg.src = "";
+  el.lightbox.addEventListener("click", (e) => {
+    if (e.target === el.lightbox || e.target === el.lightboxClose) closeLightbox();
   });
+  if (el.lightboxClose) {
+    el.lightboxClose.addEventListener("click", closeLightbox);
+  }
 
   function renderVersionInfo() {
     const shortShell = CLIENT_SHELL_VERSION.replace(/^mbx-web-shell-/, "");

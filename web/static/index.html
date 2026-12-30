@@ -75,7 +75,7 @@
       <header class="chat-header">
         <div class="header-main-row">
           <div class="header-left">
-            <button id="btn-menu" class="icon-btn mobile-only menu-btn" type="button" aria-label="Open conversations">
+            <button id="btn-menu" class="icon-btn mobile-only menu-btn" type="button" aria-label="Open conversations" aria-controls="sidebar" aria-expanded="false">
               <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
               <span id="menu-active-badge" class="menu-active-badge" hidden></span>
             </button>
@@ -351,7 +351,8 @@
     </div>
   </dialog>
 
-  <div id="lightbox" class="lightbox" hidden>
+  <div id="lightbox" class="lightbox" role="dialog" aria-modal="true" aria-label="Image preview" hidden>
+    <button id="lightbox-close" class="lightbox-close" type="button" aria-label="Close image preview">Close</button>
     <img id="lightbox-img" src="" alt="Attached preview">
   </div>
 

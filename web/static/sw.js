@@ -69,8 +69,21 @@ async function matchShellCache(req) {
 self.addEventListener("install", (event) => {
   event.waitUntil(
     caches.open(SHELL_CACHE).then(async (cache) => {
-      await cache.addAll(CORE_ASSETS);
-      await Promise.allSettled(OPTIONAL_ASSETS.map((u) => cache.add(u)));
+      await Promise.all(CORE_ASSETS.map(async (u) => {
+        const assetURL = new URL(u, self.location.origin);
+        const res = await fetch(u, { cache: "reload" });
+        if (!isValidAssetResponse(assetURL, res)) {
+          throw new Error(`Invalid core asset response for ${u}`);
+        }
+        await cache.put(u, res);
+      }));
+      await Promise.allSettled(OPTIONAL_ASSETS.map(async (u) => {
+        const assetURL = new URL(u, self.location.origin);
+        const res = await fetch(u);
+        if (isValidAssetResponse(assetURL, res)) {
+          await cache.put(u, res);
+        }
+      }));
     }).then(() => self.skipWaiting())
   );
 });
@@ -101,6 +114,9 @@ self.addEventListener("fetch", (event) => {
     event.respondWith((async () => {
       const { cache, hit } = await matchShellCache(req);
       if (hit && isValidAssetResponse(url, hit)) return hit;
+      if (hit && cache) {
+        cache.delete(req).catch(() => {});
+      }
       try {
         const res = await fetchWithRetry(req);
         if (cache && isValidAssetResponse(url, res)) {
@@ -108,7 +124,6 @@ self.addEventListener("fetch", (event) => {
         }
         return res;
       } catch {
-        if (hit) return hit;
         return Response.error();
       }
     })());
@@ -124,6 +139,15 @@ self.addEventListener("fetch", (event) => {
         }
         return res;
       })
-      .catch(() => caches.match(req).then((cached) => cached || Response.error()).catch(() => Response.error()))
+      .catch(() => caches.open(SHELL_CACHE)
+        .then(async (cache) => {
+          const cached = await cache.match(req);
+          if (cached && isValidAssetResponse(url, cached)) return cached;
+          if (cached) cache.delete(req).catch(() => {});
+          const fallback = await caches.match(req);
+          if (fallback && isValidAssetResponse(url, fallback)) return fallback;
+          return Response.error();
+        })
+        .catch(() => Response.error()))
   );
 });

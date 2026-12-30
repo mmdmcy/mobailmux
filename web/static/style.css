@@ -1,10 +1,12 @@
 :root {
+  color-scheme: dark;
   --bg-canvas: #16181c;
   --bg-rail: #1c1f25;
   --bg-surface: #232730;
   --bg-user: #252b36;
   --border-hair: #2e3440;
   --border-strong: #3d4554;
+  --border-control: #626c80;
   --ink-primary: #e6e8ec;
   --ink-muted: #9aa3b2;
   --ink-subtle: #8d97aa;
@@ -12,7 +14,7 @@
   --accent-amber-hover: #e4ab59;
   --accent-ink: #16181c;
   --status-ok: #5fa980;
-  --status-err: #d46a6a;
+  --status-err: #ed9090;
   --badge-agy: #7ba6d6;
   --badge-codex: #72b39b;
   --badge-grok: #d49b6a;
@@ -2458,7 +2460,7 @@ body {
 .input {
   width: 100%;
   background: var(--bg-canvas);
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border-control);
   border-radius: 8px;
   color: var(--ink-primary);
   font-family: inherit;
@@ -4349,12 +4351,12 @@ a:focus-visible {
   margin-left: auto;
   border: none;
   background: transparent;
-  padding: 0 2px;
+  padding: 4px 6px;
+  min-height: 28px;
   font-family: var(--font-mono);
   font-size: 10.5px;
   line-height: 1.15;
   color: var(--ink-subtle);
-  opacity: 0.62;
   cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
@@ -4498,8 +4500,41 @@ a:focus-visible {
   font-size: 13px;
   line-height: 1;
   cursor: pointer;
-  opacity: 0.65;
+  opacity: 1;
   touch-action: manipulation;
+}
+
+@media (pointer: coarse) {
+  .session-item-action {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+
+.msg-thumb-btn {
+  padding: 0;
+  border: none;
+  background: transparent;
+  border-radius: 10px;
+  cursor: pointer;
+  display: inline-block;
+  line-height: 0;
+}
+
+.lightbox-close {
+  position: fixed;
+  top: max(14px, env(safe-area-inset-top));
+  right: max(14px, env(safe-area-inset-right));
+  z-index: 2;
+  min-height: 40px;
+  padding: 8px 14px;
+  border: 1px solid #6b7280;
+  border-radius: 8px;
+  background: rgba(22, 24, 28, 0.94);
+  color: var(--ink-primary);
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
 }
 
 .session-item-row:hover .session-item-action,

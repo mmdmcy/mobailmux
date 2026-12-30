@@ -654,11 +654,37 @@ func (s *SessionStore) isEmpty(sess *Session) bool {
 	return info.Size() == 0
 }
 
+var errSessionNotEmpty = errors.New("session is not empty")
+
 func (s *SessionStore) delete(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.sessions[id]; !ok {
 		return os.ErrNotExist
+	}
+	delete(s.sessions, id)
+	if err := s.saveLocked(); err != nil {
+		return err
+	}
+	if histPath, err := s.historyPath(id); err == nil {
+		_ = os.Remove(histPath)
+		s.histMu.Lock()
+		delete(s.histIndex, histPath)
+		s.histMu.Unlock()
+	}
+	return nil
+}
+
+// deleteIfEmpty atomically checks isEmpty under s.mu before deleting.
+func (s *SessionStore) deleteIfEmpty(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sess, ok := s.sessions[id]
+	if !ok {
+		return os.ErrNotExist
+	}
+	if !s.isEmpty(sess) {
+		return errSessionNotEmpty
 	}
 	delete(s.sessions, id)
 	if err := s.saveLocked(); err != nil {

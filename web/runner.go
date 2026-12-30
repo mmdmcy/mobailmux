@@ -349,6 +349,19 @@ func (m *RunManager) beginDelete(sessionID string) {
 	}
 }
 
+// tryBeginEmptyDelete marks sessionID as deleting only when it has no active
+// run and no queued messages. Unlike beginDelete it never clears queues.
+func (m *RunManager) tryBeginEmptyDelete(sessionID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.runs[sessionID] != nil || len(m.queues[sessionID]) > 0 {
+		return false
+	}
+	m.deleting[sessionID] = true
+	delete(m.paused, sessionID)
+	return true
+}
+
 func (m *RunManager) endDelete(sessionID string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
