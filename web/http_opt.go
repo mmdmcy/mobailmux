@@ -183,7 +183,12 @@ func buildStaticAssets(sub fs.FS) map[string]staticAssetMeta {
 			return nil
 		}
 		if strings.HasSuffix(path, ".html") || strings.HasSuffix(path, ".js") || strings.HasSuffix(path, ".css") {
-			raw = []byte(strings.ReplaceAll(string(raw), shellTokenPlaceholder, shellTag))
+			text := strings.ReplaceAll(string(raw), shellTokenPlaceholder, shellTag)
+			if path == "index.html" {
+				bootInline, _ := embeddedBootScript()
+				text = strings.Replace(text, bootScriptPlaceholder, bootInline, 1)
+			}
+			raw = []byte(text)
 		}
 		sum := sha256.Sum256(raw)
 		hashHex := hex.EncodeToString(sum[:8])

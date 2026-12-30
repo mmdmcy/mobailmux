@@ -1,13 +1,13 @@
 (() => {
   "use strict";
 
-  // Guard against duplicate execution if boot.js retries while an initial script finishes late.
+  // Guard against duplicate execution if the watchdog is evaluated after app.js already initialized.
   if (window.__mbxWeb) return;
 
   const APP_SRC = "/app.js?v=__MBX_SHELL__";
   const BOOT_GRACE_MS = 3500;
   const ATTEMPT_TIMEOUT_MS = 8000;
-  const RETRY_DELAYS_MS = [600, 1800, 3500];
+  const RETRY_DELAYS_MS = [500, 1200, 2500, 4000, 6000];
   let attempt = 0;
   let attemptSeq = 0;
   let bootTimer = null;
@@ -15,6 +15,8 @@
   let attemptTimer = null;
   let loading = false;
   let startedRecovery = false;
+  let cleanedLegacySW = false;
+  let disarmed = false;
   let statusEl = null;
 
   function clearBootTimer() {
@@ -54,6 +56,41 @@
     }
   }
 
+  function cleanupLegacySW() {
+    const tasks = [];
+    if ("serviceWorker" in navigator && typeof navigator.serviceWorker.getRegistrations === "function") {
+      tasks.push(
+        navigator.serviceWorker.getRegistrations()
+          .then((regs) => Promise.allSettled(regs.filter(isOwnSWRegistration).map((r) => r.unregister())))
+          .catch(() => {})
+      );
+    }
+    if ("caches" in window && typeof window.caches.keys === "function") {
+      tasks.push(
+        window.caches.keys()
+          .then((keys) => Promise.allSettled(
+            keys.filter((k) => k.startsWith("mbx-web-shell-")).map((k) => window.caches.delete(k))
+          ))
+          .catch(() => {})
+      );
+    }
+    return Promise.allSettled(tasks);
+  }
+
+  function disarm() {
+    if (disarmed) return;
+    disarmed = true;
+    clearBootTimer();
+    clearRetryTimer();
+    clearAttemptTimer();
+    window.removeEventListener("online", onWake);
+    window.removeEventListener("pageshow", onWake);
+    window.removeEventListener("focus", onWake);
+    document.removeEventListener("visibilitychange", onWake);
+  }
+
+  window.__mbxBootDisarm = disarm;
+
   function updateStatus(text) {
     if (statusEl) statusEl.textContent = text;
   }
@@ -63,21 +100,14 @@
     clearRetryTimer();
     clearAttemptTimer();
     updateStatus("Reloading mbx-web…");
-    const reloadNow = () => window.location.reload();
-    if (!("serviceWorker" in navigator) || typeof navigator.serviceWorker.getRegistrations !== "function") {
-      reloadNow();
-      return;
-    }
     let settled = false;
     const finish = () => {
       if (settled) return;
       settled = true;
-      reloadNow();
+      window.location.reload();
     };
     setTimeout(finish, 600);
-    navigator.serviceWorker.getRegistrations()
-      .then((regs) => Promise.allSettled(regs.filter(isOwnSWRegistration).map((r) => r.unregister())))
-      .then(finish, finish);
+    cleanupLegacySW().then(finish, finish);
   }
 
   function renderRecoveryUI() {
@@ -101,9 +131,25 @@
     messages.appendChild(wrap);
   }
 
+  function showBootErrorIfAny() {
+    const errText = typeof window.__mbxBootError === "string" ? window.__mbxBootError.trim() : "";
+    if (!errText) return false;
+    clearBootTimer();
+    clearRetryTimer();
+    clearAttemptTimer();
+    startedRecovery = true;
+    renderRecoveryUI();
+    updateStatus(`mbx-web failed to start (${errText}). Tap Reload to recover.`);
+    return true;
+  }
+
   function scheduleNextRetry() {
     clearRetryTimer();
-    if (window.__mbxWeb) return;
+    if (disarmed || window.__mbxWeb) {
+      disarm();
+      return;
+    }
+    if (showBootErrorIfAny()) return;
     if (attempt >= RETRY_DELAYS_MS.length) {
       updateStatus("Could not load mbx-web after waking up. Tap Reload to reconnect.");
       return;
@@ -116,7 +162,11 @@
   }
 
   function retryLoadApp() {
-    if (window.__mbxWeb || loading) return;
+    if (disarmed || window.__mbxWeb || loading) {
+      if (window.__mbxWeb) disarm();
+      return;
+    }
+    if (showBootErrorIfAny()) return;
     clearBootTimer();
     startedRecovery = true;
     loading = true;
@@ -124,13 +174,17 @@
     const mySeq = ++attemptSeq;
     renderRecoveryUI();
     updateStatus(`Reconnecting to mbx-web (attempt ${attempt})…`);
+    if (!cleanedLegacySW) {
+      cleanedLegacySW = true;
+      cleanupLegacySW();
+    }
 
     const finishAttempt = () => {
       if (mySeq !== attemptSeq) return;
       clearAttemptTimer();
       loading = false;
       if (window.__mbxWeb) {
-        clearRetryTimer();
+        disarm();
         return;
       }
       scheduleNextRetry();
@@ -150,40 +204,60 @@
     (document.body || document.documentElement).appendChild(script);
   }
 
-  const startRecovery = () => {
+  function startRecovery(immediate = false) {
     clearBootTimer();
-    if (window.__mbxWeb || startedRecovery) return;
+    if (disarmed || window.__mbxWeb) {
+      disarm();
+      return;
+    }
+    if (showBootErrorIfAny()) return;
+    if (startedRecovery) return;
     startedRecovery = true;
     renderRecoveryUI();
+    if (!cleanedLegacySW) {
+      cleanedLegacySW = true;
+      cleanupLegacySW();
+    }
+    if (immediate) {
+      retryLoadApp();
+      return;
+    }
     scheduleNextRetry();
-  };
+  }
 
-  const onWake = () => {
-    if (window.__mbxWeb) {
-      clearBootTimer();
-      clearRetryTimer();
-      clearAttemptTimer();
+  function onWake() {
+    if (disarmed || window.__mbxWeb) {
+      disarm();
       return;
     }
     if (document.visibilityState === "visible") {
       if (!startedRecovery) {
-        startRecovery();
+        startRecovery(true);
         return;
       }
       if (attempt >= RETRY_DELAYS_MS.length) attempt = RETRY_DELAYS_MS.length - 1;
       retryLoadApp();
     }
-  };
+  }
+
+  const appScript = document.getElementById("mbx-app-script");
+  if (appScript) {
+    appScript.addEventListener("error", () => startRecovery(true), { once: true });
+  }
 
   window.addEventListener("online", onWake);
+  window.addEventListener("pageshow", onWake);
+  window.addEventListener("focus", onWake);
   document.addEventListener("visibilitychange", onWake);
-  // Arm watchdog before app.js starts downloading so a hanging first fetch still recovers.
-  bootTimer = setTimeout(startRecovery, BOOT_GRACE_MS);
+  // Arm watchdog for hung initial fetches that prevent DOMContentLoaded from firing.
+  bootTimer = setTimeout(() => startRecovery(false), BOOT_GRACE_MS);
   window.addEventListener("DOMContentLoaded", () => {
     if (window.__mbxWeb) {
-      clearBootTimer();
-      clearRetryTimer();
-      clearAttemptTimer();
+      disarm();
+      return;
     }
+    // A deferred app.js runs before DOMContentLoaded; reaching this event without
+    // window.__mbxWeb means the initial script failed to load or threw during startup.
+    startRecovery(true);
   }, { once: true });
 })();

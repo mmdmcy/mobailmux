@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -235,8 +236,9 @@ const (
 	// webAppVersion uses MAJOR.MINOR.PATCH (SemVer / Minecraft style):
 	// bump PATCH on fixes/small tweaks, MINOR on feature milestones, MAJOR on breaking overhauls.
 	// The 7-char git hash is appended automatically (e.g. 1.0.51.abc1234).
-	webAppVersion         = "1.3.10"
+	webAppVersion         = "1.3.11"
 	shellTokenPlaceholder = "__MBX_SHELL__"
+	bootScriptPlaceholder = "__MBX_BOOT_SCRIPT__"
 )
 
 var (
@@ -246,6 +248,9 @@ var (
 	shellVersionVal  string
 	buildVersionOnce sync.Once
 	buildVersionVal  string
+	bootScriptOnce   sync.Once
+	bootScriptVal    string
+	bootScriptCSPVal string
 )
 
 func embeddedAssetsHash() string {
@@ -312,14 +317,37 @@ func embeddedBuildVersion() string {
 	return buildVersionVal
 }
 
+func embeddedBootScript() (string, string) {
+	bootScriptOnce.Do(func() {
+		raw, err := staticFS.ReadFile("static/boot.js")
+		if err != nil {
+			return
+		}
+		resolved := strings.ReplaceAll(string(raw), shellTokenPlaceholder, embeddedShellTag())
+		if strings.Contains(strings.ToLower(resolved), "</script") {
+			panic("static/boot.js must not contain </script")
+		}
+		sum := sha256.Sum256([]byte(resolved))
+		bootScriptVal = resolved
+		bootScriptCSPVal = "'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
+	})
+	return bootScriptVal, bootScriptCSPVal
+}
+
 func securityHeaders(next http.Handler) http.Handler {
 	shellVer := embeddedShellVersion()
+	_, bootCSP := embeddedBootScript()
+	scriptSrc := "'self'"
+	if bootCSP != "" {
+		scriptSrc += " " + bootCSP
+	}
+	csp := "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src " + scriptSrc + "; connect-src 'self'; frame-ancestors 'none'"
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
 		h.Set("X-Frame-Options", "DENY")
-		h.Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'")
+		h.Set("Content-Security-Policy", csp)
 		if shellVer != "" && strings.HasPrefix(r.URL.Path, "/api/") {
 			h.Set("X-MBX-Shell", shellVer)
 		}

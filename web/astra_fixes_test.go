@@ -672,11 +672,18 @@ func TestIndexHTMLScriptsDoNotBlockEachOther(t *testing.T) {
 		t.Fatal(err)
 	}
 	html := string(raw)
-	if !strings.Contains(html, `<script src="/boot.js?v=__MBX_SHELL__" async></script>`) {
-		t.Fatalf("expected async on boot.js script tag")
+	appTag := `<script id="mbx-app-script" src="/app.js?v=__MBX_SHELL__" defer></script>`
+	bootTag := `<script id="mbx-boot">__MBX_BOOT_SCRIPT__</script>`
+	appIdx := strings.Index(html, appTag)
+	bootIdx := strings.Index(html, bootTag)
+	if appIdx < 0 {
+		t.Fatalf("expected deferred #mbx-app-script tag in index.html")
 	}
-	if !strings.Contains(html, `<script src="/app.js?v=__MBX_SHELL__" defer></script>`) {
-		t.Fatalf("expected defer on app.js script tag")
+	if bootIdx < 0 {
+		t.Fatalf("expected inline #mbx-boot watchdog tag in index.html")
+	}
+	if bootIdx < appIdx {
+		t.Fatalf("expected #mbx-boot after #mbx-app-script so error listener attaches immediately")
 	}
 }
 

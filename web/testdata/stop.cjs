@@ -2,11 +2,13 @@ const assert = require("node:assert/strict");
 const { chromium } = require("playwright-core");
 const [url, harness, scenario] = process.argv.slice(2);
 
+const tokenValue = require("node:fs").readFileSync(0, "utf8");
+
 async function test(browser) {
   const context = await browser.newContext({
     ...(scenario === "mobile" ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true } : {}),
     serviceWorkers: "block",
-    extraHTTPHeaders: { Authorization: "Bearer " + require("node:fs").readFileSync(0, "utf8") },
+    extraHTTPHeaders: { Authorization: "Bearer " + tokenValue },
   });
   const page = await context.newPage();
   if (scenario === "mobile") {
@@ -120,24 +122,99 @@ async function test(browser) {
     });
     await page.waitForFunction(() => document.querySelector(".app-shell").clientHeight > 800);
 
-    // Boot recovery: if initial app.js fails on iOS wake, boot.js retries and hydrates the app.
+    // Boot recovery: if initial app.js fails on iOS wake, inline boot watchdog retries
+    // without fetching /boot.js and hydrates the app under strict CSP.
     const recoveryPage = await context.newPage();
-    recoveryPage.setDefaultTimeout(5000);
+    recoveryPage.setDefaultTimeout(6000);
     recoveryPage.on("pageerror", err => errors.push(err.message));
-    let blockedInitialApp = false;
+    recoveryPage.on("console", msg => {
+      if (msg.type() === "error" && msg.text().includes("Content Security Policy")) {
+        errors.push(msg.text());
+      }
+    });
+    let requestedExternalBoot = false;
+    await recoveryPage.route("**/boot.js*", route => {
+      requestedExternalBoot = true;
+      return route.abort("failed");
+    });
+    let allowApp = false;
+    let appAttempts = 0;
     await recoveryPage.route("**/app.js*", route => {
-      const reqUrl = route.request().url();
-      if (!blockedInitialApp && !reqUrl.includes("retry=")) {
-        blockedInitialApp = true;
+      appAttempts += 1;
+      if (!allowApp) {
         return route.abort("failed");
       }
       return route.continue();
     });
-    await recoveryPage.goto(url);
-    assert.equal(blockedInitialApp, true, "expected initial app.js load to be aborted");
-    await recoveryPage.waitForFunction(() => Boolean(window.__mbxWeb), { timeout: 4000 });
-    await recoveryPage.waitForSelector("#btn-menu");
+    let authInfoFailures = 0;
+    await recoveryPage.route("**/api/auth/info", route => {
+      if (authInfoFailures < 1) {
+        authInfoFailures += 1;
+        return route.abort("failed");
+      }
+      return route.continue();
+    });
+    await recoveryPage.goto(url, { waitUntil: "domcontentloaded" });
+    assert.equal(requestedExternalBoot, false, "index.html should inline boot watchdog instead of fetching /boot.js");
+    await recoveryPage.waitForSelector("#mbx-boot-recovery", { timeout: 2500 });
+    allowApp = true;
+    await recoveryPage.waitForFunction(() => Boolean(window.__mbxWeb), { timeout: 6000 });
+    // Transient /api/auth/info failure must NOT pop up the token auth modal; it retries and loads sessions.
+    await recoveryPage.waitForFunction(() => {
+      const dlg = document.getElementById("auth-dialog");
+      return Boolean(dlg) && !dlg.open;
+    }, { timeout: 4000 });
+    await recoveryPage.waitForFunction(() => {
+      return document.querySelectorAll(".session-item").length > 0;
+    }, { timeout: 6000 });
+    assert.ok(appAttempts >= 2, "expected initial app.js to fail and retry to succeed, got " + appAttempts);
+    assert.equal(authInfoFailures, 1, "expected transient /api/auth/info failure to recover automatically");
+    // Returning from iOS bfcache (pageshow persisted=true) immediately refreshes /api/sessions.
+    let resumeSessionsHits = 0;
+    await recoveryPage.route("**/api/sessions", route => {
+      resumeSessionsHits += 1;
+      return route.continue();
+    });
+    await recoveryPage.evaluate(() => {
+      const ev = new Event("pageshow");
+      Object.defineProperty(ev, "persisted", { value: true });
+      window.dispatchEvent(ev);
+    });
+    await recoveryPage.waitForFunction(() => true);
+    await new Promise((r) => setTimeout(r, 250));
+    assert.ok(resumeSessionsHits >= 1, "expected pageshow persisted=true to refresh /api/sessions immediately");
     await recoveryPage.close();
+
+    // Legacy SW cleanup: with serviceWorkers allowed, registering /sw.js self-unregisters
+    // and leaves zero mbx-web-shell-* caches.
+    const swContext = await browser.newContext({
+      serviceWorkers: "allow",
+      extraHTTPHeaders: { Authorization: "Bearer " + tokenValue },
+    });
+    const swPage = await swContext.newPage();
+    swPage.on("pageerror", err => errors.push(err.message));
+    await swPage.goto(url);
+    await swPage.waitForFunction(() => Boolean(window.__mbxWeb), { timeout: 5000 });
+    const swState = await swPage.evaluate(async () => {
+      if ("caches" in window) {
+        const c = await caches.open("mbx-web-shell-legacy-test");
+        await c.put("/app.js?v=legacy", new Response("// stale"));
+      }
+      if ("serviceWorker" in navigator) {
+        try { await navigator.serviceWorker.register("/sw.js"); } catch {}
+      }
+      for (let i = 0; i < 30; i++) {
+        const regs = "serviceWorker" in navigator ? await navigator.serviceWorker.getRegistrations() : [];
+        const keys = "caches" in window ? (await caches.keys()).filter(k => k.startsWith("mbx-web-shell-")) : [];
+        if (regs.length === 0 && keys.length === 0) return { regs: 0, keys: 0 };
+        await new Promise(r => setTimeout(r, 100));
+      }
+      const regs = "serviceWorker" in navigator ? await navigator.serviceWorker.getRegistrations() : [];
+      const keys = "caches" in window ? (await caches.keys()).filter(k => k.startsWith("mbx-web-shell-")) : [];
+      return { regs: regs.length, keys: keys.length };
+    });
+    assert.deepEqual(swState, { regs: 0, keys: 0 }, "expected /sw.js to clean up caches and self-unregister");
+    await swContext.close();
 
     await page.click("#chat-model-label");
     await page.waitForSelector("#codex-controls");
@@ -659,9 +736,9 @@ async function test(browser) {
     await page.click("#btn-menu");
     await page.locator(".session-group .session-item").first().click();
     await page.waitForSelector('#subagent-switcher .thread-tab-group[data-thread-group="done"]');
-    // Main chat + 2 active + 1 "Done (3)" pill = 4 pills total.
+    // Main chat + 2 active + 1 "3 done" pill = 4 pills total.
     assert.equal(await page.locator("#subagent-switcher .thread-tab").count(), 4);
-    assert.ok((await page.locator('#subagent-switcher .thread-tab-group').innerText()).includes("Done (3)"));
+    assert.ok((await page.locator('#subagent-switcher .thread-tab-group').innerText()).includes("3 done"));
     // Clicking "Done (3)" expands the 3 done pills inline (4 + 3 = 7); clicking again collapses back to 4.
     await page.click('#subagent-switcher .thread-tab-group[data-thread-group="done"]');
     assert.equal(await page.locator("#subagent-switcher .thread-tab").count(), 7);

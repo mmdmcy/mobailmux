@@ -3,6 +3,7 @@
 
   if (window.__mbxWeb || window.__mbxWebInitialized) return;
   window.__mbxWebInitialized = true;
+  try {
 
   const CLIENT_SHELL_VERSION = "mbx-web-shell-__MBX_SHELL__";
   const FOLDER_PREVIEW_LIMIT = 3;
@@ -250,7 +251,6 @@
     streamSessionId: null,
     detachActiveStream: null,
     lastStreamActivityAt: 0,
-    swReg: null,
     lastResumeAt: 0,
     viewToken: 0,
     selectAbort: null,
@@ -523,29 +523,6 @@
     window.location.reload();
   }
 
-  async function waitForSwInstallIfAny(timeoutMs = 1800) {
-    const installing = state.swReg && state.swReg.installing;
-    if (!installing) return;
-    await new Promise((resolve) => {
-      let done = false;
-      const finish = () => {
-        if (done) return;
-        done = true;
-        installing.removeEventListener("statechange", onState);
-        clearTimeout(timer);
-        resolve();
-      };
-      const onState = () => {
-        if (installing.state === "installed" || installing.state === "activated" || installing.state === "redundant") {
-          finish();
-        }
-      };
-      const timer = setTimeout(finish, timeoutMs);
-      installing.addEventListener("statechange", onState);
-      onState();
-    });
-  }
-
   async function verifyServerReachableForReload(timeoutMs = 4000) {
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), timeoutMs);
@@ -565,7 +542,7 @@
 
   function reloadIntoUpdatedShell(force = false) {
     if (shellReloading) return;
-    const target = pendingShellTarget || "sw-controller";
+    const target = pendingShellTarget || "shell-update";
     if (force) {
       if (hasAnyDraftImages() || (state.pendingUploads && state.pendingUploads.size > 0)) {
         if (!window.confirm("Some drafts contain attached images or active uploads. Reload anyway?")) {
@@ -587,8 +564,8 @@
       // ignore storage errors
     }
     shellReloadChecking = true;
-    Promise.all([verifyServerReachableForReload(), waitForSwInstallIfAny()])
-      .then(([reachable]) => {
+    verifyServerReachableForReload()
+      .then((reachable) => {
         if (!reachable || shellReloading || document.visibilityState !== "visible" || !canAutoReloadNow()) {
           return;
         }
@@ -611,28 +588,40 @@
     pendingShellReload = true;
     pendingShellTarget = v;
     renderUpdatePill();
-    if (state.swReg && typeof state.swReg.update === "function") {
-      state.swReg.update().catch(() => {});
-    }
     maybeApplyPendingReload();
   }
 
-  function registerSW() {
-    if (!("serviceWorker" in navigator)) return;
-    const hadController = Boolean(navigator.serviceWorker.controller);
-    navigator.serviceWorker.addEventListener("controllerchange", () => {
-      // Ignore the initial claim on a fresh page load that had no previous SW controller.
-      if (!hadController) return;
-      pendingShellReload = true;
-      if (!pendingShellTarget) pendingShellTarget = "sw-controller";
-      renderUpdatePill();
-      maybeApplyPendingReload();
-    });
-    navigator.serviceWorker.register("/sw.js", { updateViaCache: "none" })
-      .then((reg) => {
-        state.swReg = reg;
-      })
-      .catch(() => {});
+  function isOwnSWRegistration(reg) {
+    if (!reg || !reg.scope) return false;
+    try {
+      const scopeUrl = new URL(reg.scope);
+      if (scopeUrl.origin !== window.location.origin) return false;
+      const worker = reg.active || reg.waiting || reg.installing;
+      if (worker && worker.scriptURL) {
+        const scriptUrl = new URL(worker.scriptURL);
+        return scriptUrl.origin === window.location.origin && scriptUrl.pathname === "/sw.js";
+      }
+      return scopeUrl.pathname === "/";
+    } catch {
+      return false;
+    }
+  }
+
+  // Retire any legacy /sw.js registration and shell caches so iOS standalone PWAs
+  // rely on native immutable HTTP caching instead of SW fetch interception.
+  function cleanupLegacySW() {
+    if ("serviceWorker" in navigator && typeof navigator.serviceWorker.getRegistrations === "function") {
+      navigator.serviceWorker.getRegistrations()
+        .then((regs) => Promise.allSettled(regs.filter(isOwnSWRegistration).map((r) => r.unregister())))
+        .catch(() => {});
+    }
+    if ("caches" in window && typeof window.caches.keys === "function") {
+      window.caches.keys()
+        .then((keys) => Promise.allSettled(
+          keys.filter((k) => k.startsWith("mbx-web-shell-")).map((k) => window.caches.delete(k))
+        ))
+        .catch(() => {});
+    }
   }
 
   function isToolInProgress(status) {
@@ -1371,26 +1360,48 @@
   }
 
   async function fetchAuthInfo(signal) {
-    try {
-      const res = await fetch("/api/auth/info", { credentials: "same-origin", signal });
-      if (res.ok) {
-        const info = await res.json();
-        state.authInfo = {
-          host: String(info.host || ""),
-          authenticated: Boolean(info.authenticated),
-          oidc: Boolean(info.oidc),
-          oidc_auto: Boolean(info.oidc_auto),
-          oidc_start: String(info.oidc_start || "/auth/oidc/start"),
-        };
-        if (state.authInfo.host && !state.host) {
-          state.host = state.authInfo.host;
-          renderDeviceControls();
-        }
+    const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    if (signal) {
+      if (signal.aborted) {
+        controller.abort();
+      } else {
+        signal.addEventListener("abort", onAbort, { once: true });
       }
-    } catch {
-      // keep defaults
     }
-    return state.authInfo;
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 10000);
+    try {
+      const res = await fetch("/api/auth/info", {
+        credentials: "same-origin",
+        cache: "no-store",
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        return { ok: false, status: res.status, timedOut: false, info: state.authInfo };
+      }
+      const info = await res.json();
+      state.authInfo = {
+        host: String(info.host || ""),
+        authenticated: Boolean(info.authenticated),
+        oidc: Boolean(info.oidc),
+        oidc_auto: Boolean(info.oidc_auto),
+        oidc_start: String(info.oidc_start || "/auth/oidc/start"),
+      };
+      if (state.authInfo.host && !state.host) {
+        state.host = state.authInfo.host;
+        renderDeviceControls();
+      }
+      return { ok: true, status: res.status, timedOut: false, info: state.authInfo };
+    } catch (err) {
+      return { ok: false, status: 0, timedOut, error: err, info: state.authInfo };
+    } finally {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener("abort", onAbort);
+    }
   }
 
   function renderDeviceControls() {
@@ -5762,43 +5773,111 @@
   }
 
   let metaLoadedAt = 0;
-  async function loadMeta() {
-    const metaRes = await apiFetch("/api/meta");
-    if (metaRes.ok) {
-      state.meta = await metaRes.json();
-      metaLoadedAt = Date.now();
-      if (state.meta.host) state.host = String(state.meta.host);
-      if (state.meta.version) state.version = String(state.meta.version);
-      state.devices = Array.isArray(state.meta.devices) ? state.meta.devices : [];
-      renderDeviceControls();
-      renderVersionInfo();
-      const avail = (state.meta.harnesses || []).find((h) => h.available);
-      if (avail && !getHarnessMeta(state.selectedHarness)?.available) state.selectedHarness = avail.id;
-      if (state.activeSession) renderHeader();
-      return true;
+  async function loadMeta(signal) {
+    const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    if (signal) {
+      if (signal.aborted) {
+        controller.abort();
+      } else {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
     }
-    return false;
+    const timer = setTimeout(() => controller.abort(), 12000);
+    try {
+      const metaRes = await apiFetch("/api/meta", { signal: controller.signal });
+      if (metaRes.ok) {
+        state.meta = await metaRes.json();
+        metaLoadedAt = Date.now();
+        if (state.meta.host) state.host = String(state.meta.host);
+        if (state.meta.version) state.version = String(state.meta.version);
+        state.devices = Array.isArray(state.meta.devices) ? state.meta.devices : [];
+        renderDeviceControls();
+        renderVersionInfo();
+        const avail = (state.meta.harnesses || []).find((h) => h.available);
+        if (avail && !getHarnessMeta(state.selectedHarness)?.available) state.selectedHarness = avail.id;
+        if (state.activeSession) renderHeader();
+        return true;
+      }
+      return false;
+    } finally {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener("abort", onAbort);
+    }
   }
 
   // --- Data loading ---
+  const BOOTSTRAP_RETRY_DELAYS_MS = [1500, 3000, 5000];
   let bootstrapping = false;
-  async function bootstrap() {
-    if (bootstrapping) return;
+  let bootstrapController = null;
+  let bootstrapStartedAt = 0;
+  let bootstrapRetryTimer = null;
+  let bootstrapRetryCount = 0;
+
+  function clearBootstrapRetry() {
+    if (bootstrapRetryTimer) {
+      clearTimeout(bootstrapRetryTimer);
+      bootstrapRetryTimer = null;
+    }
+  }
+
+  function scheduleBootstrapRetry() {
+    clearBootstrapRetry();
+    if (document.hidden || state.authInfo.authenticated) return;
+    if (bootstrapRetryCount >= BOOTSTRAP_RETRY_DELAYS_MS.length) {
+      setStatus("Could not reach mbx-web — tap Refresh or return to retry.", true);
+      return;
+    }
+    const delay = BOOTSTRAP_RETRY_DELAYS_MS[bootstrapRetryCount++];
+    bootstrapRetryTimer = setTimeout(() => {
+      bootstrapRetryTimer = null;
+      if (!document.hidden && !state.authInfo.authenticated) {
+        bootstrap();
+      }
+    }, delay);
+  }
+
+  async function bootstrap(force = false) {
+    clearBootstrapRetry();
+    if (bootstrapping) {
+      if (!force || !bootstrapController) return;
+      bootstrapController.abort();
+      bootstrapController = null;
+      bootstrapping = false;
+    }
+    const controller = new AbortController();
+    bootstrapController = controller;
+    bootstrapStartedAt = Date.now();
     bootstrapping = true;
     try {
-      await fetchAuthInfo();
+      const authRes = await fetchAuthInfo(controller.signal);
+      if (bootstrapController !== controller) return;
+      if (!authRes.ok) {
+        if (!controller.signal.aborted) {
+          setStatus(
+            authRes.timedOut
+              ? "Timed out connecting to mbx-web — retrying…"
+              : "Could not reach mbx-web — retrying…",
+            true
+          );
+          scheduleBootstrapRetry();
+        }
+        return;
+      }
+      bootstrapRetryCount = 0;
       if (!state.authInfo.authenticated) {
-        await showAuth();
+        await showAuth("", controller.signal);
         return;
       }
       // Start metadata and session list in parallel so opening a conversation never waits on CLI model discovery.
-      const metaPromise = loadMeta().catch(() => false);
+      const metaPromise = loadMeta(controller.signal).catch(() => false);
       // Clean transient auth query parameters once signed in.
       const q = currentAuthQuery();
       if (q.local || q.loggedOut || q.authError) {
         window.history.replaceState({}, "", window.location.pathname);
       }
-      await loadSessions();
+      await loadSessions(force);
+      if (bootstrapController !== controller) return;
       let reopenId = "";
       try {
         reopenId = String(sessionStorage.getItem(REOPEN_SESSION_KEY) || "").trim();
@@ -5811,11 +5890,15 @@
       }
       await metaPromise;
     } catch (err) {
-      if (err && err.message !== "Authentication required") {
+      if (bootstrapController === controller && err && err.message !== "Authentication required" && err.name !== "AbortError") {
         setStatus(formatFetchError(err, "Could not connect to mbx-web."), true);
+        scheduleBootstrapRetry();
       }
     } finally {
-      bootstrapping = false;
+      if (bootstrapController === controller) {
+        bootstrapController = null;
+        bootstrapping = false;
+      }
     }
   }
 
@@ -6418,9 +6501,13 @@
       openDrawer(false);
       state.filter = el.sessionSearch.value = el.sessionAgent.value = "";
       ensureFolderExpandedForSession(data);
-      saveCurrentDraft(NEW_DRAFT_KEY, true);
-      migrateDraft(NEW_DRAFT_KEY, data.id);
-      beginViewTransition(data.id, { session: data, skipSaveDraft: true });
+      if (!state.activeId) {
+        saveCurrentDraft(NEW_DRAFT_KEY, true);
+        migrateDraft(NEW_DRAFT_KEY, data.id);
+        beginViewTransition(data.id, { session: data, skipSaveDraft: true });
+      } else {
+        beginViewTransition(data.id, { session: data });
+      }
       if (!state.sessions.some((s) => s.id === data.id)) {
         state.sessions = [data, ...state.sessions];
       }
@@ -9009,6 +9096,7 @@
 
   function pauseBackgroundTimers() {
     persistStoredDraftsNow(state.drafts);
+    clearBootstrapRetry();
     stopPoll();
     stopSessionsRefresh();
     if (state.liveTimer) {
@@ -9026,15 +9114,23 @@
     state.lastResumeAt = now;
 
     syncSidebarLayout();
-    if (state.swReg) {
-      state.swReg.update().catch(() => {});
-    }
-    if (!bootstrapping && !state.authInfo.authenticated && metaLoadedAt === 0 && state.sessions.length === 0 && (!el.authDialog || !el.authDialog.open)) {
-      bootstrap();
+    if (!state.authInfo.authenticated && (!el.authDialog || !el.authDialog.open)) {
+      const staleBootstrap = bootstrapping && bootstrapStartedAt > 0 && now - bootstrapStartedAt > 4000;
+      if (!bootstrapping || staleBootstrap) {
+        bootstrapRetryCount = 0;
+        bootstrap(staleBootstrap);
+      }
       return;
     }
     maybeApplyPendingReload();
-    scheduleSessionsRefresh();
+    if (state.authInfo.authenticated) {
+      if (metaLoadedAt === 0) {
+        loadMeta().catch(() => false);
+      }
+      loadSessions(true);
+    } else {
+      scheduleSessionsRefresh();
+    }
     startContextTimer();
     renderContextNotice();
     if (state.liveRun && !state.liveTimer) {
@@ -9131,8 +9227,9 @@
     }
     persistStoredDraftsNow(state.drafts);
   });
-  window.addEventListener("pageshow", () => {
+  window.addEventListener("pageshow", (e) => {
     if (document.visibilityState === "visible") {
+      if (e && e.persisted) state.lastResumeAt = 0;
       handlePageResume();
     }
   });
@@ -9177,7 +9274,17 @@
   });
 
   window.addEventListener("online", () => {
-    if (!state.authInfo.authenticated || document.hidden) return;
+    if (document.hidden) return;
+    if (!state.authInfo.authenticated) {
+      if (!el.authDialog || !el.authDialog.open) {
+        bootstrapRetryCount = 0;
+        bootstrap(true);
+      }
+      return;
+    }
+    if (metaLoadedAt === 0) {
+      loadMeta().catch(() => false);
+    }
     loadSessions(true);
     if (state.activeId && !state.streamAbort && !state.stops.has(state.activeId)) {
       selectSession(state.activeId, true);
@@ -9495,6 +9602,17 @@
   bindPrefToggle(el.prefShowStatusFilter, "showStatusFilter", () => renderSessions(true));
   bindPrefToggle(el.prefShowStepTimes, "showStepTimes");
 
+  applyDisplayPrefs();
+  syncSidebarLayout();
+  cleanupLegacySW();
+  setupViewportHandling();
+  setupDrawerSwipeGestures();
+  updateVoiceAvailability();
+  renderCallLangButtons();
+  startContextTimer();
+  renderHeader();
+  renderMessages();
+
   window.__mbxWeb = Object.freeze({
     speakableText,
     splitSpeechChunks,
@@ -9507,16 +9625,13 @@
     formatModelLabel,
     latestContextTokens,
   });
-
-  applyDisplayPrefs();
-  syncSidebarLayout();
-  registerSW();
-  setupViewportHandling();
-  setupDrawerSwipeGestures();
-  updateVoiceAvailability();
-  renderCallLangButtons();
-  startContextTimer();
-  renderHeader();
-  renderMessages();
+  if (typeof window.__mbxBootDisarm === "function") {
+    window.__mbxBootDisarm();
+  }
   bootstrap();
+  } catch (err) {
+    window.__mbxWebInitialized = false;
+    window.__mbxBootError = String((err && err.message) || err || "Startup error");
+    throw err;
+  }
 })();

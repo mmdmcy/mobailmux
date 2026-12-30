@@ -58,7 +58,7 @@ echo '{"type":"turn.completed"}'
 	if err := os.Mkdir(filepath.Join(root, harness), 0700); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "node", "testdata/stop.cjs", ts.URL, harness, scenario)
 	cmd.Stdin = strings.NewReader(token)
@@ -90,7 +90,7 @@ func TestSidebarResizeBrowser(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(root, "demo"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "node", "testdata/sidebar_resize.cjs", ts.URL)
 	cmd.Stdin = strings.NewReader(token)

@@ -993,16 +993,17 @@ func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 	checks := map[string][]string{
 		"static/sw.js": {
 			"mbx-web-shell-__MBX_SHELL__",
-			"/auth/",
-			"/boot.js?v=__MBX_SHELL__",
-			"fetchWithRetry",
-			"isValidAssetResponse",
-			"Response.error()",
+			"skipWaiting",
+			"caches.delete",
+			"self.registration.unregister",
 		},
 		"static/boot.js": {
 			"window.__mbxWeb",
 			"/app.js?v=__MBX_SHELL__",
 			"mbx-boot-recovery",
+			"__mbxBootDisarm",
+			"__mbxBootError",
+			"cleanupLegacySW",
 		},
 		"static/style.css": {
 			"--app-top",
@@ -1051,7 +1052,9 @@ func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 			"id=\"app-version-tag\"",
 			"id=\"btn-auth-sso\"",
 			"placeholder=\"Message...\"",
-			"/boot.js?v=__MBX_SHELL__",
+			"id=\"mbx-app-script\"",
+			"id=\"mbx-boot\"",
+			"__MBX_BOOT_SCRIPT__",
 		},
 		"static/app.js": {
 			"visualViewport",
@@ -1085,7 +1088,7 @@ func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 			"handleMessagesWrapResize",
 			"ResizeObserver",
 			"verifyServerReachableForReload",
-			"hadController",
+			"cleanupLegacySW",
 			"idleViewportHeight",
 		},
 	}
@@ -1101,6 +1104,15 @@ func TestStaticAssetsIncludeMobileVoiceAndRecovery(t *testing.T) {
 				t.Errorf("%s missing expected marker %q", path, needle)
 			}
 		}
+	}
+
+	// Ensure sw.js does not intercept fetch requests (avoids iOS PWA SW suspension freezes).
+	swRaw, err := staticFS.ReadFile("static/sw.js")
+	if err != nil {
+		t.Fatalf("read embedded sw.js: %v", err)
+	}
+	if strings.Contains(string(swRaw), `addEventListener("fetch"`) || strings.Contains(string(swRaw), `addEventListener('fetch'`) {
+		t.Errorf("static/sw.js must remain cleanup-only without a fetch listener")
 	}
 
 	// Ensure device switching in the header is never hidden on small viewports.
@@ -1158,8 +1170,13 @@ func TestHealthAndAPIIncludeShellVersionHeader(t *testing.T) {
 		t.Fatalf("health payload = %+v, want ok=true shell=%q version=%q", payload, want, embeddedBuildVersion())
 	}
 
-	// Served static assets must have __MBX_SHELL__ resolved to the exact embedded shell tag.
+	// Served static assets must have __MBX_SHELL__ resolved to the exact embedded shell tag,
+	// and "/" must embed boot.js inline with a matching CSP sha256 hash (no unsafe-inline).
 	shellTag := embeddedShellTag()
+	bootInline, bootCSP := embeddedBootScript()
+	if bootInline == "" || !strings.HasPrefix(bootCSP, "'sha256-") {
+		t.Fatalf("embeddedBootScript() invalid: len=%d csp=%q", len(bootInline), bootCSP)
+	}
 	for _, path := range []string{"/", "/sw.js", "/app.js", "/boot.js"} {
 		r, err := http.Get(ts.URL + path)
 		if err != nil {
@@ -1173,6 +1190,21 @@ func TestHealthAndAPIIncludeShellVersionHeader(t *testing.T) {
 		}
 		if !strings.Contains(text, shellTag) {
 			t.Fatalf("GET %s missing resolved shell tag %q", path, shellTag)
+		}
+		if path == "/" {
+			if strings.Contains(text, bootScriptPlaceholder) {
+				t.Fatalf("GET / still contains unresolved %s", bootScriptPlaceholder)
+			}
+			if !strings.Contains(text, "<script id=\"mbx-boot\">"+bootInline+"</script>") {
+				t.Fatalf("GET / missing exact inline boot watchdog script")
+			}
+			csp := r.Header.Get("Content-Security-Policy")
+			if !strings.Contains(csp, "script-src 'self' "+bootCSP) {
+				t.Fatalf("GET / CSP = %q, want script-src 'self' %s", csp, bootCSP)
+			}
+			if strings.Contains(csp, "script-src 'self' 'unsafe-inline'") {
+				t.Fatalf("GET / CSP must not allow script unsafe-inline: %q", csp)
+			}
 		}
 	}
 }
