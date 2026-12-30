@@ -1134,11 +1134,16 @@ func (s *server) loadSessionWindow(sess *Session, wq messageWindowQuery, activeR
 		}
 	}
 	win, err := readLocalWindowWithProse(localPath, history, wq.limit, wq.hasBefore, wq.before, wq.minProse)
-	if err == nil && sess.Harness == "codex" && !wq.hasBefore {
+	if err == nil && !wq.hasBefore {
 		for i := len(win.Messages) - 1; i >= 0; i-- {
 			m := win.Messages[i]
 			if m.Role == "assistant" && m.Usage != nil {
-				attachCodexContext(sess.ExternalID, m.Usage)
+				switch sess.Harness {
+				case "codex":
+					attachCodexContext(sess.ExternalID, m.Usage)
+				case "agy":
+					attachAgyContext(s.agyBaseDir(), sess.ExternalID, m.Usage)
+				}
 				break
 			}
 		}
@@ -1738,11 +1743,16 @@ func (s *server) runSessionTurnAsync(runCtx context.Context, cancelRun context.C
 					}
 				}
 			case "delta", "thinking", "tool", "usage":
-				if sess.Harness == "codex" && ev.Type == "usage" {
+				if ev.Type == "usage" && ev.Usage != nil {
 					extMu.Lock()
 					id := savedExtID
 					extMu.Unlock()
-					attachCodexContext(id, ev.Usage)
+					switch sess.Harness {
+					case "codex":
+						attachCodexContext(id, ev.Usage)
+					case "agy":
+						attachAgyContext(s.agyBaseDir(), id, ev.Usage)
+					}
 				}
 				run.recordEvent(ev)
 				if sess.Harness == "agy" && ev.Type == "tool" && ev.Tool != nil &&
@@ -1783,6 +1793,9 @@ func (s *server) runSessionTurnAsync(runCtx context.Context, cancelRun context.C
 		shutdownKilled := run.wasShutdownKilled()
 		cancelled := shutdownKilled || run.wasKilled() || (doneEv != nil && doneEv.Cancelled)
 		finalText, finalThinking, finalTools, finalUsage := run.finalize(cancelled)
+		if sess.Harness == "agy" && finalUsage != nil && finalUsage.ContextTokens == 0 {
+			attachAgyContext(s.agyBaseDir(), finalExtID, finalUsage)
+		}
 		stopReason := ""
 		if shutdownKilled {
 			stopReason = "server_restart"

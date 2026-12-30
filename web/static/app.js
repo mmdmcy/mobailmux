@@ -267,6 +267,7 @@
     pendingUploads: new Map(), // Map<draftKey, number>
     selectRetryCount: 0,
     selectRetryTimer: null,
+    selectLoadFailed: false,
     lightboxReturnFocus: null,
     drafts: new Map(savedDrafts), // Map<sessionId, { text, images }>
     pendingSubmissions: new Map(), // Map<sessionId, { text, images, draftRef }>
@@ -758,10 +759,32 @@
       : "";
   }
 
-  function refreshSelectedActivity() {
+  function refreshSelectedActivity(allowSync = false) {
     const selected = state.sessions.find(s => s.id === state.activeId && s.active);
-    if (selected && !state.streaming && !state.streamAbort && !state.stops.has(state.activeId) && !state.loadingSession && !document.hidden) {
-      selectSession(state.activeId, true);
+    if (selected && selected.activity && state.liveRun && !state.streamAbort) {
+      const act = selected.activity;
+      const actStart = act.started_at ? Date.parse(act.started_at) : 0;
+      if (Number.isFinite(actStart) && actStart > 0 && actStart < state.liveRun.startedAtMs - 1500) {
+        state.liveRun.startedAtMs = actStart;
+      }
+      if (act.phase && (state.liveRun.phase === "starting" || act.phase !== "starting")) {
+        state.liveRun.phase = act.phase;
+        if (act.phase === "tool") {
+          if (act.current_tool && (!state.liveRun.currentTool || !state.liveRun.currentTool.startsWith(act.current_tool))) {
+            state.liveRun.currentTool = act.current_tool;
+          }
+        } else {
+          state.liveRun.currentTool = "";
+        }
+      }
+    }
+    if (allowSync && !state.streamAbort && !state.stops.has(state.activeId) && !state.loadingSession && !document.hidden) {
+      const pollIdle = !state.pollTimer && !state.selectAbort && !state.selectRetryTimer;
+      const needsActiveSync = Boolean(selected && (!state.streaming || state.selectLoadFailed || pollIdle));
+      const needsFinishedSync = Boolean(!selected && state.activeId && (state.selectLoadFailed || (state.streaming && pollIdle)));
+      if (needsActiveSync || needsFinishedSync) {
+        selectSession(state.activeId, true);
+      }
     }
     const node = el.statusLine.querySelector(".status-activity");
     if (!node) return;
@@ -832,8 +855,11 @@
     if (document.hidden || state.stops.has(state.activeId) || voice.dictating) return;
     const lr = state.liveRun;
     if (!lr) return;
-    const label = formatLiveRunLabel(lr);
-    const phase = lr.phase || "starting";
+    const effective = (state.selectLoadFailed || state.selectRetryTimer) && !lr.reconnecting
+      ? { ...lr, reconnecting: true }
+      : lr;
+    const label = formatLiveRunLabel(effective);
+    const phase = effective.phase || "starting";
     if (Date.now() >= state.statusErrorUntil) {
       setStatus(label, false, phase);
     }
@@ -1304,6 +1330,9 @@
   }
 
   function formatFetchError(err, fallback) {
+    if (err && err.name === "AbortError") {
+      return fallback || "Request timed out — retrying…";
+    }
     const raw = err && err.message ? String(err.message) : "";
     if (!raw || /load failed|failed to fetch|networkerror|network request failed/i.test(raw)) {
       return "Network error — server unreachable or reconnecting. Tap Refresh to retry.";
@@ -1549,8 +1578,11 @@
     if (u.input_tokens) parts.push(`${u.input_tokens.toLocaleString()} in`);
     if (u.cache_read_tokens) parts.push(`${u.cache_read_tokens.toLocaleString()} cached`);
     if (u.output_tokens) parts.push(`${u.output_tokens.toLocaleString()} out`);
-    if ((harness === "codex" || harness === "grok") && parts.length) {
-      const ctx = computeContextTokens(u, harness);
+    const ctx = computeContextTokens(u, harness);
+    const rawIn = Math.max(0, Number(u.input_tokens || 0)) + Math.max(0, Number(u.cache_read_tokens || u.cached_input_tokens || 0));
+    const isCumulative = harness === "codex" || harness === "grok" ||
+      (Number.isSafeInteger(u.context_tokens) && u.context_tokens > 0 && rawIn > u.context_tokens * 2);
+    if (isCumulative && parts.length) {
       return (ctx ? ctx.toLocaleString() + " ctx · " : "") + "Cumulative " + parts.join(" / ");
     }
     return parts.join(" / ");
@@ -5814,7 +5846,11 @@
     }
     const controller = new AbortController();
     state.sessionsController = controller;
-    const timeout = setTimeout(() => controller.abort(), 15000);
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 15000);
     const seq = ++state.sessionsLoadSeq;
     try {
       const res = await apiFetch("/api/sessions", { signal: controller.signal });
@@ -5829,11 +5865,15 @@
       recordSessionTransitions(state.sessions, nextSessions);
       state.sessions = nextSessions;
       renderSessions();
-      refreshSelectedActivity();
+      refreshSelectedActivity(true);
     } catch (err) {
       if (seq !== state.sessionsLoadSeq) return;
-      if (err && err.name !== "AbortError" && err.message !== "Authentication required") {
-        setStatus(formatFetchError(err, "Could not refresh conversations."), true);
+      if (err && err.message !== "Authentication required") {
+        if (timedOut) {
+          setStatus("Timed out refreshing conversations — retrying…", true);
+        } else if (err.name !== "AbortError") {
+          setStatus(formatFetchError(err, "Could not refresh conversations."), true);
+        }
       }
     } finally {
       clearTimeout(timeout);
@@ -5895,6 +5935,7 @@
     clearTimeout(state.selectRetryTimer);
     state.selectRetryTimer = null;
     state.selectRetryCount = 0;
+    state.selectLoadFailed = false;
     const myToken = ++state.viewToken;
     detachStream();
     stopPoll();
@@ -5976,10 +6017,13 @@
         usage: (ar && ar.usage) || null,
         live: true,
       });
+      const parsedStart = parseTimestampMs(ar && ar.started_at);
       const elapsedSec = ar && typeof ar.elapsed_sec === "number" ? Math.max(0, ar.elapsed_sec) : 0;
-      const startedAtMs = ar
-        ? (Date.now() - elapsedSec * 1000)
-        : (state.liveRun ? state.liveRun.startedAtMs : Date.now());
+      const startedAtMs = parsedStart
+        ? Math.min(Date.now(), parsedStart)
+        : (ar
+          ? (Date.now() - elapsedSec * 1000)
+          : (state.liveRun ? state.liveRun.startedAtMs : Date.now()));
       startLiveRun({
         startedAtMs,
         phase: (ar && ar.phase) || "starting",
@@ -5989,6 +6033,55 @@
       stopLiveRun();
     }
     return serverMsgs;
+  }
+
+  function parseTimestampMs(iso) {
+    if (!iso) return 0;
+    const ms = Date.parse(iso);
+    return Number.isFinite(ms) && ms > 0 ? ms : 0;
+  }
+
+  function reconcileCachedSessionView(cachedData, listSess) {
+    if (!cachedData || !cachedData.session || !listSess) return cachedData;
+    const act = listSess.activity || null;
+    if (!listSess.active) {
+      if (!cachedData.active) return cachedData;
+      return {
+        ...cachedData,
+        session: { ...cachedData.session, active: false, activity: null },
+        active: false,
+        active_run: null,
+      };
+    }
+    const baseAr = cachedData.active_run ? { ...cachedData.active_run } : {};
+    const actStart = parseTimestampMs((act && act.started_at) || listSess.active_at);
+    const cachedStart = parseTimestampMs(baseAr.started_at);
+    if (actStart && (!cachedStart || actStart < cachedStart)) {
+      baseAr.started_at = new Date(actStart).toISOString();
+    } else if (!cachedStart && act && typeof act.elapsed_sec === "number") {
+      baseAr.started_at = new Date(Date.now() - Math.max(0, act.elapsed_sec) * 1000).toISOString();
+    }
+    if (act) {
+      if (typeof act.elapsed_sec === "number") {
+        baseAr.elapsed_sec = Math.max(0, act.elapsed_sec);
+      }
+      if (act.phase && (!baseAr.phase || baseAr.phase === "starting" || act.phase !== "starting")) {
+        baseAr.phase = act.phase;
+        if (act.phase === "tool") {
+          if (act.current_tool && (!baseAr.current_tool || !baseAr.current_tool.startsWith(act.current_tool))) {
+            baseAr.current_tool = act.current_tool;
+          }
+        } else {
+          baseAr.current_tool = "";
+        }
+      }
+    }
+    return {
+      ...cachedData,
+      session: { ...cachedData.session, active: true, activity: act || cachedData.session.activity || null },
+      active: true,
+      active_run: baseAr,
+    };
   }
 
   function cacheSessionView(id, data) {
@@ -6034,6 +6127,7 @@
       const startedAtMs = state.liveRun ? state.liveRun.startedAtMs : Date.now();
       snap.active_run = {
         turn_id: state.turnId || "",
+        started_at: new Date(startedAtMs).toISOString(),
         phase: (state.liveRun && state.liveRun.phase) || "starting",
         current_tool: (state.liveRun && state.liveRun.currentTool) || "",
         elapsed_sec: Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000)),
@@ -6050,7 +6144,9 @@
     if (!id) return;
     let viewSeq;
     let paintedFromCache = false;
-    const cachedData = !keepScroll ? state.sessionViewCache.get(id) : null;
+    const rawCachedData = !keepScroll ? state.sessionViewCache.get(id) : null;
+    const listSess = !keepScroll ? (state.sessions.find((s) => s.id === id) || null) : null;
+    const cachedData = rawCachedData ? reconcileCachedSessionView(rawCachedData, listSess) : null;
     if (keepScroll) {
       if (state.activeId && id !== state.activeId) return;
       stopPoll();
@@ -6092,7 +6188,26 @@
     const ac = new AbortController();
     state.selectAbort = ac;
     const revision = selectionRevision;
-    const timeout = setTimeout(() => ac.abort(), 15000);
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      ac.abort();
+    }, 15000);
+
+    const scheduleSelectRetry = () => {
+      if (!document.hidden && state.activeId === id && state.selectRetryCount < 5) {
+        const delayMs = Math.min(15000, 2000 * (2 ** state.selectRetryCount));
+        state.selectRetryCount++;
+        clearTimeout(state.selectRetryTimer);
+        const retrySeq = viewSeq;
+        state.selectRetryTimer = setTimeout(() => {
+          state.selectRetryTimer = null;
+          if (!document.hidden && state.viewToken === retrySeq && state.activeId === id && !state.streamAbort) {
+            selectSession(id, true);
+          }
+        }, delayMs);
+      }
+    };
 
     try {
       let fetchId = id;
@@ -6111,6 +6226,17 @@
       );
       if (ac.signal.aborted || viewSeq !== state.viewToken) return;
       if (!res.ok) {
+        const transient = res.status === 429 || res.status >= 500;
+        if (transient) {
+          state.selectLoadFailed = true;
+          state.loadingSession = false;
+          syncComposerAvailability();
+          renderMessages();
+          setStatus(`Could not load conversation (HTTP ${res.status}) — retrying…`, true);
+          scheduleSelectRetry();
+          return;
+        }
+        state.selectLoadFailed = false;
         state.sessionViewCache.delete(id);
         if (paintedFromCache) {
           state.messages = [];
@@ -6134,6 +6260,7 @@
       if (idChanged) {
         migrateDraft(id, data.session.id);
       }
+      state.selectLoadFailed = false;
       state.loadingSession = false;
       syncComposerAvailability();
       state.activeId = data.session.id;
@@ -6201,23 +6328,16 @@
       return true;
     } catch (err) {
       if (state.selectAbort !== ac || viewSeq !== state.viewToken) return;
+      state.selectLoadFailed = true;
       state.loadingSession = false;
       syncComposerAvailability();
       renderMessages();
       if (err && err.message !== "Authentication required") {
-        setStatus(formatFetchError(err, "Could not load conversation."), true);
-        if (!document.hidden && state.activeId === id && state.selectRetryCount < 5) {
-          const delayMs = Math.min(15000, 2000 * (2 ** state.selectRetryCount));
-          state.selectRetryCount++;
-          clearTimeout(state.selectRetryTimer);
-          const retrySeq = viewSeq;
-          state.selectRetryTimer = setTimeout(() => {
-            state.selectRetryTimer = null;
-            if (!document.hidden && state.viewToken === retrySeq && state.activeId === id && !state.streamAbort) {
-              selectSession(id, true);
-            }
-          }, delayMs);
-        }
+        const msg = timedOut
+          ? "Timed out loading conversation — retrying…"
+          : formatFetchError(err, "Could not load conversation.");
+        setStatus(msg, true);
+        scheduleSelectRetry();
       }
     } finally {
       clearTimeout(timeout);

@@ -25,8 +25,8 @@ import (
 )
 
 const (
-	agySessionPrefix     = "agy-"
-	untitledSessionTitle = "Untitled session"
+	agySessionPrefix        = "agy-"
+	untitledSessionTitle    = "Untitled session"
 	maxAutoTitleLen         = 64
 	defaultMessageLimit     = 40
 	maxMessageLimit         = 500
@@ -1454,17 +1454,17 @@ func decodeTranscriptSpan(f *os.File, sp transcriptMsgSpan, buf *[]byte) (Messag
 		return Message{}, "", false, err
 	}
 	var rec struct {
-		StepIndex       int    `json:"step_index"`
-		Source          string `json:"source"`
-		Type            string `json:"type"`
-		CreatedAt       string `json:"created_at"`
-		Model           string `json:"model"`
+		StepIndex       int             `json:"step_index"`
+		Source          string          `json:"source"`
+		Type            string          `json:"type"`
+		CreatedAt       string          `json:"created_at"`
+		Model           string          `json:"model"`
 		Content         string          `json:"content"`
 		Thinking        string          `json:"thinking"`
 		Error           json.RawMessage `json:"error"`
 		InputTokens     int64           `json:"input_tokens"`
-		OutputTokens    int64  `json:"output_tokens"`
-		CacheReadTokens int64  `json:"cache_read_tokens"`
+		OutputTokens    int64           `json:"output_tokens"`
+		CacheReadTokens int64           `json:"cache_read_tokens"`
 		ToolCalls       []struct {
 			Name string          `json:"name"`
 			Args json.RawMessage `json:"args"`
@@ -1497,8 +1497,9 @@ func decodeTranscriptSpan(f *os.File, sp transcriptMsgSpan, buf *[]byte) (Messag
 			})
 		}
 		var usage *Usage
-		if rec.InputTokens > 0 || rec.OutputTokens > 0 {
+		if rec.InputTokens > 0 || rec.OutputTokens > 0 || rec.CacheReadTokens > 0 {
 			usage = &Usage{
+				ContextTokens:   rec.InputTokens + rec.CacheReadTokens,
 				InputTokens:     rec.InputTokens,
 				OutputTokens:    rec.OutputTokens,
 				CacheReadTokens: rec.CacheReadTokens,
@@ -1679,16 +1680,64 @@ func readManagedAgyWindow(base, conversationID string, limit int, hasBefore bool
 	return readManagedAgyWindowWithOptions(base, conversationID, limit, hasBefore, before, 0, time.Time{}, localPath, history)
 }
 
+// latestAgyContextTokensAtOrBefore finds the most recent per-call PLANNER_RESPONSE
+// context size (input_tokens + cache_read_tokens) in transcript_full.jsonl at or
+// before maxNano (or the latest call when maxNano == 0).
+func latestAgyContextTokensAtOrBefore(f *os.File, spans []transcriptMsgSpan, maxNano int64, buf *[]byte) int64 {
+	for i := len(spans) - 1; i >= 0; i-- {
+		sp := spans[i]
+		if sp.local || sp.userAt != 0 {
+			continue
+		}
+		if maxNano > 0 && sp.createdAt > maxNano {
+			continue
+		}
+		msg, _, ok, err := decodeTranscriptSpan(f, sp, buf)
+		if err != nil {
+			return 0
+		}
+		if ok && msg.Role == "assistant" && msg.Usage != nil && msg.Usage.ContextTokens > 0 {
+			return msg.Usage.ContextTokens
+		}
+	}
+	return 0
+}
+
+// attachAgyContext resolves cumulative stream-json usage totals to the true
+// single-call context size from the conversation's transcript_full.jsonl.
+func attachAgyContext(base, externalID string, u *Usage) {
+	if base == "" || externalID == "" || u == nil || u.ContextTokens > 0 {
+		return
+	}
+	path, err := fullTranscriptPathForBase(base, externalID)
+	if err != nil {
+		return
+	}
+	spans, err := getOrBuildTranscriptIndex(path)
+	if err != nil || len(spans) == 0 {
+		return
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	var buf []byte
+	if ctxTok := latestAgyContextTokensAtOrBefore(f, spans, 0, &buf); ctxTok > 0 {
+		u.ContextTokens = ctxTok
+	}
+}
+
 func readManagedAgyWindowWithOptions(base, conversationID string, limit int, hasBefore bool, before int, minProse int, inProgressCutoff time.Time, localPath string, history []historySpan) (messageWindow, error) {
 	path, err := fullTranscriptPathForBase(base, conversationID)
 	if err != nil {
 		return messageWindow{}, err
 	}
-	spans, err := getOrBuildTranscriptIndex(path)
+	rawSpans, err := getOrBuildTranscriptIndex(path)
 	if err != nil {
 		return messageWindow{}, err
 	}
-	spans = mergeStoppedTurns(spans, history)
+	spans := mergeStoppedTurns(rawSpans, history)
 	if !hasBefore && !inProgressCutoff.IsZero() {
 		spans = trimInProgressAgySpans(spans, inProgressCutoff)
 		spans = appendPendingLocalUserSpan(spans, history, inProgressCutoff)
@@ -1736,6 +1785,15 @@ func readManagedAgyWindowWithOptions(base, conversationID string, limit int, has
 			}
 			if err = json.NewDecoder(io.NewSectionReader(local, sp.off, int64(sp.length))).Decode(&msg); err != nil {
 				return win, err
+			}
+			if msg.Role == "assistant" && msg.Usage != nil && msg.Usage.ContextTokens == 0 {
+				var maxNano int64
+				if !msg.CreatedAt.IsZero() {
+					maxNano = msg.CreatedAt.Add(2 * time.Second).UnixNano()
+				}
+				if ctxTok := latestAgyContextTokensAtOrBefore(f, rawSpans, maxNano, &buf); ctxTok > 0 {
+					msg.Usage.ContextTokens = ctxTok
+				}
 			}
 			win.Messages = append(win.Messages, msg)
 			continue

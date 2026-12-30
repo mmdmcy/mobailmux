@@ -51,11 +51,30 @@ func readTurnScope(procDir, root, scope string) (string, int64, int64, []string)
 	return "", 0, 0, nil
 }
 
+func isTerminalWaitSite(site string) bool {
+	switch site {
+	case "n_tty_read", "tty_read", "wait_woken", "poll_schedule_timeout", "do_poll":
+		return true
+	default:
+		return false
+	}
+}
+
 // A tty file descriptor alone is not evidence of a wait. Prefer the actual
 // read descriptor. When the kernel hides syscall details or a program polls
 // multiple descriptors, require an explicit /dev/tty and a matching wait site.
-// Never open the terminal itself or retain syscall arguments.
+// Check wchan first because it does not trigger Yama ptrace-attach checks on
+// unrelated threads in the scope. Never open the terminal itself or retain
+// syscall arguments.
 func terminalReader(task string) bool {
+	wait, waitErr := os.ReadFile(filepath.Join(task, "wchan"))
+	var waitSite string
+	if waitErr == nil {
+		waitSite, _, _ = strings.Cut(strings.TrimSpace(string(wait)), ".")
+		if waitSite != "" && !isTerminalWaitSite(waitSite) {
+			return false
+		}
+	}
 	raw, _ := os.ReadFile(filepath.Join(task, "syscall"))
 	fields := strings.Fields(string(raw))
 	if len(fields) >= 2 {
@@ -74,11 +93,7 @@ func terminalReader(task string) bool {
 			return ok && err == nil
 		}
 	}
-	wait, _ := os.ReadFile(filepath.Join(task, "wchan"))
-	site, _, _ := strings.Cut(strings.TrimSpace(string(wait)), ".")
-	switch site {
-	case "n_tty_read", "tty_read", "wait_woken", "poll_schedule_timeout", "do_poll":
-	default:
+	if waitErr != nil || !isTerminalWaitSite(waitSite) {
 		return false
 	}
 	dir, err := os.Open(filepath.Join(task, "fd"))

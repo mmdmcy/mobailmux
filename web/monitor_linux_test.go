@@ -71,6 +71,17 @@ func TestTurnSamples(t *testing.T) {
 	if !got.Isolated || got.CPUPercent != nil || got.MemoryBytes != 1050624 || got.Processes != 2 || got.InputWait {
 		t.Fatalf("scope change: %+v", got)
 	}
+	// Non-terminal wchan (e.g. pipe_read) must short-circuit before inspecting syscall.
+	write("22/task/24/wchan", "pipe_read")
+	write("22/task/24/syscall", fmt.Sprintf("%d 0x7 0x0", syscall.SYS_READ))
+	if terminalReader(filepath.Join(root, "22/task/24")) {
+		t.Fatal("pipe_read wchan should skip syscall/tty inspection")
+	}
+	write("22/task/24/wchan", "wait_woken")
+	if !terminalReader(filepath.Join(root, "22/task/24")) {
+		t.Fatal("wait_woken wchan with tty read syscall should detect terminal wait")
+	}
+	write("22/task/24/wchan", "futex_do_wait")
 	write("slice/turn.scope/cpu.stat", "usage_usec 8500000\n")
 	_, got = sample(42, s)
 	if got.CPUPercent == nil || *got.CPUPercent != 150 {
