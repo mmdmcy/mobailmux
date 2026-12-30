@@ -73,3 +73,28 @@ func TestDraftTabsBrowser(t *testing.T) {
 	}
 	testStopBrowser(t, "codex", "draft-tabs")
 }
+
+func TestSidebarResizeBrowser(t *testing.T) {
+	if os.Getenv("MBX_BROWSER_TEST") != "1" {
+		t.Skip("opt-in Chromium test")
+	}
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	agy := writeScript(t, tmp, "mock-agy", `[ "$1" = models ] && exit 0`)
+	codex := writeScript(t, tmp, "mock-codex", mockCatalog)
+	srv, ts, token, root, _ := newTestServer(t, agy, codex)
+	defer func() {
+		srv.runs.cancelAll()
+		srv.turnWG.Wait()
+	}()
+	if err := os.Mkdir(filepath.Join(root, "demo"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "node", "testdata/sidebar_resize.cjs", ts.URL)
+	cmd.Stdin = strings.NewReader(token)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("browser: %v\n%s", err, out)
+	}
+}

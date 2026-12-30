@@ -2786,6 +2786,7 @@ a:focus-visible {
 }
 
 .drawer-scrim {
+  display: none;
   position: fixed;
   inset: 0;
   background: rgba(10, 12, 16, 0.6);
@@ -2798,6 +2799,10 @@ a:focus-visible {
 }
 
 @media (max-width: 820px) {
+  .drawer-scrim {
+    display: block;
+  }
+
   .app-shell,
   .app-shell.sidebar-collapsed {
     grid-template-columns: 1fr;

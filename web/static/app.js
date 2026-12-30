@@ -882,17 +882,79 @@
   }
 
   const MOBILE_DRAWER_MAX_W = 820;
+  const mobileDrawerMedia = window.matchMedia
+    ? window.matchMedia(`(max-width: ${MOBILE_DRAWER_MAX_W}px)`)
+    : null;
 
   function isMobileDrawerLayout() {
+    if (mobileDrawerMedia) return mobileDrawerMedia.matches;
     return window.innerWidth <= MOBILE_DRAWER_MAX_W;
   }
+
+  let lastMobileDrawerLayout = isMobileDrawerLayout();
 
   function isSidebarOpen() {
     if (isMobileDrawerLayout()) return el.sidebar.classList.contains("open");
     return !el.app.classList.contains("sidebar-collapsed");
   }
 
+  function syncSidebarLayout() {
+    if (!el.app || !el.sidebar || !el.drawerScrim) return;
+    const mobile = isMobileDrawerLayout();
+    const crossedBreakpoint = mobile !== lastMobileDrawerLayout;
+    const menuBtn = document.getElementById("btn-menu");
+
+    if (!mobile) {
+      const wasDrawerOpen = el.sidebar.classList.contains("open");
+      el.sidebar.classList.remove("open", "dragging");
+      el.drawerScrim.classList.remove("dragging");
+      el.sidebar.style.transform = "";
+      el.drawerScrim.style.opacity = "";
+      el.drawerScrim.hidden = true;
+      if (crossedBreakpoint && wasDrawerOpen) {
+        el.app.classList.remove("sidebar-collapsed");
+      }
+      const collapsed = el.app.classList.contains("sidebar-collapsed");
+      el.sidebar.inert = collapsed;
+      if (menuBtn) {
+        menuBtn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+      }
+    } else {
+      if (crossedBreakpoint) {
+        el.sidebar.classList.remove("open", "dragging");
+        el.drawerScrim.classList.remove("dragging");
+        el.sidebar.style.transform = "";
+        el.drawerScrim.style.opacity = "";
+        el.drawerScrim.hidden = true;
+      }
+      const open = el.sidebar.classList.contains("open");
+      const dragging = el.sidebar.classList.contains("dragging");
+      el.sidebar.inert = !open && !dragging;
+      if (!dragging) {
+        el.drawerScrim.hidden = !open;
+      }
+      if (menuBtn) {
+        menuBtn.setAttribute("aria-expanded", open ? "true" : "false");
+      }
+    }
+    lastMobileDrawerLayout = mobile;
+  }
+
   function openDrawer(open) {
+    if (!isMobileDrawerLayout()) {
+      if (open) {
+        setSidebarOpen(true);
+      } else {
+        el.sidebar.classList.remove("open", "dragging");
+        el.drawerScrim.classList.remove("dragging");
+        el.sidebar.style.transform = "";
+        el.drawerScrim.style.opacity = "";
+        el.drawerScrim.hidden = true;
+        el.folderError.hidden = true;
+        syncSidebarLayout();
+      }
+      return;
+    }
     if (open && voice.dictating) stopDictation();
     const menuBtn = document.getElementById("btn-menu");
     el.sidebar.classList.remove("dragging");
@@ -900,24 +962,21 @@
     el.sidebar.style.transform = "";
     el.drawerScrim.style.opacity = "";
     el.sidebar.classList.toggle("open", open);
-    if (isMobileDrawerLayout()) {
-      el.sidebar.inert = !open;
-    } else {
-      el.sidebar.inert = false;
-    }
+    el.sidebar.inert = !open;
     if (menuBtn) {
       menuBtn.setAttribute("aria-expanded", open ? "true" : "false");
     }
     if (!open) {
       el.folderError.hidden = true;
-      if (isMobileDrawerLayout() && menuBtn && el.sidebar.contains(document.activeElement)) {
+      if (menuBtn && el.sidebar.contains(document.activeElement)) {
         menuBtn.focus();
       }
-    } else if (isMobileDrawerLayout()) {
+    } else {
       const firstFocusable = el.sidebar.querySelector("button:not([disabled]), input:not([disabled]), select:not([disabled]), a[href]");
       if (firstFocusable) firstFocusable.focus();
     }
     el.drawerScrim.hidden = !open;
+    lastMobileDrawerLayout = true;
   }
 
   function setSidebarOpen(open) {
@@ -926,6 +985,7 @@
       return;
     }
     if (open && voice.dictating) stopDictation();
+    const menuBtn = document.getElementById("btn-menu");
     el.app.classList.toggle("sidebar-collapsed", !open);
     el.sidebar.inert = !open;
     el.sidebar.classList.remove("open", "dragging");
@@ -933,7 +993,11 @@
     el.sidebar.style.transform = "";
     el.drawerScrim.style.opacity = "";
     el.drawerScrim.hidden = true;
+    if (menuBtn) {
+      menuBtn.setAttribute("aria-expanded", open ? "true" : "false");
+    }
     if (!open) el.folderError.hidden = true;
+    lastMobileDrawerLayout = false;
   }
 
   function decideDrawerSwipe({ wasOpen, dx, elapsedMs, drawerWidth }) {
@@ -948,7 +1012,6 @@
 
   function setupDrawerSwipeGestures() {
     if (!el.app || !el.sidebar || !el.drawerScrim) return;
-    const MOBILE_MAX_W = 820;
     const LOCK_DIST = 12;
     const SLOPE_RATIO = 0.75; // require clearly horizontal swipe (|dy| <= |dx| * 0.75)
 
@@ -1001,13 +1064,14 @@
       if (dragging) {
         dragging = false;
         resetDragStyles();
-        openDrawer(shouldStayOpen);
+        if (isMobileDrawerLayout()) openDrawer(shouldStayOpen);
+        else syncSidebarLayout();
       }
       startTarget = null;
     };
 
     el.app.addEventListener("touchstart", (e) => {
-      if (window.innerWidth > MOBILE_MAX_W) return;
+      if (!isMobileDrawerLayout()) return;
       if (!e.touches || e.touches.length !== 1) {
         cancelGesture();
         return;
@@ -1102,6 +1166,23 @@
     }, { passive: true });
 
     el.app.addEventListener("touchcancel", cancelGesture, { passive: true });
+    window.addEventListener("blur", cancelGesture);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") cancelGesture();
+    });
+    if (mobileDrawerMedia) {
+      if (typeof mobileDrawerMedia.addEventListener === "function") {
+        mobileDrawerMedia.addEventListener("change", () => {
+          cancelGesture();
+          syncSidebarLayout();
+        });
+      } else if (typeof mobileDrawerMedia.addListener === "function") {
+        mobileDrawerMedia.addListener(() => {
+          cancelGesture();
+          syncSidebarLayout();
+        });
+      }
+    }
 
     // Two-finger trackpad horizontal swipe (macOS / laptop touchpads):
     // Under natural scrolling, swiping left -> right produces deltaX < 0
@@ -6117,7 +6198,7 @@
         el.newError.textContent = message;
         el.newError.hidden = false;
         el.newError.scrollIntoView({ block: "center" });
-      } else if (fromFolder && (el.sidebar.classList.contains("open") || window.innerWidth > 820)) {
+      } else if (fromFolder && (el.sidebar.classList.contains("open") || !isMobileDrawerLayout())) {
         el.folderError.textContent = message;
         el.folderError.hidden = false;
       } else {
@@ -7759,6 +7840,7 @@
         kbOpen = isTouchMobile && promptFocused;
       }
       el.app.classList.toggle("keyboard-open", kbOpen);
+      syncSidebarLayout();
       const kbToggled = kbOpen !== wasKeyboardOpen;
       if (kbToggled) {
         autoResizePrompt();
@@ -8720,9 +8802,7 @@
     if (now - state.lastResumeAt < 250) return;
     state.lastResumeAt = now;
 
-    if (el.drawerScrim && el.sidebar && !el.sidebar.classList.contains("open")) {
-      el.drawerScrim.hidden = true;
-    }
+    syncSidebarLayout();
     if (state.swReg) {
       state.swReg.update().catch(() => {});
     }
@@ -9206,6 +9286,7 @@
   });
 
   applyDisplayPrefs();
+  syncSidebarLayout();
   registerSW();
   setupViewportHandling();
   setupDrawerSwipeGestures();
