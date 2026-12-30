@@ -81,6 +81,7 @@ type ActiveRun struct {
 	subs           map[chan StreamEvent]struct{}
 	closed         bool
 	started        time.Time
+	activeSince    time.Time
 	phase          string
 	currentTool    string
 	textBuf        strings.Builder
@@ -114,14 +115,16 @@ func newRunManager() *RunManager {
 }
 
 func newActiveRun(cancel context.CancelFunc) *ActiveRun {
+	now := time.Now().UTC()
 	return &ActiveRun{
-		id:      newID(),
-		cancel:  cancel,
-		done:    make(chan struct{}),
-		subs:    make(map[chan StreamEvent]struct{}),
-		started: time.Now().UTC(),
-		phase:   "starting",
-		toolIdx: make(map[string]int),
+		id:          newID(),
+		cancel:      cancel,
+		done:        make(chan struct{}),
+		subs:        make(map[chan StreamEvent]struct{}),
+		started:     now,
+		activeSince: now,
+		phase:       "starting",
+		toolIdx:     make(map[string]int),
 	}
 }
 
@@ -260,6 +263,15 @@ func (m *RunManager) queueCount(sessionID string) int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return len(m.queues[sessionID])
+}
+
+func (m *RunManager) firstQueuedAt(sessionID string) time.Time {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if q := m.queues[sessionID]; len(q) > 0 {
+		return q[0].CreatedAt
+	}
+	return time.Time{}
 }
 
 func (m *RunManager) hasQueued(sessionID string) bool {
@@ -678,6 +690,9 @@ func (m *RunManager) finishAndPopNext(sessionID string, run *ActiveRun, allowDra
 				}
 				ctx, cancel := context.WithCancel(context.Background())
 				nr := newActiveRun(cancel)
+				if !run.activeSince.IsZero() {
+					nr.activeSince = run.activeSince
+				}
 				m.runs[sessionID] = nr
 				next, nextRun, nextCtx, nextCancel = &first, nr, ctx, cancel
 			} else {

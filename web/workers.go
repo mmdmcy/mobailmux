@@ -77,6 +77,7 @@ type TurnResources struct {
 type TurnActivity struct {
 	Phase       string         `json:"phase"`
 	CurrentTool string         `json:"current_tool,omitempty"`
+	StartedAt   *time.Time     `json:"started_at,omitempty"`
 	ElapsedSec  int            `json:"elapsed_sec"`
 	QuietSec    int            `json:"quiet_sec"`
 	ToolCount   int            `json:"tool_count"`
@@ -96,8 +97,13 @@ func (m *RunManager) activity(id string) *TurnActivity {
 	if last.IsZero() {
 		last = run.started
 	}
+	startedAt := run.activeSince
+	if startedAt.IsZero() {
+		startedAt = run.started
+	}
 	a := &TurnActivity{
 		Phase: run.phase, ToolCount: len(run.tools), Resources: run.resources,
+		StartedAt: &startedAt,
 		ElapsedSec: int(time.Since(run.started).Seconds()), QuietSec: int(time.Since(last).Seconds()),
 	}
 	// The session list needs only a name. Never include a command or tool input.

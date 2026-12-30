@@ -87,6 +87,7 @@ type Session struct {
 	Empty            bool          `json:"empty,omitempty"`
 	CreatedAt        time.Time     `json:"created_at"`
 	UpdatedAt        time.Time     `json:"updated_at"`
+	ActiveAt         *time.Time    `json:"active_at,omitempty"`
 	Active           bool          `json:"active,omitempty"`
 	OpenInTerminal   bool          `json:"open_in_terminal,omitempty"`
 	QueuePaused      bool          `json:"queue_paused,omitempty"`

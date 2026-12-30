@@ -689,6 +689,10 @@ func listAgySummariesFromBaseWithService(ctx context.Context, base string, limit
 					ts = sm.UpdatedAt
 				}
 			}
+			var activeAt *time.Time
+			if userAt := validAgyTimestamp(r.LastUserInput); !userAt.IsZero() {
+				activeAt = &userAt
+			}
 			result = append(result, Session{
 				ID:         agySessionPrefix + r.ID,
 				Harness:    "agy",
@@ -698,6 +702,7 @@ func listAgySummariesFromBaseWithService(ctx context.Context, base string, limit
 				Source:     "agy-db",
 				CreatedAt:  ts,
 				UpdatedAt:  ts,
+				ActiveAt:   activeAt,
 			})
 		}
 		return result
@@ -711,6 +716,34 @@ type agySummaryRow struct {
 	Preview       string `json:"preview"`
 	WorkspaceURIs string `json:"workspace_uris"`
 	Modified      string `json:"last_modified_time"`
+	LastUserInput string `json:"last_user_input_time"`
+}
+
+func validAgyTimestamp(raw string) time.Time {
+	t := parseAgyTime(raw)
+	if t.IsZero() || t.Year() <= 1 {
+		return time.Time{}
+	}
+	return t
+}
+
+func runAgySummarySQLiteQuery(ctx context.Context, sqliteBin, dbPath, queryWithUserInput, queryLegacy string) ([]agySummaryRow, bool) {
+	for _, query := range []string{queryWithUserInput, queryLegacy} {
+		cmd := filteredCommand(ctx, sqliteBin, "-readonly", "-cmd", ".timeout 1000", "-json", dbPath, query)
+		out, err := cmd.Output()
+		if err != nil {
+			continue
+		}
+		if len(strings.TrimSpace(string(out))) == 0 {
+			return nil, false
+		}
+		var rows []agySummaryRow
+		if err := json.Unmarshal(out, &rows); err != nil {
+			return nil, false
+		}
+		return rows, true
+	}
+	return nil, false
 }
 
 func queryAgySummariesSQLite(ctx context.Context, base string, limit int) ([]agySummaryRow, bool) {
@@ -733,25 +766,28 @@ func queryAgySummariesSQLite(ctx context.Context, base string, limit int) ([]agy
 	}
 	qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	query := "SELECT conversation_id AS id, " +
-		"COALESCE(title, '') AS title, " +
-		"COALESCE(preview, '') AS preview, " +
-		"COALESCE(workspace_uris, '') AS workspace_uris, " +
-		"COALESCE(last_modified_time, '') AS last_modified_time " +
-		"FROM conversation_summaries " +
+	whereSuffix := "FROM conversation_summaries " +
 		"WHERE COALESCE(non_top_level, 0) = 0 " +
 		"AND COALESCE(nesting_depth, 0) = 0 " +
 		"AND COALESCE(parent_conversation_id, '') = '' " +
 		"AND COALESCE(spawner_conversation_id, '') = '' " +
 		"AND COALESCE(killed, 0) = 0 " +
 		"ORDER BY last_modified_time DESC LIMIT " + itoa(limit) + ";"
-	cmd := filteredCommand(qctx, sqliteBin, "-readonly", "-cmd", ".timeout 1000", "-json", dbPath, query)
-	out, err := cmd.Output()
-	if err != nil || len(strings.TrimSpace(string(out))) == 0 {
-		return nil, false
-	}
-	var rows []agySummaryRow
-	if err := json.Unmarshal(out, &rows); err != nil {
+	queryWithUserInput := "SELECT conversation_id AS id, " +
+		"COALESCE(title, '') AS title, " +
+		"COALESCE(preview, '') AS preview, " +
+		"COALESCE(workspace_uris, '') AS workspace_uris, " +
+		"COALESCE(last_modified_time, '') AS last_modified_time, " +
+		"COALESCE(last_user_input_time, '') AS last_user_input_time " +
+		whereSuffix
+	queryLegacy := "SELECT conversation_id AS id, " +
+		"COALESCE(title, '') AS title, " +
+		"COALESCE(preview, '') AS preview, " +
+		"COALESCE(workspace_uris, '') AS workspace_uris, " +
+		"COALESCE(last_modified_time, '') AS last_modified_time " +
+		whereSuffix
+	rows, ok := runAgySummarySQLiteQuery(qctx, sqliteBin, dbPath, queryWithUserInput, queryLegacy)
+	if !ok {
 		return nil, false
 	}
 	sqliteSummariesCacheMu.Lock()
@@ -788,6 +824,10 @@ func lookupAgySummaryByID(ctx context.Context, base, extID string, svcTitles map
 				ts = sm.UpdatedAt
 			}
 		}
+		var activeAt *time.Time
+		if userAt := validAgyTimestamp(r.LastUserInput); !userAt.IsZero() {
+			activeAt = &userAt
+		}
 		return Session{
 			ID:         agySessionPrefix + r.ID,
 			Harness:    "agy",
@@ -797,6 +837,7 @@ func lookupAgySummaryByID(ctx context.Context, base, extID string, svcTitles map
 			Source:     "agy-db",
 			CreatedAt:  ts,
 			UpdatedAt:  ts,
+			ActiveAt:   activeAt,
 		}
 	}
 
@@ -831,25 +872,29 @@ func lookupAgySummaryByID(ctx context.Context, base, extID string, svcTitles map
 	if sqliteBin, err := exec.LookPath("sqlite3"); err == nil {
 		qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
-		query := "SELECT conversation_id AS id, " +
+		whereSuffix := "FROM conversation_summaries WHERE conversation_id = '" + extID + "' LIMIT 1;"
+		queryWithUserInput := "SELECT conversation_id AS id, " +
+			"COALESCE(title, '') AS title, " +
+			"COALESCE(preview, '') AS preview, " +
+			"COALESCE(workspace_uris, '') AS workspace_uris, " +
+			"COALESCE(last_modified_time, '') AS last_modified_time, " +
+			"COALESCE(last_user_input_time, '') AS last_user_input_time " +
+			whereSuffix
+		queryLegacy := "SELECT conversation_id AS id, " +
 			"COALESCE(title, '') AS title, " +
 			"COALESCE(preview, '') AS preview, " +
 			"COALESCE(workspace_uris, '') AS workspace_uris, " +
 			"COALESCE(last_modified_time, '') AS last_modified_time " +
-			"FROM conversation_summaries WHERE conversation_id = '" + extID + "' LIMIT 1;"
-		cmd := filteredCommand(qctx, sqliteBin, "-readonly", "-cmd", ".timeout 1000", "-json", dbPath, query)
-		if out, err := cmd.Output(); err == nil && len(strings.TrimSpace(string(out))) > 0 {
-			var rows []agySummaryRow
-			if json.Unmarshal(out, &rows) == nil && len(rows) > 0 {
-				r := rows[0]
-				sqliteSummaryByIDCacheMu.Lock()
-				if len(sqliteSummaryByIDCache) >= 128 {
-					sqliteSummaryByIDCache = make(map[string]agySummaryRow)
-				}
-				sqliteSummaryByIDCache[cacheKey] = r
-				sqliteSummaryByIDCacheMu.Unlock()
-				return toSession(r), true
+			whereSuffix
+		if rows, ok := runAgySummarySQLiteQuery(qctx, sqliteBin, dbPath, queryWithUserInput, queryLegacy); ok && len(rows) > 0 {
+			r := rows[0]
+			sqliteSummaryByIDCacheMu.Lock()
+			if len(sqliteSummaryByIDCache) >= 128 {
+				sqliteSummaryByIDCache = make(map[string]agySummaryRow)
 			}
+			sqliteSummaryByIDCache[cacheKey] = r
+			sqliteSummaryByIDCacheMu.Unlock()
+			return toSession(r), true
 		}
 	}
 	return Session{}, false

@@ -817,6 +817,13 @@ func (s *server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	svcTitles := s.agyServiceTitles(r.Context())
 	pres := s.currentPresence(r.Context())
 	subagentCounts := countRunningAgySubagentsByParent(r.Context(), s.agyBaseDir(), pres.procLocks)
+	agySummaries := listAgySummariesFromBaseWithService(r.Context(), s.agyBaseDir(), 25, svcTitles)
+	agyUserInputAt := make(map[string]*time.Time, len(agySummaries))
+	for _, dbSess := range agySummaries {
+		if dbSess.ExternalID != "" && dbSess.ActiveAt != nil {
+			agyUserInputAt[dbSess.ExternalID] = dbSess.ActiveAt
+		}
+	}
 	managed := s.sessions.list()
 	seenAgy := make(map[string]bool)
 	for _, sess := range managed {
@@ -841,10 +848,22 @@ func (s *server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 				sess.RunningSubagents = n
 			}
 		}
+		if sess.Active && sess.Activity != nil && sess.Activity.StartedAt != nil {
+			sess.ActiveAt = sess.Activity.StartedAt
+		} else if sess.OpenInTerminal || sess.RunningSubagents > 0 {
+			if t := agyUserInputAt[sess.ExternalID]; t != nil {
+				sess.ActiveAt = t
+			}
+		} else if sess.QueuedCount > 0 {
+			if qt := s.runs.firstQueuedAt(sess.ID); !qt.IsZero() {
+				t := qt
+				sess.ActiveAt = &t
+			}
+		}
 	}
-	out := make([]*Session, 0, len(managed)+20)
+	out := make([]*Session, 0, len(managed)+len(agySummaries))
 	out = append(out, managed...)
-	for _, dbSess := range listAgySummariesFromBaseWithService(r.Context(), s.agyBaseDir(), 25, svcTitles) {
+	for _, dbSess := range agySummaries {
 		if seenAgy[dbSess.ExternalID] {
 			continue
 		}
@@ -852,6 +871,9 @@ func (s *server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		s.markSessionPresence(&cp, pres)
 		if n := subagentCounts[cp.ExternalID]; n > 0 {
 			cp.RunningSubagents = n
+		}
+		if !cp.OpenInTerminal && cp.RunningSubagents == 0 {
+			cp.ActiveAt = nil
 		}
 		out = append(out, &cp)
 	}

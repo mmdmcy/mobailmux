@@ -1487,18 +1487,35 @@
     return Number.isFinite(t) ? t : 0;
   }
 
-  function sessionRecency(s, nowMs = Date.now()) {
-    const base = sessionTimestamp(s);
-    if (!s || !s.active) return base;
-    const quietSec = Number(s.activity && s.activity.quiet_sec);
-    const liveAt = Number.isFinite(quietSec) && quietSec >= 0 ? nowMs - quietSec * 1000 : nowMs;
-    return Math.max(base, liveAt);
+  function sessionActiveTimestamp(s) {
+    if (!s) return 0;
+    const raw = s.active_at || (s.activity && s.activity.started_at) || s.updated_at || s.created_at;
+    if (!raw) return 0;
+    const t = new Date(raw).getTime();
+    return Number.isFinite(t) ? t : 0;
+  }
+
+  function sessionRecency(s) {
+    if (!s) return 0;
+    if (isSessionRunning(s)) return sessionActiveTimestamp(s);
+    return sessionTimestamp(s);
+  }
+
+  function compareSessions(a, b, order = "recent") {
+    const idCmp = String((a && a.id) || "").localeCompare(String((b && b.id) || ""));
+    if (order === "title") {
+      return ((a && a.title) || "").localeCompare((b && b.title) || "") || idCmp;
+    }
+    if (order === "oldest") {
+      return (sessionRecency(a) - sessionRecency(b)) || idCmp;
+    }
+    return (sessionRecency(b) - sessionRecency(a)) || idCmp;
   }
 
   function isRecentSession(s, nowMs = Date.now()) {
     if (!s) return false;
     if (isSessionRunning(s) || s.id === state.activeId) return true;
-    const ts = sessionRecency(s, nowMs);
+    const ts = sessionRecency(s);
     return ts > 0 && (nowMs - ts) <= RECENT_SESSION_WINDOW_MS;
   }
 
@@ -2526,7 +2543,7 @@
     for (let i = 0; i < list.length; i++) {
       const s = list[i];
       parts.push(
-        `${s.id}|${s.title || ""}|${s.updated_at || ""}|${s.harness || ""}|${s.cwd || ""}|` +
+        `${s.id}|${s.title || ""}|${s.updated_at || ""}|${s.active_at || (s.activity && s.activity.started_at) || ""}|${s.harness || ""}|${s.cwd || ""}|` +
         `${s.active ? 1 : 0}|${s.archived ? 1 : 0}|${s.empty ? 1 : 0}|${s.open_in_terminal ? 1 : 0}|${s.running_subagents || 0}|${s.queued_count || 0}`
       );
     }
@@ -2649,11 +2666,7 @@
     const sf = state.statusFilter || "all";
     const order = el.sessionSort.value;
     const nowMs = Date.now();
-    const compareChats = (a, b) => {
-      if (order === "title") return (a.title || "").localeCompare(b.title || "");
-      if (order === "oldest") return sessionTimestamp(a) - sessionTimestamp(b);
-      return sessionRecency(b, nowMs) - sessionRecency(a, nowMs);
-    };
+    const compareChats = (a, b) => compareSessions(a, b, order);
     const list = state.sessions.filter((s) => {
       if (el.sessionAgent.value && s.harness !== el.sessionAgent.value) return false;
       if (sf === "archived") {
@@ -3149,8 +3162,8 @@
     groups.sort((a, b) => {
       const byName = a.name.localeCompare(b.name);
       if (order === "title") return byName;
-      if (order === "oldest") return sessionTimestamp(a.items[0]) - sessionTimestamp(b.items[0]) || byName;
-      return sessionRecency(b.items[0], nowMs) - sessionRecency(a.items[0], nowMs) || byName;
+      if (order === "oldest") return sessionRecency(a.items[0]) - sessionRecency(b.items[0]) || byName;
+      return sessionRecency(b.items[0]) - sessionRecency(a.items[0]) || byName;
     });
 
     for (const group of groups) {
@@ -7224,7 +7237,8 @@
     state.detachActiveStream = detachThisStream;
     state.lastStreamActivityAt = Date.now();
     setStreaming(true);
-    patchSessionInList(targetId, { active: true, activity: null, updated_at: new Date().toISOString() });
+    const optimisticStartIso = new Date().toISOString();
+    patchSessionInList(targetId, { active: true, active_at: optimisticStartIso, activity: null, updated_at: optimisticStartIso });
     startLiveRun({ startedAtMs: Date.now(), phase: "starting", currentTool: "", reconnecting: false });
     renderMessages();
     scrollToBottom(true);
