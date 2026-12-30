@@ -97,17 +97,19 @@ const maxQueuedMessagesPerSession = 20
 // RunManager coordinates active turns and follow-up queues per session ID.
 type RunManager struct {
 	mu     sync.Mutex
-	runs   map[string]*ActiveRun
-	queues map[string][]QueuedMessage
-	paused map[string]bool
-	idleCh chan struct{}
+	runs     map[string]*ActiveRun
+	queues   map[string][]QueuedMessage
+	paused   map[string]bool
+	deleting map[string]bool
+	idleCh   chan struct{}
 }
 
 func newRunManager() *RunManager {
 	return &RunManager{
-		runs:   make(map[string]*ActiveRun),
-		queues: make(map[string][]QueuedMessage),
-		paused: make(map[string]bool),
+		runs:     make(map[string]*ActiveRun),
+		queues:   make(map[string][]QueuedMessage),
+		paused:   make(map[string]bool),
+		deleting: make(map[string]bool),
 	}
 }
 
@@ -203,6 +205,9 @@ func (m *RunManager) waitUntilIdle(ctx context.Context) bool {
 func (m *RunManager) start(sessionID string, cancel context.CancelFunc) (*ActiveRun, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.deleting[sessionID] {
+		return nil, errors.New("session is being deleted")
+	}
 	if _, exists := m.runs[sessionID]; exists {
 		return nil, errors.New("session already has an active turn")
 	}
@@ -216,6 +221,9 @@ func (m *RunManager) start(sessionID string, cancel context.CancelFunc) (*Active
 func (m *RunManager) enqueueOrStart(sessionID string, item QueuedMessage) (queued bool, queueCopy []QueuedMessage, run *ActiveRun, runCtx context.Context, cancel context.CancelFunc, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.deleting[sessionID] {
+		return false, nil, nil, nil, nil, errors.New("session is being deleted")
+	}
 	if activeRun, exists := m.runs[sessionID]; exists {
 		if len(m.queues[sessionID]) >= maxQueuedMessagesPerSession {
 			return false, nil, nil, nil, nil, errors.New("message queue is full")
@@ -330,11 +338,56 @@ func (m *RunManager) clearQueue(sessionID string) {
 	}
 }
 
+func (m *RunManager) beginDelete(sessionID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.deleting[sessionID] = true
+	delete(m.queues, sessionID)
+	delete(m.paused, sessionID)
+	if m.isIdleLocked() {
+		m.notifyIdleLocked()
+	}
+}
+
+func (m *RunManager) endDelete(sessionID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.deleting, sessionID)
+}
+
+func (m *RunManager) requeueFrontPaused(sessionID string, run *ActiveRun, item QueuedMessage) {
+	m.mu.Lock()
+	if m.runs[sessionID] == run {
+		delete(m.runs, sessionID)
+		if !m.deleting[sessionID] {
+			q := m.queues[sessionID]
+			m.queues[sessionID] = append([]QueuedMessage{item}, q...)
+			m.paused[sessionID] = true
+		}
+	}
+	if m.isIdleLocked() {
+		m.notifyIdleLocked()
+	}
+	m.mu.Unlock()
+
+	run.mu.Lock()
+	run.closed = true
+	for ch := range run.subs {
+		close(ch)
+		delete(run.subs, ch)
+	}
+	run.mu.Unlock()
+	close(run.done)
+}
+
 // drainNextIfIdle atomically pops the next queued message and starts an ActiveRun
 // when no turn is currently running.
 func (m *RunManager) drainNextIfIdle(sessionID string) (item *QueuedMessage, remaining []QueuedMessage, run *ActiveRun, runCtx context.Context, cancel context.CancelFunc, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.deleting[sessionID] {
+		return nil, nil, nil, nil, nil, errors.New("session is being deleted")
+	}
 	if _, exists := m.runs[sessionID]; exists {
 		return nil, nil, nil, nil, nil, errors.New("session already has an active turn")
 	}

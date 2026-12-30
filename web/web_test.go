@@ -2227,7 +2227,11 @@ printf '{"event":"result","result":{"conversation_id":"agy-conv-9","status":"SUC
 		killed INTEGER
 	);
 	INSERT INTO conversation_summaries VALUES ('` + extID + `','Imported Model Test','','["file://` + rootDir + `"]','2026-12-27T10:00:02Z',0,0,'','',0);`
-	if out, err := filteredCommand(context.Background(), "sqlite3", dbPath, seedSQL).CombinedOutput(); err != nil {
+	sqliteBin, err := exec.LookPath("sqlite3")
+	if err != nil {
+		t.Skip("sqlite3 not installed")
+	}
+	if out, err := filteredCommand(context.Background(), sqliteBin, dbPath, seedSQL).CombinedOutput(); err != nil {
 		t.Fatalf("seed conversation_summaries.db: %v: %s", err, out)
 	}
 	srv.modelMu.Lock()

@@ -4277,13 +4277,17 @@
     if (!sessionId) return;
     const text = el.promptInput.value;
     const images = state.pendingImages.slice();
+    const pending = state.pendingSubmissions && state.pendingSubmissions.get(sessionId);
     if (!text && images.length === 0) {
-      if (state.pendingSubmissions && state.pendingSubmissions.has(sessionId)) {
+      if (pending && !pending.userEdited && state.drafts.get(sessionId) === pending.draftRef) {
         return;
       }
       state.drafts.delete(sessionId);
     } else {
       state.drafts.set(sessionId, { text, images });
+      if (pending) {
+        pending.userEdited = true;
+      }
     }
     persistStoredDrafts(state.drafts, immediate);
   }
@@ -6878,7 +6882,8 @@
     const myToken = state.viewToken;
     const activeSess = state.activeSession;
     const targetId = activeSess.id;
-    const preSendTotal = Math.max(state.totalMessages, state.messages.length);
+    const confirmedLocalCount = state.messages.reduce((n, m) => n + (m && !m.localOnly && !m.live ? 1 : 0), 0);
+    const preSendTotal = Math.max(state.totalMessages, confirmedLocalCount);
     const prevDraftText = useOverride ? null : el.promptInput.value;
     const prevDraftImages = useOverride ? null : [...state.pendingImages];
     let serverConfirmed = false;
@@ -6894,6 +6899,7 @@
         text: prevDraftText || "",
         images: prevDraftImages || [],
         draftRef: submittedDraft,
+        userEdited: false,
       };
       state.pendingSubmissions.set(targetId, pendingSubmission);
       el.promptInput.value = "";
@@ -6903,14 +6909,15 @@
     }
     setStatus("");
 
-    state.messages.push({
+    const userMsg = {
       id: `local-${Date.now()}`,
       role: "user",
       text,
       images,
+      localOnly: true,
       created_at: new Date().toISOString(),
-    });
-    state.totalMessages = preSendTotal + 1;
+    };
+    state.messages.push(userMsg);
     const assistantMsg = {
       role: "assistant",
       text: "",
@@ -6918,6 +6925,7 @@
       tools: [],
       usage: null,
       live: true,
+      localOnly: true,
       created_at: new Date().toISOString(),
     };
     state.openDisclosures.delete(`${targetId}:actfold:live`);
@@ -7048,6 +7056,9 @@
     const confirmServerReceipt = () => {
       if (serverConfirmed) return;
       serverConfirmed = true;
+      userMsg.localOnly = false;
+      assistantMsg.localOnly = false;
+      state.totalMessages = Math.max(state.totalMessages, preSendTotal + 1);
       clearPendingSubmission();
       if (state.activeSession && (state.activeSession.id === targetId || state.activeSession.id === recoveryTargetId)) {
         state.activeSession.empty = false;
@@ -7102,7 +7113,7 @@
             selectSession(targetId, true);
             return;
           }
-          state.messages.push({ role: "error", text: errData.error || `Request failed (${res.status})` });
+          state.messages.push({ role: "error", text: errData.error || `Request failed (${res.status})`, localOnly: true });
           restoreUnsentDraft();
           stopLiveRun();
           setStreaming(false);

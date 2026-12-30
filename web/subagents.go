@@ -584,8 +584,38 @@ func readChildTranscriptSummary(base, childID string) (childTranscriptSummary, b
 		if totalLen > 0 && readErr != nil && errors.Is(readErr, io.EOF) && !endedNL {
 			break
 		}
+		lineOff := offset
 		offset += totalLen
-		if !tooLong {
+		if tooLong && totalLen > 0 {
+			var head [4096]byte
+			if n, _ := f.ReadAt(head[:], lineOff); n > 0 {
+				trimmed := bytes.TrimSpace(head[:n])
+				typ := extractTopLevelJSONString(trimmed, "type")
+				if ts := parseAgyTime(extractTopLevelJSONString(trimmed, "created_at")); !ts.IsZero() {
+					if sum.StartedAt.IsZero() {
+						sum.StartedAt = ts
+					}
+					sum.UpdatedAt = ts
+				}
+				switch typ {
+				case "GENERIC":
+					if pendingStart < len(allTools) {
+						allTools[pendingStart].Status = "done"
+						allTools[pendingStart].Output = "[Output omitted: exceeded 4 MiB display limit]"
+						pendingStart++
+						sum.PendingTool = pendingStart < len(allTools)
+					}
+					sum.LastRecordType = typ
+				case "PLANNER_RESPONSE":
+					pendingStart = len(allTools)
+					sum.PendingTool = false
+					sum.LastRecordType = typ
+				case "ERROR_MESSAGE":
+					sum.PendingTool = false
+					sum.LastRecordType = typ
+				}
+			}
+		} else if !tooLong {
 			line := bytes.TrimSpace(raw)
 			if len(line) > 0 {
 				typ := extractTopLevelJSONString(line, "type")

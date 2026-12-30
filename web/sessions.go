@@ -145,6 +145,8 @@ type Message struct {
 	CreatedAt  time.Time   `json:"created_at"`
 }
 
+const maxHistoryLineBytes = 32 * 1024 * 1024
+
 type historySpan struct {
 	byteSpan
 	userAt, stoppedAt int64 // Unix nanoseconds for merging stopped turns into AGY history.
@@ -153,6 +155,25 @@ type historySpan struct {
 	hasText           bool
 	isAssistantText   bool
 	isStopped         bool
+	oversized         bool
+}
+
+func readOversizedHistoryPlaceholder(f *os.File, off int64) Message {
+	var head [4096]byte
+	msg := Message{
+		Role: "assistant",
+		Text: "[Message omitted: exceeded 32 MiB display limit]",
+	}
+	if n, _ := f.ReadAt(head[:], off); n > 0 {
+		trimmed := bytes.TrimSpace(head[:n])
+		if id := extractTopLevelJSONString(trimmed, "id"); id != "" {
+			msg.ID = id
+		}
+		if role := extractTopLevelJSONString(trimmed, "role"); role == "user" || role == "assistant" || role == "error" {
+			msg.Role = role
+		}
+	}
+	return msg
 }
 
 type historyIndexEntry struct {
@@ -769,13 +790,27 @@ func (s *SessionStore) getOrBuildHistoryIndex(sessionID string) (string, []histo
 
 	reader := bufio.NewReaderSize(f, 64*1024)
 	for {
-		raw, totalLen, endedNL, tooLong, readErr := readBoundedLine(reader, maxJSONLLineBytes)
+		raw, totalLen, endedNL, tooLong, readErr := readBoundedLine(reader, maxHistoryLineBytes)
 		if totalLen > 0 {
 			// Never advance cached offset past a partial trailing line being flushed concurrently.
 			if readErr != nil && errors.Is(readErr, io.EOF) && !endedNL {
 				break
 			}
-			if !tooLong {
+			if tooLong {
+				role := "assistant"
+				var head [4096]byte
+				if n, _ := f.ReadAt(head[:], offset); n > 0 {
+					if r := extractTopLevelJSONString(bytes.TrimSpace(head[:n]), "role"); r == "user" || r == "assistant" || r == "error" {
+						role = r
+					}
+				}
+				spans = append(spans, historySpan{
+					byteSpan:        byteSpan{off: offset, length: 0},
+					hasText:         true,
+					isAssistantText: role == "assistant",
+					oversized:       true,
+				})
+			} else {
 				trimmed := bytes.TrimSpace(raw)
 				if len(trimmed) > 0 && trimmed[0] == '{' {
 					role := extractTopLevelJSONString(trimmed, "role")
@@ -903,6 +938,10 @@ func readLocalWindowWithProse(path string, spans []historySpan, limit int, hasBe
 	var buf []byte
 	for i := start; i < end; i++ {
 		sp := spans[i]
+		if sp.oversized {
+			win.Messages = append(win.Messages, readOversizedHistoryPlaceholder(f, sp.off))
+			continue
+		}
 		if cap(buf) < sp.length {
 			buf = make([]byte, sp.length)
 		}
@@ -937,22 +976,36 @@ func (s *SessionStore) readHistory(sessionID string) ([]Message, error) {
 		return nil, err
 	}
 	defer f.Close()
-	var msgs []Message
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
+	var (
+		msgs   []Message
+		offset int64
+	)
+	reader := bufio.NewReaderSize(f, 64*1024)
+	for {
+		raw, totalLen, endedNL, tooLong, readErr := readBoundedLine(reader, maxHistoryLineBytes)
+		if totalLen > 0 {
+			if readErr != nil && errors.Is(readErr, io.EOF) && !endedNL {
+				break
+			}
+			if tooLong {
+				msgs = append(msgs, readOversizedHistoryPlaceholder(f, offset))
+			} else {
+				line := bytes.TrimSpace(raw)
+				if len(line) > 0 {
+					var m Message
+					if err := json.Unmarshal(line, &m); err == nil {
+						msgs = append(msgs, m)
+					}
+				}
+			}
+			offset += totalLen
 		}
-		var m Message
-		if err := json.Unmarshal([]byte(line), &m); err != nil {
-			continue
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return msgs, readErr
 		}
-		msgs = append(msgs, m)
-	}
-	if err := scanner.Err(); err != nil {
-		return msgs, err
 	}
 	if msgs == nil {
 		msgs = []Message{}

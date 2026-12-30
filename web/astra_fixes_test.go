@@ -6,8 +6,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -336,6 +338,10 @@ func TestEnsureManagedSessionLookupFallbackAndRejectsUnresolved(t *testing.T) {
 	}
 
 	// Build a SQLite DB with 52 rows so the target conversation falls outside LIMIT 50.
+	sqliteBin, err := exec.LookPath("sqlite3")
+	if err != nil {
+		t.Skip("sqlite3 not installed")
+	}
 	dbPath := filepath.Join(agyDir, "conversation_summaries.db")
 	var sql strings.Builder
 	sql.WriteString(`CREATE TABLE conversation_summaries (
@@ -356,7 +362,7 @@ func TestEnsureManagedSessionLookupFallbackAndRejectsUnresolved(t *testing.T) {
 		ts := time.Date(2026, 2, 1, 0, i, 0, 0, time.UTC).Format(time.RFC3339)
 		sql.WriteString("INSERT INTO conversation_summaries VALUES ('recent-" + itoa(i) + "','Recent','','[\"file://" + ws1 + "\"]','" + ts + "',0,0,'','',0);")
 	}
-	cmd := filteredCommand(context.Background(), "sqlite3", dbPath, sql.String())
+	cmd := filteredCommand(context.Background(), sqliteBin, dbPath, sql.String())
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("sqlite3 setup failed: %v: %s", err, out)
 	}
@@ -372,6 +378,10 @@ func TestEnsureManagedSessionLookupFallbackAndRejectsUnresolved(t *testing.T) {
 }
 
 func TestListAgySubagentsNewestFailedChildNotSkipped(t *testing.T) {
+	sqliteBin, err := exec.LookPath("sqlite3")
+	if err != nil {
+		t.Skip("sqlite3 not installed")
+	}
 	base := t.TempDir()
 	dbPath := filepath.Join(base, "conversation_summaries.db")
 	sql := `CREATE TABLE conversation_summaries (
@@ -392,7 +402,7 @@ func TestListAgySubagentsNewestFailedChildNotSkipped(t *testing.T) {
 	INSERT INTO conversation_summaries VALUES ('child-2','C2','','research','CASCADE_RUN_STATUS_IDLE',1,'2026-12-30T10:02:00Z',0,0,0,'parent-1','');
 	INSERT INTO conversation_summaries VALUES ('child-3','C3','','research','CASCADE_RUN_STATUS_IDLE',1,'2026-12-30T10:03:00Z',0,0,0,'parent-1','');
 	INSERT INTO conversation_summaries VALUES ('child-4','C4','','research','CASCADE_RUN_STATUS_IDLE',1,'2026-12-30T10:04:00Z',0,0,0,'parent-1','');`
-	cmd := filteredCommand(context.Background(), "sqlite3", dbPath, sql)
+	cmd := filteredCommand(context.Background(), sqliteBin, dbPath, sql)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("sqlite3 setup failed: %v: %s", err, out)
 	}
@@ -418,5 +428,311 @@ func TestListAgySubagentsNewestFailedChildNotSkipped(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("child-4 not returned in %+v", subs)
+	}
+}
+
+func TestDeleteSessionRejectsQueuedWhileStopping(t *testing.T) {
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "ws")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	store, err := newSessionStore(filepath.Join(tmp, "data"), []string{ws})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := store.create("codex", ws, "", "", "Del Race", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &server{sessions: store, runs: newRunManager()}
+	ctx, cancel := context.WithCancel(context.Background())
+	run, err := srv.runs.start(sess.ID, cancel)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	delDone := make(chan int, 1)
+	go func() {
+		req := httptest.NewRequest(http.MethodDelete, "/api/sessions/"+sess.ID, nil)
+		req.SetPathValue("id", sess.ID)
+		rec := httptest.NewRecorder()
+		srv.handleDeleteSession(rec, req)
+		delDone <- rec.Code
+	}()
+
+	// Wait until handleDeleteSession has cancelled the active turn.
+	select {
+	case <-ctx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("handleDeleteSession did not cancel active turn")
+	}
+
+	// Enqueue while delete waits for run.done must be rejected.
+	if _, _, _, _, _, enqErr := srv.runs.enqueueOrStart(sess.ID, QueuedMessage{ID: "q-late", Text: "late"}); enqErr == nil {
+		t.Fatal("expected enqueueOrStart to fail while session is being deleted")
+	}
+
+	srv.runs.finish(sess.ID, run)
+
+	select {
+	case code := <-delDone:
+		if code != http.StatusOK {
+			t.Fatalf("handleDeleteSession status=%d, want 200", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("handleDeleteSession did not finish")
+	}
+	if q := srv.runs.listQueue(sess.ID); len(q) != 0 {
+		t.Fatalf("expected empty queue after delete, got %+v", q)
+	}
+	if !srv.runs.isIdle() {
+		t.Fatal("expected RunManager idle after delete")
+	}
+}
+
+func TestDrainAndStartQueuedTurnPreservePromptOnBadCwd(t *testing.T) {
+	tmp := t.TempDir()
+	allowed := filepath.Join(tmp, "allowed")
+	removed := filepath.Join(tmp, "removed")
+	for _, d := range []string{allowed, removed} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dataDir := filepath.Join(tmp, "data")
+	oldStore, err := newSessionStore(dataDir, []string{allowed, removed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := oldStore.create("codex", removed, "", "", "Bad CWD", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := newSessionStore(dataDir, []string{allowed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &server{sessions: store, runs: newRunManager()}
+	srv.runs.mu.Lock()
+	srv.runs.queues[sess.ID] = []QueuedMessage{{ID: "q1", Text: "keep-me"}}
+	srv.runs.mu.Unlock()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/sessions/"+sess.ID+"/queue/drain", nil)
+	req.SetPathValue("id", sess.ID)
+	rec := httptest.NewRecorder()
+	srv.handleDrainQueue(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("handleDrainQueue status=%d body=%s, want 403", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Started bool            `json:"started"`
+		Queued  []QueuedMessage `json:"queued_messages"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode drain response: %v", err)
+	}
+	if resp.Started {
+		t.Fatal("expected started=false when workspace validation fails")
+	}
+	if len(resp.Queued) != 1 || resp.Queued[0].Text != "keep-me" {
+		t.Fatalf("expected queued prompt preserved, got %+v", resp.Queued)
+	}
+
+	// Direct startQueuedTurn race must also preserve the item at front and pause the queue.
+	ctx, cancel := context.WithCancel(context.Background())
+	run := newActiveRun(cancel)
+	srv.runs.mu.Lock()
+	delete(srv.runs.queues, sess.ID)
+	srv.runs.runs[sess.ID] = run
+	srv.runs.mu.Unlock()
+	if err := srv.startQueuedTurn(ctx, cancel, run, sess.ID, QueuedMessage{ID: "q2", Text: "keep-race"}); err == nil {
+		t.Fatal("expected startQueuedTurn error for invalid cwd")
+	}
+	if srv.runs.isActive(sess.ID) {
+		t.Fatal("expected session inactive after startQueuedTurn failure")
+	}
+	if q := srv.runs.listQueue(sess.ID); len(q) != 1 || q[0].Text != "keep-race" {
+		t.Fatalf("expected requeued prompt, got %+v", q)
+	}
+	if !srv.runs.queuePaused(sess.ID) {
+		t.Fatal("expected queue paused after startQueuedTurn cwd failure")
+	}
+}
+
+func TestHistoryIndexHandlesLargeAndOversizedRecords(t *testing.T) {
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "ws")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	store, err := newSessionStore(filepath.Join(tmp, "data"), []string{ws})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := store.create("codex", ws, "", "", "Large", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bigText := strings.Repeat("x", 5*1024*1024)
+	if err := store.appendMessage(sess.ID, Message{ID: "m1", Role: "user", Text: "hi"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.appendMessage(sess.ID, Message{ID: "m2", Role: "assistant", Text: bigText}); err != nil {
+		t.Fatal(err)
+	}
+	win, err := store.readHistoryWindow(sess.ID, 10, false, 0)
+	if err != nil {
+		t.Fatalf("readHistoryWindow: %v", err)
+	}
+	if win.Total != 2 || len(win.Messages) != 2 || len(win.Messages[1].Text) != len(bigText) {
+		t.Fatalf("expected full 5 MiB assistant reply, got total=%d len=%d textLen=%d", win.Total, len(win.Messages), func() int {
+			if len(win.Messages) > 1 {
+				return len(win.Messages[1].Text)
+			}
+			return -1
+		}())
+	}
+	all, err := store.readHistory(sess.ID)
+	if err != nil {
+		t.Fatalf("readHistory: %v", err)
+	}
+	if len(all) != 2 || len(all[1].Text) != len(bigText) {
+		t.Fatalf("readHistory lost 5 MiB assistant reply: len=%d", len(all))
+	}
+
+	// Oversized span emits placeholder preserving role/id without loading full line.
+	path, err := store.historyPath(sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pwin, err := readLocalWindowWithProse(path, []historySpan{{
+		byteSpan:        byteSpan{off: 0, length: 0},
+		hasText:         true,
+		isAssistantText: false,
+		oversized:       true,
+	}}, 10, false, 0, 0)
+	if err != nil || len(pwin.Messages) != 1 {
+		t.Fatalf("placeholder window err=%v len=%d", err, len(pwin.Messages))
+	}
+	if pwin.Messages[0].ID != "m1" || pwin.Messages[0].Role != "user" || !strings.Contains(pwin.Messages[0].Text, "omitted") {
+		t.Fatalf("unexpected oversized placeholder: %+v", pwin.Messages[0])
+	}
+}
+
+func TestOversizedGenericKeepsToolOutputsAligned(t *testing.T) {
+	base := t.TempDir()
+	convID := "conv-align"
+	logDir := filepath.Join(base, "brain", convID, ".system_generated", "logs")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	huge := strings.Repeat("z", maxJSONLLineBytes+1024)
+	lines := []string{
+		`{"step_index":0,"type":"PLANNER_RESPONSE","created_at":"2026-12-30T10:00:00Z","content":"running","tool_calls":[{"name":"t1","args":{}},{"name":"t2","args":{}},{"name":"t3","args":{}}]}`,
+		`{"step_index":1,"type":"GENERIC","created_at":"2026-12-30T10:00:01Z","content":"out1"}`,
+		`{"step_index":2,"type":"GENERIC","created_at":"2026-12-30T10:00:02Z","content":"` + huge + `"}`,
+		`{"step_index":3,"type":"GENERIC","created_at":"2026-12-30T10:00:03Z","content":"out3"}`,
+	}
+	path := filepath.Join(logDir, "transcript.jsonl")
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	win, err := readAgyTranscriptWindowWithProse(base, convID, 10, false, 0, 0)
+	if err != nil {
+		t.Fatalf("readAgyTranscriptWindowWithProse: %v", err)
+	}
+	if len(win.Messages) != 1 || len(win.Messages[0].Tools) != 3 {
+		t.Fatalf("unexpected transcript messages: %+v", win.Messages)
+	}
+	tools := win.Messages[0].Tools
+	if tools[0].Output != "out1" || !strings.Contains(tools[1].Output, "omitted") || tools[2].Output != "out3" {
+		t.Fatalf("transcript tool outputs shifted: t1=%q t2=%q t3=%q", tools[0].Output, tools[1].Output, tools[2].Output)
+	}
+
+	sum, ok := readChildTranscriptSummary(base, convID)
+	if !ok {
+		t.Fatal("readChildTranscriptSummary returned ok=false")
+	}
+	if len(sum.Tools) != 3 {
+		t.Fatalf("expected 3 subagent tools, got %+v", sum.Tools)
+	}
+	if sum.Tools[0].Output != "out1" || !strings.Contains(sum.Tools[1].Output, "omitted") || sum.Tools[2].Output != "out3" {
+		t.Fatalf("subagent tool outputs shifted: t1=%q t2=%q t3=%q", sum.Tools[0].Output, sum.Tools[1].Output, sum.Tools[2].Output)
+	}
+	if sum.PendingTool {
+		t.Fatal("expected PendingTool=false after all 3 results including oversized middle result")
+	}
+}
+
+func TestIndexHTMLScriptsDoNotBlockEachOther(t *testing.T) {
+	raw, err := staticFS.ReadFile("static/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(raw)
+	if !strings.Contains(html, `<script src="/boot.js?v=__MBX_SHELL__" async></script>`) {
+		t.Fatalf("expected async on boot.js script tag")
+	}
+	if !strings.Contains(html, `<script src="/app.js?v=__MBX_SHELL__" defer></script>`) {
+		t.Fatalf("expected defer on app.js script tag")
+	}
+}
+
+func TestDraftClearAndRetryPreSendTotalInvariants(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+	const script = `
+const fs = require("node:fs");
+const assert = require("node:assert/strict");
+const src = fs.readFileSync("static/app.js", "utf8");
+
+// 1. Draft save tracks userEdited separately from pendingSubmissions.
+const fnStart = src.indexOf("function saveCurrentDraft(");
+const fnEnd = src.indexOf("function restoreDraft(");
+assert.ok(fnStart >= 0 && fnEnd > fnStart, "saveCurrentDraft found");
+const saveFnSrc = src.slice(fnStart, fnEnd);
+assert.ok(saveFnSrc.includes("pending.userEdited"), "saveCurrentDraft checks pending.userEdited");
+assert.ok(saveFnSrc.includes("state.drafts.get(sessionId) === pending.draftRef"), "saveCurrentDraft checks draftRef");
+
+// Evaluate saveCurrentDraft in isolation to exercise typing then clearing follow-up.
+const el = { promptInput: { value: "" } };
+const state = {
+  activeId: "s1",
+  pendingImages: [],
+  pendingSubmissions: new Map(),
+  drafts: new Map(),
+};
+const persistStoredDrafts = () => {};
+const saveCurrentDraft = new Function("el", "state", "persistStoredDrafts", saveFnSrc + "\nreturn saveCurrentDraft;")(el, state, persistStoredDrafts);
+
+const submittedDraft = { text: "orig", images: [] };
+state.drafts.set("s1", submittedDraft);
+state.pendingSubmissions.set("s1", { text: "orig", images: [], draftRef: submittedDraft, userEdited: false });
+
+// Empty save before user types preserves submitted draft.
+saveCurrentDraft("s1", true);
+assert.equal(state.drafts.get("s1"), submittedDraft);
+
+// User types follow-up, then clears it -> draft must be deleted (not stuck on follow-up).
+el.promptInput.value = "follow-up";
+saveCurrentDraft("s1", true);
+assert.equal(state.drafts.get("s1").text, "follow-up");
+el.promptInput.value = "";
+saveCurrentDraft("s1", true);
+assert.equal(state.drafts.has("s1"), false);
+
+// 2. preSendTotal excludes localOnly/live messages and rejection bubbles are marked localOnly.
+assert.ok(src.includes("confirmedLocalCount"), "preSendTotal uses confirmedLocalCount");
+assert.ok(src.includes("!m.localOnly && !m.live"), "confirmedLocalCount excludes localOnly and live messages");
+assert.ok(src.includes("localOnly: true,\n      created_at"), "optimistic user/assistant messages marked localOnly");
+assert.ok(src.includes("Request failed (${res.status})\x60, localOnly: true"), "HTTP rejection error bubble marked localOnly");
+`
+	cmd := exec.Command(nodeBin, "-e", script)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("node invariant check failed: %v\n%s", err, out)
 	}
 }

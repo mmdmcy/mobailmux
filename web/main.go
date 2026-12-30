@@ -1408,7 +1408,8 @@ func (s *server) handleGetSessionSubagent(w http.ResponseWriter, r *http.Request
 
 func (s *server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	s.runs.clearQueue(id)
+	s.runs.beginDelete(id)
+	defer s.runs.endDelete(id)
 	if run := s.runs.cancelTurn(id, "", false); run != nil {
 		select {
 		case <-run.done:
@@ -1419,6 +1420,7 @@ func (s *server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	s.runs.clearQueue(id)
 	if err := s.sessions.delete(id); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
@@ -1427,6 +1429,7 @@ func (s *server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to delete session"})
 		return
 	}
+	s.runs.clearQueue(id)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -1774,26 +1777,36 @@ func (s *server) runSessionTurnAsync(runCtx context.Context, cancelRun context.C
 			log.Printf("session %s: failed to update session metadata: %v", sess.ID, err)
 		}
 
-		nextItem, nextRun, nextCtx, nextCancel := s.runs.finishAndPopNext(sess.ID, run, !cancelled && lastErr == "", doneEv)
+		allowDrain := !cancelled && lastErr == ""
+		if allowDrain && s.runs.hasQueued(sess.ID) {
+			cur, ok := s.sessions.get(sess.ID)
+			if !ok {
+				allowDrain = false
+			} else if _, err := s.sessions.validateCwd(cur.Cwd); err != nil {
+				allowDrain = false
+				_ = s.sessions.appendMessage(cur.ID, Message{Role: "error", Text: "Session workspace is outside allowed roots."})
+			}
+		}
+		nextItem, nextRun, nextCtx, nextCancel := s.runs.finishAndPopNext(sess.ID, run, allowDrain, doneEv)
 		if nextItem != nil && nextRun != nil {
-			s.startQueuedTurn(nextCtx, nextCancel, nextRun, sess.ID, *nextItem)
+			_ = s.startQueuedTurn(nextCtx, nextCancel, nextRun, sess.ID, *nextItem)
 		}
 	}()
 }
 
-func (s *server) startQueuedTurn(runCtx context.Context, cancelRun context.CancelFunc, run *ActiveRun, sessionID string, item QueuedMessage) {
+func (s *server) startQueuedTurn(runCtx context.Context, cancelRun context.CancelFunc, run *ActiveRun, sessionID string, item QueuedMessage) error {
 	sess, ok := s.sessions.get(sessionID)
 	if !ok {
 		cancelRun()
 		s.runs.finish(sessionID, run)
-		return
+		return os.ErrNotExist
 	}
 	validCwd, err := s.sessions.validateCwd(sess.Cwd)
 	if err != nil {
 		_ = s.sessions.appendMessage(sess.ID, Message{Role: "error", Text: "Session workspace is outside allowed roots."})
 		cancelRun()
-		s.runs.finish(sessionID, run)
-		return
+		s.runs.requeueFrontPaused(sessionID, run, item)
+		return errors.New("Session workspace is outside allowed roots.")
 	}
 	sessCopy := *sess
 	sessCopy.Cwd = validCwd
@@ -1803,14 +1816,15 @@ func (s *server) startQueuedTurn(runCtx context.Context, cancelRun context.Cance
 	if err != nil {
 		cancelRun()
 		s.runs.finish(sessionID, run)
-		return
+		return err
 	}
 	binPath, ok := s.harnessBinary(sess.Harness)
 	if !ok {
-		_ = s.sessions.appendMessage(sess.ID, Message{Role: "error", Text: sess.Harness + " binary not found"})
+		msg := sess.Harness + " binary not found"
+		_ = s.sessions.appendMessage(sess.ID, Message{Role: "error", Text: msg})
 		cancelRun()
 		s.runs.finish(sessionID, run)
-		return
+		return errors.New(msg)
 	}
 
 	imagePaths := make([]string, 0, len(item.ImageIDs))
@@ -1834,7 +1848,7 @@ func (s *server) startQueuedTurn(runCtx context.Context, cancelRun context.Cance
 		_ = s.sessions.appendMessage(sess.ID, Message{Role: "error", Text: "Failed to start queued message."})
 		cancelRun()
 		s.runs.finish(sessionID, run)
-		return
+		return err
 	}
 	runReq := RunRequest{
 		SessionID:          updatedSess.ID,
@@ -1850,6 +1864,7 @@ func (s *server) startQueuedTurn(runCtx context.Context, cancelRun context.Cance
 		GrokAlwaysApprove:  s.grokAlwaysApprove,
 	}
 	s.runSessionTurnAsync(runCtx, cancelRun, run, updatedSess, runReq)
+	return nil
 }
 
 func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
@@ -2068,8 +2083,17 @@ func (s *server) handleDrainQueue(w http.ResponseWriter, r *http.Request) {
 			id = existing.ID
 		}
 	}
-	if _, ok := s.sessions.get(id); !ok {
+	sess, ok := s.sessions.get(id)
+	if !ok {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
+		return
+	}
+	if _, err := s.sessions.validateCwd(sess.Cwd); err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"started":         false,
+			"error":           "Session workspace is outside allowed roots.",
+			"queued_messages": s.runs.listQueue(id),
+		})
 		return
 	}
 	item, remaining, run, runCtx, cancelRun, err := s.runs.drainNextIfIdle(id)
@@ -2081,6 +2105,19 @@ func (s *server) handleDrainQueue(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"started": false, "queued_messages": remaining})
 		return
 	}
-	s.startQueuedTurn(runCtx, cancelRun, run, id, *item)
+	if err := s.startQueuedTurn(runCtx, cancelRun, run, id, *item); err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, os.ErrNotExist) {
+			status = http.StatusNotFound
+		} else if strings.Contains(err.Error(), "allowed roots") {
+			status = http.StatusForbidden
+		}
+		writeJSON(w, status, map[string]any{
+			"started":         false,
+			"error":           err.Error(),
+			"queued_messages": s.runs.listQueue(id),
+		})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"started": true, "session_id": id, "queued_messages": remaining})
 }

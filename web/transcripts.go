@@ -132,6 +132,7 @@ type transcriptMsgSpan struct {
 	hasText         bool
 	isAssistantText bool
 	isStopped       bool
+	oversized       bool
 	main            byteSpan
 	generics        []byteSpan
 }
@@ -1269,7 +1270,23 @@ func getOrBuildTranscriptIndex(path string) ([]transcriptMsgSpan, error) {
 			if readErr != nil && errors.Is(readErr, io.EOF) && !endedNL {
 				break
 			}
-			if !tooLong {
+			if tooLong {
+				var head [4096]byte
+				if n, _ := f.ReadAt(head[:], offset); n > 0 {
+					typ := extractTopLevelJSONString(bytes.TrimSpace(head[:n]), "type")
+					switch typ {
+					case "GENERIC":
+						if lastHasTools && len(spans) > 0 {
+							spans[len(spans)-1].generics = append(spans[len(spans)-1].generics, byteSpan{
+								off:    offset,
+								length: -1, // sentinel: oversized GENERIC placeholder
+							})
+						}
+					case "USER_INPUT", "PLANNER_RESPONSE", "ERROR_MESSAGE":
+						lastHasTools = false
+					}
+				}
+			} else {
 				lineLen := int(totalLen)
 				trimmed := bytes.TrimSpace(raw)
 				if len(trimmed) > 0 {
@@ -1452,14 +1469,21 @@ func decodeTranscriptSpan(f *os.File, sp transcriptMsgSpan, buf *[]byte) (Messag
 				if toolIdx >= len(tools) {
 					break
 				}
+				if gsp.length < 0 {
+					tools[toolIdx].Output = "[Output omitted: exceeded 4 MiB display limit]"
+					toolIdx++
+					continue
+				}
 				graw, gerr := readSpan(gsp)
 				if gerr != nil || len(graw) == 0 {
+					toolIdx++
 					continue
 				}
 				var grec struct {
 					Content string `json:"content"`
 				}
 				if json.Unmarshal(graw, &grec) != nil {
+					toolIdx++
 					continue
 				}
 				tools[toolIdx].Output = truncateRaw(grec.Content, 800)
@@ -1544,6 +1568,7 @@ func mergeStoppedTurns(agy []transcriptMsgSpan, history []historySpan) []transcr
 				hasText:         h.hasText,
 				isAssistantText: h.isAssistantText,
 				isStopped:       h.stoppedAt != 0 || h.isStopped,
+				oversized:       h.oversized,
 			})
 		}
 		if end == len(history) {
@@ -1629,6 +1654,10 @@ func readManagedAgyWindowWithOptions(base, conversationID string, limit int, has
 			}
 			var msg Message
 			sp := spans[i].main
+			if spans[i].oversized {
+				win.Messages = append(win.Messages, readOversizedHistoryPlaceholder(local, sp.off))
+				continue
+			}
 			if err = json.NewDecoder(io.NewSectionReader(local, sp.off, int64(sp.length))).Decode(&msg); err != nil {
 				return win, err
 			}
