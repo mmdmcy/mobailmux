@@ -678,7 +678,7 @@ func (s *server) triggerAgyModelsRefresh(bin string) <-chan struct{} {
 		}()
 		qctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		out, err := exec.CommandContext(qctx, bin, "models").Output()
+		out, err := filteredCommand(qctx, bin, "models").Output()
 		var models []modelOption
 		if err == nil {
 			models = parseAgyModelsOutput(string(out))
@@ -1409,8 +1409,15 @@ func (s *server) handleGetSessionSubagent(w http.ResponseWriter, r *http.Request
 func (s *server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	s.runs.clearQueue(id)
-	if s.runs.isActive(id) {
-		s.runs.cancel(id)
+	if run := s.runs.cancelTurn(id, "", false); run != nil {
+		select {
+		case <-run.done:
+		case <-r.Context().Done():
+			return
+		case <-time.After(6 * time.Second):
+			writeJSON(w, http.StatusGatewayTimeout, map[string]string{"error": "Turn is still stopping. Retry delete in a moment."})
+			return
+		}
 	}
 	if err := s.sessions.delete(id); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -1461,22 +1468,26 @@ func (s *server) ensureManagedSession(r *http.Request, id string) (*Session, err
 			break
 		}
 	}
+	if cwd == "" {
+		if dbSess, ok := lookupAgySummaryByID(r.Context(), s.agyBaseDir(), extID, svcTitles); ok {
+			cwd = dbSess.Cwd
+			if isGenericAgyTitle(title) && !isGenericAgyTitle(dbSess.Title) {
+				title = dbSess.Title
+			}
+		}
+	}
 	if isGenericAgyTitle(title) {
 		title = resolveAgyTitleWithService(s.agyBaseDir(), extID, "", "", svcTitles)
 	}
 	if cwd == "" {
-		roots := s.sessions.roots()
-		if len(roots) == 0 {
-			return nil, errors.New("no allowed workspace root for resumed session")
-		}
-		cwd = roots[0]
-	} else if _, err := s.sessions.validateCwd(cwd); err != nil {
-		if roots := s.sessions.roots(); len(roots) > 0 {
-			cwd = roots[0]
-		}
+		return nil, errors.New("workspace not found for resumed session")
+	}
+	validCwd, err := s.sessions.validateCwd(cwd)
+	if err != nil {
+		return nil, errors.New("session workspace is outside allowed roots")
 	}
 	model := readAgyTranscriptLatestModelFromBase(s.agyBaseDir(), extID)
-	return s.sessions.create("agy", cwd, model, "", title, extID)
+	return s.sessions.create("agy", validCwd, model, "", title, extID)
 }
 
 type preparedTurn struct {
@@ -1505,6 +1516,13 @@ func (s *server) prepareTurn(r *http.Request, sessionID, rawText string, imageID
 		}
 		return nil, http.StatusBadRequest, err.Error()
 	}
+	validCwd, err := s.sessions.validateCwd(sess.Cwd)
+	if err != nil {
+		return nil, http.StatusForbidden, "session workspace is outside allowed roots"
+	}
+	sessCopy := *sess
+	sessCopy.Cwd = validCwd
+	sess = &sessCopy
 
 	model := sess.Model
 	if strings.TrimSpace(reqModel) != "" {
@@ -1736,7 +1754,7 @@ func (s *server) runSessionTurnAsync(runCtx context.Context, cancelRun context.C
 				Tools:      finalTools,
 				Usage:      finalUsage,
 				StopReason: stopReason,
-			}); err != nil {
+			}); err != nil && !errors.Is(err, os.ErrNotExist) {
 				log.Printf("session %s: failed to persist assistant message: %v", sess.ID, err)
 			}
 		}
@@ -1744,7 +1762,7 @@ func (s *server) runSessionTurnAsync(runCtx context.Context, cancelRun context.C
 			if err := s.sessions.appendMessage(sess.ID, Message{
 				Role: "error",
 				Text: lastErr,
-			}); err != nil {
+			}); err != nil && !errors.Is(err, os.ErrNotExist) {
 				log.Printf("session %s: failed to persist error message: %v", sess.ID, err)
 			}
 		}
@@ -1752,11 +1770,11 @@ func (s *server) runSessionTurnAsync(runCtx context.Context, cancelRun context.C
 			if finalExtID != "" {
 				cur.ExternalID = finalExtID
 			}
-		}); err != nil {
+		}); err != nil && !errors.Is(err, os.ErrNotExist) {
 			log.Printf("session %s: failed to update session metadata: %v", sess.ID, err)
 		}
 
-		nextItem, nextRun, nextCtx, nextCancel := s.runs.finishAndPopNext(sess.ID, run, !cancelled, doneEv)
+		nextItem, nextRun, nextCtx, nextCancel := s.runs.finishAndPopNext(sess.ID, run, !cancelled && lastErr == "", doneEv)
 		if nextItem != nil && nextRun != nil {
 			s.startQueuedTurn(nextCtx, nextCancel, nextRun, sess.ID, *nextItem)
 		}
@@ -1770,6 +1788,16 @@ func (s *server) startQueuedTurn(runCtx context.Context, cancelRun context.Cance
 		s.runs.finish(sessionID, run)
 		return
 	}
+	validCwd, err := s.sessions.validateCwd(sess.Cwd)
+	if err != nil {
+		_ = s.sessions.appendMessage(sess.ID, Message{Role: "error", Text: "Session workspace is outside allowed roots."})
+		cancelRun()
+		s.runs.finish(sessionID, run)
+		return
+	}
+	sessCopy := *sess
+	sessCopy.Cwd = validCwd
+	sess = &sessCopy
 	// The queue holds the exact pair validated at submission, including empty defaults.
 	validModel, validEffort, err := validateModelAndEffort(sess.Harness, item.Model, item.Effort)
 	if err != nil {

@@ -595,9 +595,9 @@ func (m *RunManager) finish(sessionID string, run *ActiveRun) {
 func (m *RunManager) finishAndPopNext(sessionID string, run *ActiveRun, allowDrain bool, doneEv *StreamEvent) (next *QueuedMessage, nextRun *ActiveRun, nextCtx context.Context, nextCancel context.CancelFunc) {
 	m.mu.Lock()
 	if m.runs[sessionID] == run {
-		// An explicit Stop holds pending messages across corrections until
-		// the user resumes the queue or removes the last item.
-		if (run.wasKilled() || (doneEv != nil && doneEv.Cancelled)) && len(m.queues[sessionID]) > 0 {
+		// An explicit Stop or turn error holds pending messages across corrections
+		// until the user resumes the queue or removes the last item.
+		if (!allowDrain || run.wasKilled() || (doneEv != nil && doneEv.Cancelled)) && len(m.queues[sessionID]) > 0 {
 			m.paused[sessionID] = true
 		}
 		if allowDrain && !m.paused[sessionID] {
@@ -875,6 +875,12 @@ func filteredEnv() []string {
 		out = append(out, kv)
 	}
 	return out
+}
+
+func filteredCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = filteredEnv()
+	return cmd
 }
 
 func buildAgyArgs(req RunRequest) []string {

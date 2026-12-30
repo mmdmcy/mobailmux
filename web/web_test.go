@@ -2212,6 +2212,24 @@ printf '{"event":"result","result":{"conversation_id":"agy-conv-9","status":"SUC
 
 	srv, ts, tok, rootDir, _ := newTestServer(t, mockAgy, "nonexistent-codex")
 	srv.agyBase = agyBase
+	// Seed SQLite summary metadata so promoting the imported conversation resolves its workspace.
+	dbPath := filepath.Join(agyBase, "conversation_summaries.db")
+	seedSQL := `CREATE TABLE conversation_summaries (
+		conversation_id TEXT PRIMARY KEY,
+		title TEXT,
+		preview TEXT,
+		workspace_uris TEXT,
+		last_modified_time TEXT,
+		non_top_level INTEGER,
+		nesting_depth INTEGER,
+		parent_conversation_id TEXT,
+		spawner_conversation_id TEXT,
+		killed INTEGER
+	);
+	INSERT INTO conversation_summaries VALUES ('` + extID + `','Imported Model Test','','["file://` + rootDir + `"]','2026-12-27T10:00:02Z',0,0,'','',0);`
+	if out, err := filteredCommand(context.Background(), "sqlite3", dbPath, seedSQL).CombinedOutput(); err != nil {
+		t.Fatalf("seed conversation_summaries.db: %v: %s", err, out)
+	}
 	srv.modelMu.Lock()
 	srv.agyModels = parsed
 	srv.agyModelsLoaded = true

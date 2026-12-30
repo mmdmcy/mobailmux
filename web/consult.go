@@ -109,6 +109,10 @@ func buildConsultRequest(cfg consultConfig, agent, binary string) (RunRequest, [
 		return RunRequest{}, nil, err
 	}
 
+	extraEnv := []string{fmt.Sprintf("MBX_CONSULT_DEPTH=%d", cfg.Depth+1)}
+	if cfg.MaxDepth > 0 {
+		extraEnv = append(extraEnv, fmt.Sprintf("MBX_CONSULT_MAX_DEPTH=%d", cfg.MaxDepth))
+	}
 	prompt := strings.TrimSpace(cfg.Prompt)
 	req := RunRequest{
 		Harness:    agent,
@@ -119,7 +123,7 @@ func buildConsultRequest(cfg consultConfig, agent, binary string) (RunRequest, [
 		ExternalID: strings.TrimSpace(cfg.Resume),
 		Prompt:     prompt,
 		ImagePaths: append([]string(nil), cfg.Images...),
-		ExtraEnv:   []string{fmt.Sprintf("MBX_CONSULT_DEPTH=%d", cfg.Depth+1)},
+		ExtraEnv:   extraEnv,
 	}
 
 	switch agent {
@@ -399,11 +403,20 @@ func runConsultCLIWithIO(args []string, stdin io.Reader, stdout, stderr io.Write
 			depth = n
 		}
 	}
-	if *maxDepthFlag > 0 && depth >= *maxDepthFlag {
-		fmt.Fprintf(stderr, "error: nested consult depth limit reached (%d >= %d); stop to avoid recursive agent loops\n", depth, *maxDepthFlag)
+	effectiveMaxDepth := *maxDepthFlag
+	if rawMax := strings.TrimSpace(os.Getenv("MBX_CONSULT_MAX_DEPTH")); rawMax != "" {
+		if n, err := strconv.Atoi(rawMax); err == nil && n > 0 {
+			if effectiveMaxDepth <= 0 || effectiveMaxDepth > n {
+				effectiveMaxDepth = n
+			}
+		}
+	}
+	if effectiveMaxDepth > 0 && depth >= effectiveMaxDepth {
+		fmt.Fprintf(stderr, "error: nested consult depth limit reached (%d >= %d); stop to avoid recursive agent loops\n", depth, effectiveMaxDepth)
 		return 1
 	}
 
+	const maxConsultStdinBytes = 2 << 20
 	var prompt string
 	if strings.TrimSpace(*promptFileFlag) != "" {
 		raw, err := os.ReadFile(strings.TrimSpace(*promptFileFlag))
@@ -415,13 +428,21 @@ func runConsultCLIWithIO(args []string, stdin io.Reader, stdout, stderr io.Write
 	} else if len(rest) > 0 {
 		prompt = strings.TrimSpace(strings.Join(rest, " "))
 	} else if stdin != nil {
+		readStdin := true
 		if f, ok := stdin.(*os.File); ok {
-			if info, err := f.Stat(); err == nil && info.Mode()&os.ModeCharDevice == 0 {
-				raw, _ := io.ReadAll(io.LimitReader(stdin, 2<<20))
-				prompt = strings.TrimSpace(string(raw))
+			info, err := f.Stat()
+			readStdin = err == nil && info.Mode()&os.ModeCharDevice == 0
+		}
+		if readStdin {
+			raw, err := io.ReadAll(io.LimitReader(stdin, maxConsultStdinBytes+1))
+			if err != nil {
+				fmt.Fprintf(stderr, "error: read stdin prompt: %v\n", err)
+				return 2
 			}
-		} else {
-			raw, _ := io.ReadAll(io.LimitReader(stdin, 2<<20))
+			if len(raw) > maxConsultStdinBytes {
+				fmt.Fprintf(stderr, "error: stdin prompt exceeds %d byte limit\n", maxConsultStdinBytes)
+				return 2
+			}
 			prompt = strings.TrimSpace(string(raw))
 		}
 	}
@@ -462,7 +483,7 @@ func runConsultCLIWithIO(args []string, stdin io.Reader, stdout, stderr io.Write
 		Model:    strings.TrimSpace(*modelFlag),
 		Effort:   strings.TrimSpace(*effortFlag),
 		MaxTurns: *maxTurnsFlag,
-		MaxDepth: *maxDepthFlag,
+		MaxDepth: effectiveMaxDepth,
 		Timeout:  *timeoutFlag,
 		Format:   format,
 		DryRun:   *dryRunFlag,

@@ -105,13 +105,14 @@ func startMockOIDCProvider(t *testing.T, clientID, clientSecret, subject, email 
 			}
 			now := time.Now().Unix()
 			idTok := signTestEd25519JWT(t, priv, kid, map[string]any{
-				"iss":   idp.URL,
-				"aud":   clientID,
-				"sub":   currentSub,
-				"email": email,
-				"nonce": lastNonce,
-				"iat":   now,
-				"exp":   now + 300,
+				"iss":            idp.URL,
+				"aud":            clientID,
+				"sub":            currentSub,
+				"email":          email,
+				"email_verified": true,
+				"nonce":          lastNonce,
+				"iat":            now,
+				"exp":            now + 300,
 			})
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{

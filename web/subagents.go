@@ -384,7 +384,7 @@ func queryAgySubagentsSQLite(ctx context.Context, base, parentExternalID string)
 		"WHERE parent_conversation_id = '" + parentExternalID + "' OR spawner_conversation_id = '" + parentExternalID + "' " +
 		"ORDER BY last_modified_time DESC LIMIT 50;"
 
-	cmd := exec.CommandContext(qctx, sqliteBin, "-readonly", "-cmd", ".timeout 1000", "-json", dbPath, query)
+	cmd := filteredCommand(qctx, sqliteBin, "-readonly", "-cmd", ".timeout 1000", "-json", dbPath, query)
 	out, err := cmd.Output()
 	if err != nil {
 		return nil
@@ -445,7 +445,7 @@ func countRunningAgySubagentsByParent(ctx context.Context, base string, procLock
 		"WHERE (parent_conversation_id != '' OR spawner_conversation_id != '') " +
 		"AND killed = 0 AND (not_fully_idle = 1 OR has_waiting_steps = 1 OR status IN ('CASCADE_RUN_STATUS_RUNNING', 'CASCADE_RUN_STATUS_BUSY'));"
 
-	cmd := exec.CommandContext(qctx, sqliteBin, "-readonly", "-cmd", ".timeout 1000", "-json", dbPath, query)
+	cmd := filteredCommand(qctx, sqliteBin, "-readonly", "-cmd", ".timeout 1000", "-json", dbPath, query)
 	out, err := cmd.Output()
 	if err != nil {
 		return nil
@@ -580,110 +580,112 @@ func readChildTranscriptSummary(base, childID string) (childTranscriptSummary, b
 
 	reader := bufio.NewReaderSize(f, 64*1024)
 	for {
-		raw, readErr := reader.ReadBytes('\n')
-		if len(raw) > 0 && readErr != nil && errors.Is(readErr, io.EOF) && raw[len(raw)-1] != '\n' {
+		raw, totalLen, endedNL, tooLong, readErr := readBoundedLine(reader, maxJSONLLineBytes)
+		if totalLen > 0 && readErr != nil && errors.Is(readErr, io.EOF) && !endedNL {
 			break
 		}
-		offset += int64(len(raw))
-		line := bytes.TrimSpace(raw)
-		if len(line) > 0 {
-			typ := extractTopLevelJSONString(line, "type")
-			switch typ {
-			case "PLANNER_RESPONSE", "GENERIC", "ERROR_MESSAGE":
-				var rec struct {
-					StepIndex int    `json:"step_index"`
-					CreatedAt string `json:"created_at"`
-					Model     string `json:"model"`
-					Content   string `json:"content"`
-					Thinking  string `json:"thinking"`
-					Error     string `json:"error"`
-					ToolCalls []struct {
-						Name string          `json:"name"`
-						Args json.RawMessage `json:"args"`
-					} `json:"tool_calls"`
-				}
-				if json.Unmarshal(line, &rec) == nil {
-					ts := parseAgyTime(rec.CreatedAt)
-					if !ts.IsZero() {
-						if sum.StartedAt.IsZero() {
-							sum.StartedAt = ts
-						}
-						sum.UpdatedAt = ts
+		offset += totalLen
+		if !tooLong {
+			line := bytes.TrimSpace(raw)
+			if len(line) > 0 {
+				typ := extractTopLevelJSONString(line, "type")
+				switch typ {
+				case "PLANNER_RESPONSE", "GENERIC", "ERROR_MESSAGE":
+					var rec struct {
+						StepIndex int             `json:"step_index"`
+						CreatedAt string          `json:"created_at"`
+						Model     string          `json:"model"`
+						Content   string          `json:"content"`
+						Thinking  string          `json:"thinking"`
+						Error     json.RawMessage `json:"error"`
+						ToolCalls []struct {
+							Name string          `json:"name"`
+							Args json.RawMessage `json:"args"`
+						} `json:"tool_calls"`
 					}
-					if rec.StepIndex+1 > sum.StepCount {
-						sum.StepCount = rec.StepIndex + 1
-					}
-					sum.LastRecordType = typ
-					switch typ {
-					case "PLANNER_RESPONSE":
-						if rec.Model != "" {
-							sum.Model = rec.Model
+					if json.Unmarshal(line, &rec) == nil {
+						ts := parseAgyTime(rec.CreatedAt)
+						if !ts.IsZero() {
+							if sum.StartedAt.IsZero() {
+								sum.StartedAt = ts
+							}
+							sum.UpdatedAt = ts
 						}
-						if strings.TrimSpace(rec.Thinking) != "" {
-							lastThinking = firstLineTitle(rec.Thinking, 120)
+						if rec.StepIndex+1 > sum.StepCount {
+							sum.StepCount = rec.StepIndex + 1
 						}
-						if strings.TrimSpace(rec.Content) != "" {
-							sum.LatestOutput = truncateRaw(rec.Content, 800)
-						}
-						pendingStart = len(allTools)
-						for _, tc := range rec.ToolCalls {
-							inStr := formatSubagentToolInput(tc.Args)
-							if strings.EqualFold(tc.Name, "send_message") {
-								var args map[string]json.RawMessage
-								if json.Unmarshal(tc.Args, &args) == nil {
-									if msg := unquoteAgyArg(args["Message"]); msg != "" {
-										sum.LatestOutput = truncateRaw(msg, 800)
+						sum.LastRecordType = typ
+						switch typ {
+						case "PLANNER_RESPONSE":
+							if rec.Model != "" {
+								sum.Model = rec.Model
+							}
+							if strings.TrimSpace(rec.Thinking) != "" {
+								lastThinking = firstLineTitle(rec.Thinking, 120)
+							}
+							if strings.TrimSpace(rec.Content) != "" {
+								sum.LatestOutput = truncateRaw(rec.Content, 800)
+							}
+							pendingStart = len(allTools)
+							for _, tc := range rec.ToolCalls {
+								inStr := formatSubagentToolInput(tc.Args)
+								if strings.EqualFold(tc.Name, "send_message") {
+									var args map[string]json.RawMessage
+									if json.Unmarshal(tc.Args, &args) == nil {
+										if msg := unquoteAgyArg(args["Message"]); msg != "" {
+											sum.LatestOutput = truncateRaw(msg, 800)
+										}
+									}
+								}
+								allTools = append(allTools, ToolEntry{
+									Name:   tc.Name,
+									Status: "running",
+									Input:  inStr,
+								})
+								lastToolLabel = formatToolDisplay(tc.Name, inStr)
+							}
+							sum.PendingTool = len(rec.ToolCalls) > 0
+							if len(rec.ToolCalls) == 0 {
+								// Mark any earlier tools done.
+								for i := range allTools {
+									if !isTerminalToolStatus(allTools[i].Status) {
+										allTools[i].Status = "done"
 									}
 								}
 							}
-							allTools = append(allTools, ToolEntry{
-								Name:   tc.Name,
-								Status: "running",
-								Input:  inStr,
-							})
-							lastToolLabel = formatToolDisplay(tc.Name, inStr)
-						}
-						sum.PendingTool = len(rec.ToolCalls) > 0
-						if len(rec.ToolCalls) == 0 {
-							// Mark any earlier tools done.
-							for i := range allTools {
-								if !isTerminalToolStatus(allTools[i].Status) {
-									allTools[i].Status = "done"
-								}
+						case "GENERIC":
+							if pendingStart < len(allTools) {
+								allTools[pendingStart].Status = "done"
+								allTools[pendingStart].Output = truncateRaw(rec.Content, 300)
+								pendingStart++
+								sum.PendingTool = pendingStart < len(allTools)
 							}
+						case "ERROR_MESSAGE":
+							if errText := parseAgyErrorField(rec.Error); errText != "" {
+								sum.Error = truncateRaw(errText, 400)
+							}
+							sum.PendingTool = false
 						}
-					case "GENERIC":
-						if pendingStart < len(allTools) {
-							allTools[pendingStart].Status = "done"
-							allTools[pendingStart].Output = truncateRaw(rec.Content, 300)
-							pendingStart++
-							sum.PendingTool = pendingStart < len(allTools)
-						}
-					case "ERROR_MESSAGE":
-						if strings.TrimSpace(rec.Error) != "" {
-							sum.Error = truncateRaw(rec.Error, 400)
-						}
-						sum.PendingTool = false
 					}
-				}
-			default:
-				// Lightweight parse for non-planner/generic lines (avoids allocating huge content fields).
-				var meta struct {
-					StepIndex int    `json:"step_index"`
-					CreatedAt string `json:"created_at"`
-				}
-				if json.Unmarshal(line, &meta) == nil {
-					ts := parseAgyTime(meta.CreatedAt)
-					if !ts.IsZero() {
-						if sum.StartedAt.IsZero() {
-							sum.StartedAt = ts
+				default:
+					// Lightweight parse for non-planner/generic lines (avoids allocating huge content fields).
+					var meta struct {
+						StepIndex int    `json:"step_index"`
+						CreatedAt string `json:"created_at"`
+					}
+					if json.Unmarshal(line, &meta) == nil {
+						ts := parseAgyTime(meta.CreatedAt)
+						if !ts.IsZero() {
+							if sum.StartedAt.IsZero() {
+								sum.StartedAt = ts
+							}
+							sum.UpdatedAt = ts
 						}
-						sum.UpdatedAt = ts
+						if meta.StepIndex+1 > sum.StepCount {
+							sum.StepCount = meta.StepIndex + 1
+						}
+						sum.LastRecordType = typ
 					}
-					if meta.StepIndex+1 > sum.StepCount {
-						sum.StepCount = meta.StepIndex + 1
-					}
-					sum.LastRecordType = typ
 				}
 			}
 		}
@@ -866,9 +868,21 @@ func listAgySubagents(ctx context.Context, base, parentExternalID string, active
 	for _, c := range children {
 		ordered = append(ordered, c)
 	}
+	effectiveTime := func(c *mergedChild) time.Time {
+		if !c.info.StartedAt.IsZero() {
+			return c.info.StartedAt
+		}
+		return c.dbUpdatedAt
+	}
 	sort.Slice(ordered, func(i, j int) bool {
-		ti, tj := ordered[i].info.StartedAt, ordered[j].info.StartedAt
-		if !ti.IsZero() && !tj.IsZero() && !ti.Equal(tj) {
+		ti, tj := effectiveTime(ordered[i]), effectiveTime(ordered[j])
+		if !ti.Equal(tj) {
+			if ti.IsZero() {
+				return true
+			}
+			if tj.IsZero() {
+				return false
+			}
 			return ti.Before(tj)
 		}
 		return ordered[i].order < ordered[j].order

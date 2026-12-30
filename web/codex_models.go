@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"os/exec"
 	"strings"
 	"sync"
 	"syscall"
@@ -97,7 +96,7 @@ func (s *server) codexInfoFast(ctx context.Context) harnessInfo {
 // diagnostics or unrelated RPC notifications to the web client.
 func readCodexCatalog(ctx context.Context, bin string) (harnessInfo, error) {
 	info := harnessInfo{ID: "codex", Label: "codex", Available: true, HasEffort: true}
-	cmd := exec.CommandContext(ctx, bin, "app-server")
+	cmd := filteredCommand(ctx, bin, "app-server")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return info, err

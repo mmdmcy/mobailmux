@@ -582,7 +582,7 @@ func lockedAgyParentIDs(ctx context.Context, base string, procLocks map[string]b
 	query := "SELECT COALESCE(parent_conversation_id, '') AS parent_id, " +
 		"COALESCE(spawner_conversation_id, '') AS spawner_id " +
 		"FROM conversation_summaries WHERE conversation_id IN (" + strings.Join(quoted, ",") + ");"
-	cmd := exec.CommandContext(qctx, sqliteBin, "-readonly", "-cmd", ".timeout 1000", "-json", dbPath, query)
+	cmd := filteredCommand(qctx, sqliteBin, "-readonly", "-cmd", ".timeout 1000", "-json", dbPath, query)
 	out, err := cmd.Output()
 	if err != nil {
 		return nil
@@ -744,7 +744,7 @@ func queryAgySummariesSQLite(ctx context.Context, base string, limit int) ([]agy
 		"AND COALESCE(spawner_conversation_id, '') = '' " +
 		"AND COALESCE(killed, 0) = 0 " +
 		"ORDER BY last_modified_time DESC LIMIT " + itoa(limit) + ";"
-	cmd := exec.CommandContext(qctx, sqliteBin, "-readonly", "-cmd", ".timeout 1000", "-json", dbPath, query)
+	cmd := filteredCommand(qctx, sqliteBin, "-readonly", "-cmd", ".timeout 1000", "-json", dbPath, query)
 	out, err := cmd.Output()
 	if err != nil || len(strings.TrimSpace(string(out))) == 0 {
 		return nil, false
@@ -836,7 +836,7 @@ func lookupAgySummaryByID(ctx context.Context, base, extID string, svcTitles map
 			"COALESCE(workspace_uris, '') AS workspace_uris, " +
 			"COALESCE(last_modified_time, '') AS last_modified_time " +
 			"FROM conversation_summaries WHERE conversation_id = '" + extID + "' LIMIT 1;"
-		cmd := exec.CommandContext(qctx, sqliteBin, "-readonly", "-cmd", ".timeout 1000", "-json", dbPath, query)
+		cmd := filteredCommand(qctx, sqliteBin, "-readonly", "-cmd", ".timeout 1000", "-json", dbPath, query)
 		if out, err := cmd.Output(); err == nil && len(strings.TrimSpace(string(out))) > 0 {
 			var rows []agySummaryRow
 			if json.Unmarshal(out, &rows) == nil && len(rows) > 0 {
@@ -958,6 +958,40 @@ func resolveAgyTitleWithService(base, conversationID, title, preview string, svc
 	return untitledSessionTitle
 }
 
+const maxJSONLLineBytes = 4 * 1024 * 1024
+
+// readBoundedLine reads one '\n'-terminated record from r without allocating
+// more than maxBytes. Lines exceeding maxBytes are drained while preserving
+// totalLen and endedNL so callers keep accurate byte offsets.
+func readBoundedLine(r *bufio.Reader, maxBytes int) (line []byte, totalLen int64, endedNL bool, tooLong bool, err error) {
+	var buf []byte
+	for {
+		frag, readErr := r.ReadSlice('\n')
+		totalLen += int64(len(frag))
+		if len(frag) > 0 && frag[len(frag)-1] == '\n' {
+			endedNL = true
+		}
+		if !tooLong {
+			if len(buf)+len(frag) > maxBytes {
+				tooLong = true
+				buf = nil
+			} else if readErr == nil && len(buf) == 0 {
+				buf = make([]byte, len(frag))
+				copy(buf, frag)
+			} else if len(frag) > 0 {
+				buf = append(buf, frag...)
+			}
+		}
+		if readErr == bufio.ErrBufferFull {
+			continue
+		}
+		if tooLong {
+			return nil, totalLen, endedNL, true, readErr
+		}
+		return buf, totalLen, endedNL, false, readErr
+	}
+}
+
 func readFirstAgyPromptFromBase(base, conversationID string) string {
 	if base == "" || !safeIDRe.MatchString(conversationID) || strings.Contains(conversationID, "..") {
 		return ""
@@ -988,16 +1022,18 @@ func readFirstAgyPromptFromBase(base, conversationID string) string {
 	var found string
 	reader := bufio.NewReaderSize(f, 64*1024)
 	for {
-		raw, readErr := reader.ReadBytes('\n')
-		line := bytes.TrimSpace(raw)
-		if len(line) > 0 && extractTopLevelJSONString(line, "type") == "USER_INPUT" {
-			var rec struct {
-				Content string `json:"content"`
-			}
-			if json.Unmarshal(line, &rec) == nil {
-				if text := unwrapUserRequest(rec.Content); text != "" {
-					found = text
-					break
+		raw, _, _, tooLong, readErr := readBoundedLine(reader, maxJSONLLineBytes)
+		if !tooLong {
+			line := bytes.TrimSpace(raw)
+			if len(line) > 0 && extractTopLevelJSONString(line, "type") == "USER_INPUT" {
+				var rec struct {
+					Content string `json:"content"`
+				}
+				if json.Unmarshal(line, &rec) == nil {
+					if text := unwrapUserRequest(rec.Content); text != "" {
+						found = text
+						break
+					}
 				}
 			}
 		}
@@ -1227,73 +1263,75 @@ func getOrBuildTranscriptIndex(path string) ([]transcriptMsgSpan, error) {
 	}
 	reader := bufio.NewReaderSize(f, 128*1024)
 	for {
-		raw, readErr := reader.ReadBytes('\n')
-		lineLen := len(raw)
-		if lineLen > 0 {
+		raw, totalLen, endedNL, tooLong, readErr := readBoundedLine(reader, maxJSONLLineBytes)
+		if totalLen > 0 {
 			// Never advance cached offset past a partial trailing line being flushed concurrently.
-			if readErr != nil && errors.Is(readErr, io.EOF) && raw[lineLen-1] != '\n' {
+			if readErr != nil && errors.Is(readErr, io.EOF) && !endedNL {
 				break
 			}
-			trimmed := bytes.TrimSpace(raw)
-			if len(trimmed) > 0 {
-				typ := extractTopLevelJSONString(trimmed, "type")
-				switch typ {
-				case "USER_INPUT":
-					var rec struct {
-						CreatedAt string `json:"created_at"`
-						Content   string `json:"content"`
-					}
-					if json.Unmarshal(trimmed, &rec) == nil && strings.TrimSpace(unwrapUserRequest(rec.Content)) != "" {
-						ts := parseAgyUnixNano(rec.CreatedAt)
-						spans = append(spans, transcriptMsgSpan{
-							promptHash: agyPromptHash(unwrapUserRequest(rec.Content)),
-							userAt:     ts,
-							createdAt:  ts,
-							hasText:    true,
-							main:       byteSpan{off: offset, length: lineLen},
-						})
-						lastHasTools = false
-					}
-				case "PLANNER_RESPONSE":
-					var rec struct {
-						CreatedAt string            `json:"created_at"`
-						Content   string            `json:"content"`
-						Thinking  string            `json:"thinking"`
-						ToolCalls []json.RawMessage `json:"tool_calls"`
-					}
-					if json.Unmarshal(trimmed, &rec) == nil && (rec.Content != "" || rec.Thinking != "" || len(rec.ToolCalls) > 0) {
-						hasText := strings.TrimSpace(rec.Content) != ""
-						spans = append(spans, transcriptMsgSpan{
-							createdAt:       parseAgyUnixNano(rec.CreatedAt),
-							hasText:         hasText,
-							isAssistantText: hasText,
-							main:            byteSpan{off: offset, length: lineLen},
-						})
-						lastHasTools = len(rec.ToolCalls) > 0
-					}
-				case "GENERIC":
-					if lastHasTools && len(spans) > 0 {
-						spans[len(spans)-1].generics = append(spans[len(spans)-1].generics, byteSpan{
-							off:    offset,
-							length: lineLen,
-						})
-					}
-				case "ERROR_MESSAGE":
-					var rec struct {
-						CreatedAt string `json:"created_at"`
-						Error     string `json:"error"`
-					}
-					if json.Unmarshal(trimmed, &rec) == nil && rec.Error != "" {
-						spans = append(spans, transcriptMsgSpan{
-							createdAt: parseAgyUnixNano(rec.CreatedAt),
-							hasText:   true,
-							main:      byteSpan{off: offset, length: lineLen},
-						})
-						lastHasTools = false
+			if !tooLong {
+				lineLen := int(totalLen)
+				trimmed := bytes.TrimSpace(raw)
+				if len(trimmed) > 0 {
+					typ := extractTopLevelJSONString(trimmed, "type")
+					switch typ {
+					case "USER_INPUT":
+						var rec struct {
+							CreatedAt string `json:"created_at"`
+							Content   string `json:"content"`
+						}
+						if json.Unmarshal(trimmed, &rec) == nil && strings.TrimSpace(unwrapUserRequest(rec.Content)) != "" {
+							ts := parseAgyUnixNano(rec.CreatedAt)
+							spans = append(spans, transcriptMsgSpan{
+								promptHash: agyPromptHash(unwrapUserRequest(rec.Content)),
+								userAt:     ts,
+								createdAt:  ts,
+								hasText:    true,
+								main:       byteSpan{off: offset, length: lineLen},
+							})
+							lastHasTools = false
+						}
+					case "PLANNER_RESPONSE":
+						var rec struct {
+							CreatedAt string            `json:"created_at"`
+							Content   string            `json:"content"`
+							Thinking  string            `json:"thinking"`
+							ToolCalls []json.RawMessage `json:"tool_calls"`
+						}
+						if json.Unmarshal(trimmed, &rec) == nil && (rec.Content != "" || rec.Thinking != "" || len(rec.ToolCalls) > 0) {
+							hasText := strings.TrimSpace(rec.Content) != ""
+							spans = append(spans, transcriptMsgSpan{
+								createdAt:       parseAgyUnixNano(rec.CreatedAt),
+								hasText:         hasText,
+								isAssistantText: hasText,
+								main:            byteSpan{off: offset, length: lineLen},
+							})
+							lastHasTools = len(rec.ToolCalls) > 0
+						}
+					case "GENERIC":
+						if lastHasTools && len(spans) > 0 {
+							spans[len(spans)-1].generics = append(spans[len(spans)-1].generics, byteSpan{
+								off:    offset,
+								length: lineLen,
+							})
+						}
+					case "ERROR_MESSAGE":
+						var rec struct {
+							CreatedAt string          `json:"created_at"`
+							Error     json.RawMessage `json:"error"`
+						}
+						if json.Unmarshal(trimmed, &rec) == nil && parseAgyErrorField(rec.Error) != "" {
+							spans = append(spans, transcriptMsgSpan{
+								createdAt: parseAgyUnixNano(rec.CreatedAt),
+								hasText:   true,
+								main:      byteSpan{off: offset, length: lineLen},
+							})
+							lastHasTools = false
+						}
 					}
 				}
 			}
-			offset += int64(lineLen)
+			offset += totalLen
 		}
 		if readErr != nil {
 			if errors.Is(readErr, io.EOF) {
@@ -1359,10 +1397,10 @@ func decodeTranscriptSpan(f *os.File, sp transcriptMsgSpan, buf *[]byte) (Messag
 		Type            string `json:"type"`
 		CreatedAt       string `json:"created_at"`
 		Model           string `json:"model"`
-		Content         string `json:"content"`
-		Thinking        string `json:"thinking"`
-		Error           string `json:"error"`
-		InputTokens     int64  `json:"input_tokens"`
+		Content         string          `json:"content"`
+		Thinking        string          `json:"thinking"`
+		Error           json.RawMessage `json:"error"`
+		InputTokens     int64           `json:"input_tokens"`
 		OutputTokens    int64  `json:"output_tokens"`
 		CacheReadTokens int64  `json:"cache_read_tokens"`
 		ToolCalls       []struct {
@@ -1438,13 +1476,14 @@ func decodeTranscriptSpan(f *os.File, sp transcriptMsgSpan, buf *[]byte) (Messag
 			CreatedAt: ts,
 		}, model, true, nil
 	case "ERROR_MESSAGE":
-		if rec.Error == "" {
+		errText := parseAgyErrorField(rec.Error)
+		if errText == "" {
 			return Message{}, "", false, nil
 		}
 		return Message{
 			ID:        "step-" + itoa(rec.StepIndex),
 			Role:      "error",
-			Text:      rec.Error,
+			Text:      errText,
 			CreatedAt: ts,
 		}, "", true, nil
 	}

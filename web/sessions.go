@@ -669,6 +669,9 @@ func (s *SessionStore) appendMessage(sessionID string, msg Message) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, ok := s.sessions[sessionID]; !ok {
+		return os.ErrNotExist
+	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
@@ -766,45 +769,50 @@ func (s *SessionStore) getOrBuildHistoryIndex(sessionID string) (string, []histo
 
 	reader := bufio.NewReaderSize(f, 64*1024)
 	for {
-		raw, readErr := reader.ReadBytes('\n')
-		lineLen := len(raw)
-		if lineLen > 0 {
-			trimmed := bytes.TrimSpace(raw)
-			if len(trimmed) > 0 && trimmed[0] == '{' {
-				role := extractTopLevelJSONString(trimmed, "role")
-				createdAt := parseAgyUnixNano(extractTopLevelJSONString(trimmed, "created_at"))
-				sp := historySpan{
-					byteSpan:  byteSpan{off: offset, length: lineLen},
-					createdAt: createdAt,
-				}
-				switch role {
-				case "user":
-					sp.promptHash = agyPromptHash(extractTopLevelJSONString(trimmed, "text"))
-					sp.userAt = createdAt
-					sp.hasText = true
-				case "error":
-					sp.hasText = true
-				case "assistant":
-					if strings.TrimSpace(extractTopLevelJSONString(trimmed, "text")) != "" {
-						sp.hasText = true
-						sp.isAssistantText = true
+		raw, totalLen, endedNL, tooLong, readErr := readBoundedLine(reader, maxJSONLLineBytes)
+		if totalLen > 0 {
+			// Never advance cached offset past a partial trailing line being flushed concurrently.
+			if readErr != nil && errors.Is(readErr, io.EOF) && !endedNL {
+				break
+			}
+			if !tooLong {
+				trimmed := bytes.TrimSpace(raw)
+				if len(trimmed) > 0 && trimmed[0] == '{' {
+					role := extractTopLevelJSONString(trimmed, "role")
+					createdAt := parseAgyUnixNano(extractTopLevelJSONString(trimmed, "created_at"))
+					sp := historySpan{
+						byteSpan:  byteSpan{off: offset, length: int(totalLen)},
+						createdAt: createdAt,
 					}
-				}
-				if bytes.Contains(trimmed, []byte(`"stop_reason"`)) {
-					sr := extractTopLevelJSONString(trimmed, "stop_reason")
-					if sr != "" {
-						sp.isStopped = true
-						if sr == "cancelled" {
-							sp.stoppedAt = createdAt
+					switch role {
+					case "user":
+						sp.promptHash = agyPromptHash(extractTopLevelJSONString(trimmed, "text"))
+						sp.userAt = createdAt
+						sp.hasText = true
+					case "error":
+						sp.hasText = true
+					case "assistant":
+						if strings.TrimSpace(extractTopLevelJSONString(trimmed, "text")) != "" {
+							sp.hasText = true
+							sp.isAssistantText = true
 						}
 					}
-				}
-				spans = append(spans, sp)
-				if sub := extractSubagentToolsFromLine(trimmed); len(sub) > 0 {
-					tools = append(tools, sub...)
+					if bytes.Contains(trimmed, []byte(`"stop_reason"`)) {
+						sr := extractTopLevelJSONString(trimmed, "stop_reason")
+						if sr != "" {
+							sp.isStopped = true
+							if sr == "cancelled" {
+								sp.stoppedAt = createdAt
+							}
+						}
+					}
+					spans = append(spans, sp)
+					if sub := extractSubagentToolsFromLine(trimmed); len(sub) > 0 {
+						tools = append(tools, sub...)
+					}
 				}
 			}
-			offset += int64(lineLen)
+			offset += totalLen
 		}
 		if readErr != nil {
 			if errors.Is(readErr, io.EOF) {

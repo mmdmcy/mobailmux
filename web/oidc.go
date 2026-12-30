@@ -107,14 +107,17 @@ func loadOIDCConfig(issuer, clientID, clientSecret, clientSecretFile, redirectUR
 	return cfg, nil
 }
 
-func (c *OIDCConfig) permits(subject string, email *string) bool {
+func (c *OIDCConfig) permits(subject string, email *string, emailVerified *bool) bool {
 	if len(c.AllowedSubjects) == 0 && len(c.AllowedEmails) == 0 {
 		return true
 	}
 	if slices.Contains(c.AllowedSubjects, subject) {
 		return true
 	}
-	return email != nil && slices.Contains(c.AllowedEmails, strings.ToLower(strings.TrimSpace(*email)))
+	return email != nil &&
+		emailVerified != nil &&
+		*emailVerified &&
+		slices.Contains(c.AllowedEmails, strings.ToLower(strings.TrimSpace(*email)))
 }
 
 func (c *OIDCConfig) usesSecureCookie() bool {
@@ -476,8 +479,9 @@ type oidcIDToken struct {
 		Exp   *json.Number   `json:"exp"`
 		Iat   *json.Number   `json:"iat"`
 		Sub   *string        `json:"sub"`
-		Nonce *string        `json:"nonce"`
-		Email *string        `json:"email"`
+		Nonce         *string        `json:"nonce"`
+		Email         *string        `json:"email"`
+		EmailVerified *bool          `json:"email_verified"`
 	}
 	signingInput []byte
 	signature    []byte
@@ -807,7 +811,7 @@ func (s *server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	sub := *idTok.claims.Sub
-	if !s.oidc.config.permits(sub, idTok.claims.Email) {
+	if !s.oidc.config.permits(sub, idTok.claims.Email, idTok.claims.EmailVerified) {
 		log.Printf("oidc login refused for subject %q", sub)
 		http.Redirect(w, r, "/?local=1&auth_error=not_allowed", http.StatusSeeOther)
 		return
