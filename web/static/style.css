@@ -3137,6 +3137,19 @@ a:focus-visible {
   animation: mbx-spin 0.95s linear infinite;
 }
 
+.thread-tab-dot.waiting {
+  border: 1.6px dashed var(--badge-agy, var(--ink-muted));
+  background: transparent;
+  color: var(--badge-agy, var(--ink-muted));
+}
+
+.thread-tab-dot.waiting::after {
+  content: "‖";
+  font-size: 7.5px;
+  font-weight: 800;
+  line-height: 1;
+}
+
 .thread-tab-dot.done {
   border-color: var(--status-ok);
   color: var(--status-ok);
@@ -3146,6 +3159,20 @@ a:focus-visible {
   content: "✓";
   font-size: 8px;
   font-weight: 700;
+  line-height: 1;
+}
+
+.thread-tab-dot.cancelled {
+  border-style: dashed;
+  border-color: var(--ink-subtle);
+  background: transparent;
+  color: var(--ink-muted);
+}
+
+.thread-tab-dot.cancelled::after {
+  content: "–";
+  font-size: 9px;
+  font-weight: 800;
   line-height: 1;
 }
 
@@ -3411,6 +3438,27 @@ a:focus-visible {
 .subagent-card[data-status="waiting"] .subagent-status-dot {
   border: 1.6px dashed var(--badge-agy);
   background: transparent;
+  color: var(--badge-agy);
+}
+
+.subagent-card[data-status="waiting"] .subagent-status-dot::after {
+  content: "‖";
+  font-size: 8px;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.subagent-card[data-status="cancelled"] .subagent-status-dot {
+  border: 1.5px dashed var(--ink-subtle);
+  background: transparent;
+  color: var(--ink-muted);
+}
+
+.subagent-card[data-status="cancelled"] .subagent-status-dot::after {
+  content: "–";
+  font-size: 9.5px;
+  font-weight: 800;
+  line-height: 1;
 }
 
 .subagent-card[data-status="done"] .subagent-status-dot {

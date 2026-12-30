@@ -1,6 +1,9 @@
 (() => {
   "use strict";
 
+  if (window.__mbxWeb || window.__mbxWebInitialized) return;
+  window.__mbxWebInitialized = true;
+
   const CLIENT_SHELL_VERSION = "mbx-web-shell-__MBX_SHELL__";
   const FOLDER_PREVIEW_LIMIT = 3;
   const RECENT_DONE_PREVIEW_LIMIT = 10;
@@ -213,6 +216,7 @@
     drainingQueue: false,
     pendingImages: [], // {id, url, name, mime}
     drafts: new Map(savedDrafts), // Map<sessionId, { text, images }>
+    pendingSubmissions: new Map(), // Map<sessionId, { text, images, draftRef }>
     openDisclosures: new Set(),
     subagents: [],
     subagentsExpanded: false,
@@ -4274,6 +4278,9 @@
     const text = el.promptInput.value;
     const images = state.pendingImages.slice();
     if (!text && images.length === 0) {
+      if (state.pendingSubmissions && state.pendingSubmissions.has(sessionId)) {
+        return;
+      }
       state.drafts.delete(sessionId);
     } else {
       state.drafts.set(sessionId, { text, images });
@@ -4327,6 +4334,32 @@
 
   function hasActiveSubagents(subs) {
     return Array.isArray(subs) && subs.some((s) => s && isSubagentActiveStatus(s.status));
+  }
+
+  function subagentStatusLabelText(status) {
+    const st = String(status || "done").toLowerCase();
+    if (st === "running") return "running";
+    if (st === "waiting") return "waiting";
+    if (st === "error") return "failed";
+    if (st === "cancelled") return "cancelled";
+    return "done";
+  }
+
+  function formatInactiveSubagentsLabel(items) {
+    let done = 0;
+    let cancelled = 0;
+    let failed = 0;
+    for (const s of items) {
+      const st = String((s && s.status) || "done").toLowerCase();
+      if (st === "error") failed += 1;
+      else if (st === "cancelled") cancelled += 1;
+      else done += 1;
+    }
+    const parts = [];
+    if (done > 0) parts.push(`${done} done`);
+    if (cancelled > 0) parts.push(`${cancelled} cancelled`);
+    if (failed > 0) parts.push(`${failed} failed`);
+    return parts.length > 0 ? parts.join(" · ") : "0 done";
   }
 
   function subagentSortRank(status) {
@@ -4492,10 +4525,14 @@
       btn.className = "thread-tab" + (isActive ? " active" : "");
       btn.dataset.thread = sub.id;
       btn.setAttribute("aria-pressed", isActive ? "true" : "false");
-      btn.title = sub.role || sub.type_name || sub.id;
-      const dot = document.createElement("span");
       const st = String(sub.status || "done").toLowerCase();
-      dot.className = "thread-tab-dot " + (isSubagentActiveStatus(st) ? "running" : (st === "error" ? "error" : "done"));
+      const stText = subagentStatusLabelText(st);
+      const baseTitle = sub.role || sub.type_name || sub.id;
+      btn.title = `${baseTitle} (${stText})`;
+      btn.setAttribute("aria-label", `${baseTitle}, ${stText}`);
+      const dot = document.createElement("span");
+      const dotStatus = st === "running" || st === "waiting" || st === "error" || st === "cancelled" ? st : "done";
+      dot.className = "thread-tab-dot " + dotStatus;
       dot.setAttribute("aria-hidden", "true");
       const lbl = document.createElement("span");
       lbl.className = "thread-tab-label";
@@ -4536,21 +4573,23 @@
       : inactiveSubs;
     const hiddenCount = hiddenInactive.length;
     if (hiddenCount > 0 || state.subagentSwitcherDoneExpanded) {
-      const errorPool = state.subagentSwitcherDoneExpanded ? inactiveSubs : hiddenInactive;
-      const hasError = errorPool.some((s) => String(s.status || "").toLowerCase() === "error");
+      const pool = state.subagentSwitcherDoneExpanded ? inactiveSubs : hiddenInactive;
+      const hasError = pool.some((s) => String(s.status || "").toLowerCase() === "error");
+      const allCancelled = pool.length > 0 && pool.every((s) => String(s.status || "").toLowerCase() === "cancelled");
       const groupBtn = document.createElement("button");
       groupBtn.type = "button";
       groupBtn.className = "thread-tab thread-tab-group" + (state.subagentSwitcherDoneExpanded ? " expanded" : "");
       groupBtn.dataset.threadGroup = "done";
       groupBtn.setAttribute("aria-expanded", state.subagentSwitcherDoneExpanded ? "true" : "false");
       const gDot = document.createElement("span");
-      gDot.className = "thread-tab-dot " + (hasError ? "error" : "done");
+      gDot.className = "thread-tab-dot " + (hasError ? "error" : (allCancelled ? "cancelled" : "done"));
       gDot.setAttribute("aria-hidden", "true");
       const gLbl = document.createElement("span");
       gLbl.className = "thread-tab-label";
+      const groupText = formatInactiveSubagentsLabel(pool);
       gLbl.textContent = state.subagentSwitcherDoneExpanded
-        ? `Done (${inactiveSubs.length}) ▴`
-        : `Done (${hiddenCount}) ▾`;
+        ? `${groupText} ▴`
+        : `${groupText} ▾`;
       groupBtn.append(gDot, gLbl);
       groupBtn.addEventListener("click", () => {
         state.subagentSwitcherDoneExpanded = !state.subagentSwitcherDoneExpanded;
@@ -4899,12 +4938,17 @@
     }
     state.lastRenderedSubagentsKey = subKey;
 
+    const activeRunningCount = subs.filter((s) => s.status === "running").length;
+    const waitingCount = subs.filter((s) => s.status === "waiting").length;
     const errorCount = subs.filter((s) => s.status === "error").length;
-    const doneCount = subs.length - runningCount - errorCount;
+    const cancelledCount = subs.filter((s) => s.status === "cancelled").length;
+    const doneCount = Math.max(0, subs.length - activeRunningCount - waitingCount - errorCount - cancelledCount);
 
     const parts = [];
-    if (runningCount > 0) parts.push(`${runningCount} running`);
+    if (activeRunningCount > 0) parts.push(`${activeRunningCount} running`);
+    if (waitingCount > 0) parts.push(`${waitingCount} waiting`);
     if (doneCount > 0) parts.push(`${doneCount} done`);
+    if (cancelledCount > 0) parts.push(`${cancelledCount} cancelled`);
     if (errorCount > 0) parts.push(`${errorCount} failed`);
     el.subagentsSummary.textContent = parts.join(" · ");
 
@@ -4976,7 +5020,7 @@
 
       const stLabel = document.createElement("span");
       stLabel.className = "subagent-status-label";
-      stLabel.textContent = sub.status || "done";
+      stLabel.textContent = subagentStatusLabelText(sub.status);
       right.appendChild(stLabel);
 
       const elapsedEl = document.createElement("span");
@@ -5134,12 +5178,11 @@
       doneLeft.className = "subagents-done-left";
       const doneDot = document.createElement("span");
       const groupErrors = inactiveSubs.filter((s) => String(s.status || "").toLowerCase() === "error").length;
-      doneDot.className = "thread-tab-dot " + (groupErrors > 0 ? "error" : "done");
+      const groupAllCancelled = inactiveSubs.length > 0 && inactiveSubs.every((s) => String(s.status || "").toLowerCase() === "cancelled");
+      doneDot.className = "thread-tab-dot " + (groupErrors > 0 ? "error" : (groupAllCancelled ? "cancelled" : "done"));
       doneDot.setAttribute("aria-hidden", "true");
       const doneLabel = document.createElement("span");
-      doneLabel.textContent = groupErrors > 0
-        ? `Done (${inactiveSubs.length} · ${groupErrors} failed)`
-        : `Done (${inactiveSubs.length})`;
+      doneLabel.textContent = formatInactiveSubagentsLabel(inactiveSubs);
       doneLeft.append(doneDot, doneLabel);
       const doneToggleLbl = document.createElement("span");
       doneToggleLbl.className = "subagents-done-toggle";
@@ -6504,7 +6547,7 @@
               stopLiveRun();
               state.messages = serverMsgs;
               const lastMsg = serverMsgs.length > 0 ? serverMsgs[serverMsgs.length - 1] : null;
-              if (serverTotal > preSendTotal + 1 || (lastMsg && (lastMsg.role === "assistant" || lastMsg.role === "error"))) {
+              if (serverTotal > preSendTotal + 1 || (serverTotal > preSendTotal && lastMsg && (lastMsg.role === "assistant" || lastMsg.role === "error"))) {
                 setStatus("");
               } else if (serverTotal > preSendTotal) {
                 setStatus("Turn interrupted on server before reply completed — resend or tap Refresh.", true);
@@ -6841,11 +6884,18 @@
     let serverConfirmed = false;
 
     let submittedDraft;
+    let pendingSubmission = null;
     if (!useOverride) {
       // Keep the draft safely persisted in localStorage until the server confirms receipt
       // (prevents message loss on 401 OIDC redirect or transient mobile disconnect).
       saveCurrentDraft(targetId, true);
       submittedDraft = state.drafts.get(targetId);
+      pendingSubmission = {
+        text: prevDraftText || "",
+        images: prevDraftImages || [],
+        draftRef: submittedDraft,
+      };
+      state.pendingSubmissions.set(targetId, pendingSubmission);
       el.promptInput.value = "";
       autoResizePrompt();
       state.pendingImages = [];
@@ -6974,8 +7024,15 @@
     let httpFailed = false;
     let wasDetached = false;
 
+    const clearPendingSubmission = () => {
+      if (pendingSubmission && state.pendingSubmissions.get(targetId) === pendingSubmission) {
+        state.pendingSubmissions.delete(targetId);
+      }
+    };
+
     const restoreUnsentDraft = () => {
-      if (useOverride || (state.drafts.has(targetId) && state.drafts.get(targetId) !== submittedDraft)) return;
+      clearPendingSubmission();
+      if (serverConfirmed || useOverride || (state.drafts.has(targetId) && state.drafts.get(targetId) !== submittedDraft)) return;
       if (prevDraftText || (prevDraftImages && prevDraftImages.length > 0)) {
         state.drafts.set(targetId, { text: prevDraftText || "", images: prevDraftImages || [] });
         persistStoredDrafts(state.drafts, true);
@@ -6991,6 +7048,10 @@
     const confirmServerReceipt = () => {
       if (serverConfirmed) return;
       serverConfirmed = true;
+      clearPendingSubmission();
+      if (state.activeSession && (state.activeSession.id === targetId || state.activeSession.id === recoveryTargetId)) {
+        state.activeSession.empty = false;
+      }
       if (!useOverride && state.drafts.get(targetId) === submittedDraft) {
         clearDraft(targetId);
       }
@@ -7026,6 +7087,7 @@
 
       if (!res.ok) {
         httpFailed = true;
+        clearPendingSubmission();
         const errData = await res.json().catch(() => ({}));
         refreshRejectedSelection(errData.error);
         if (isStillCurrent()) {
@@ -7096,6 +7158,7 @@
               }
             }
             if (state.activeSession) {
+              state.activeSession.empty = false;
               if (ev.external_id) state.activeSession.external_id = ev.external_id;
               if (ev.title) state.activeSession.title = ev.title;
               if (ev.model && !modelWrites.has(state.activeId)) {
@@ -7252,6 +7315,7 @@
     } catch (err) {
       if (streamDetached || myToken !== state.viewToken) {
         wasDetached = true;
+        clearPendingSubmission();
       } else if (err && err.message === "Authentication required") {
         httpFailed = true;
         if (isStillCurrent()) {
@@ -7287,6 +7351,7 @@
 
     if (needsRecovery && !httpFailed) {
       const outcome = await recoverActiveTurn(recoveryTargetId, preSendTotal, myToken, restoreUnsentDraft);
+      clearPendingSubmission();
       if (outcome !== "cancelled" && outcome !== "still_active" && outcome !== "switched" && myToken === state.viewToken) {
         stopLiveRun();
         setStreaming(false);
