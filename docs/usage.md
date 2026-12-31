@@ -1,5 +1,7 @@
 # Usage
 
+Contents: [Commands](#commands) · [Sidebar UI](#sidebar-ui) · [Surviving a reboot](#surviving-a-reboot)
+
 This page lists every command and the sidebar. Settings are in [settings.md](settings.md); status and activity in [status.md](status.md); agents in [agents.md](agents.md).
 
 ## Commands

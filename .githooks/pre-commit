@@ -46,3 +46,14 @@ if ! command -v gitleaks >/dev/null 2>&1; then
 else
   gitleaks protect --staged --source . --no-banner --redact
 fi
+
+doc_check=""
+for cand in "$(git rev-parse --show-toplevel)/../myskills/notetaker/scripts/doc_check.py" "$HOME/myskills/notetaker/scripts/doc_check.py"; do
+  if [[ -f "$cand" ]]; then
+    doc_check="$cand"
+    break
+  fi
+done
+if [[ -n "$doc_check" ]] && command -v python3 >/dev/null 2>&1; then
+  python3 -I "$doc_check" --root "$(git rev-parse --show-toplevel)"
+fi

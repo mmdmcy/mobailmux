@@ -9,7 +9,7 @@ A terminal is a plain shell. Mobailmux never types a command, starts a program o
 
 - `commands/bin/mbx`: The `mbx` command (Bash).
 - `commands/install.sh`: Installs `mbx` into `~/.local/bin`.
-- `web/`: Standalone zero-dependency Go web and PWA interface (`mbx-web`), see [web/README.md](web/README.md).
+- `web/`: Standalone zero-dependency Go web and PWA interface (`mbx-web`), see [web/README.md](web/README.md); embeds vendored `web/aiview` (file/media viewer) and `web/harness` (CLI model discovery & runner) synced from `aiview`.
 - `desktop/`: Optional standalone cross-platform desktop client (`mbx-app`, Wails v3), see [desktop/README.md](desktop/README.md).
 - `scripts/install-git-hooks.sh`, `.githooks/pre-commit`: The repository's pre-commit check.
 - `skills/mobailmux/SKILL.md`: The skill that teaches an agent to read the other terminals.
@@ -51,6 +51,7 @@ Nothing to build. Before a change:
 bash -n commands/bin/mbx
 python3 -m unittest discover -s tests -v
 shellcheck commands/bin/mbx commands/install.sh
+(cd web && node --check static/app.js && go vet ./... && go test -race ./...)
 ```
 
 
