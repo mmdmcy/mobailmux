@@ -104,6 +104,7 @@
         <div id="chat-subtitle-row" class="chat-subtitle-row" hidden>
           <span id="chat-badge" class="harness-pill" hidden></span>
           <span id="chat-terminal-badge" class="terminal-pill" hidden>In terminal</span>
+          <span id="chat-worktree-badge" class="worktree-pill" hidden></span>
           <select id="chat-model-select" class="subtitle-model-select" aria-label="Model" hidden></select>
           <button type="button" id="chat-model-label" class="subtitle-model-pill" aria-expanded="false" aria-controls="codex-controls" hidden></button>
           <p id="chat-subtitle" class="chat-subtitle"></p>
@@ -264,6 +265,20 @@
           >
           <div id="new-cwd-list" class="cwd-list" role="listbox" aria-label="Workspace folders"></div>
         </div>
+      </div>
+
+      <div id="new-worktree-field" class="field" hidden>
+        <label id="new-worktree-row" class="setting-row worktree-toggle-row" for="new-worktree-toggle">
+          <span class="setting-copy">
+            <span class="setting-label">Isolated git worktree</span>
+            <span id="new-worktree-desc" class="setting-desc">Run on a separate git branch and folder so parallel chats do not collide.</span>
+          </span>
+          <input id="new-worktree-toggle" class="setting-toggle" type="checkbox">
+        </label>
+        <label id="new-worktree-branch-wrap" class="field worktree-branch-field" for="new-worktree-branch" hidden>
+          <span class="field-label">Branch name (optional)</span>
+          <input id="new-worktree-branch" class="input" type="text" maxlength="64" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="Auto (wt/…)">
+        </label>
       </div>
 
       <details id="new-options">

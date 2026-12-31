@@ -78,6 +78,9 @@ type Session struct {
 	Harness          string        `json:"harness"` // "agy", "codex", or "grok"
 	ExternalID       string        `json:"external_id,omitempty"`
 	Cwd              string        `json:"cwd"`
+	RepoRoot         string        `json:"repo_root,omitempty"`
+	WorktreeBranch   string        `json:"worktree_branch,omitempty"`
+	WorktreeRemoved  bool          `json:"worktree_removed,omitempty"`
 	Model            string        `json:"model,omitempty"`
 	ModelLabel       string        `json:"model_label,omitempty"`
 	Effort           string        `json:"effort,omitempty"`
@@ -259,6 +262,14 @@ func (s *SessionStore) roots() []string {
 	return out
 }
 
+func (s *SessionStore) worktreeFallbackRoot() string {
+	parent := filepath.Dir(s.dataDir)
+	if resolved, err := filepath.EvalSymlinks(parent); err == nil {
+		parent = resolved
+	}
+	return filepath.Join(parent, "mbx-web-worktrees")
+}
+
 func (s *SessionStore) validateCwd(raw string) (string, error) {
 	if len(s.allowedRoot) == 0 {
 		return "", errors.New("no allowed workspace roots configured")
@@ -277,6 +288,11 @@ func (s *SessionStore) validateCwd(raw string) (string, error) {
 	}
 	for _, root := range s.allowedRoot {
 		if pathWithin(resolved, root) {
+			return resolved, nil
+		}
+	}
+	if fb := s.worktreeFallbackRoot(); fb != "" {
+		if fbResolved, ferr := filepath.EvalSymlinks(fb); ferr == nil && pathWithin(resolved, fbResolved) {
 			return resolved, nil
 		}
 	}
@@ -300,6 +316,7 @@ type WorkspaceItem struct {
 	Path   string `json:"path"`
 	Group  string `json:"group"`
 	IsRoot bool   `json:"is_root,omitempty"`
+	IsGit  bool   `json:"is_git,omitempty"`
 }
 
 // WorkspaceGroup clusters selectable workspaces under one configured root.
@@ -395,6 +412,7 @@ func (s *SessionStore) discoverWorkspaces() ([]string, []WorkspaceGroup) {
 					Name:  e.Name(),
 					Path:  resolved,
 					Group: label,
+					IsGit: isGitDir(resolved),
 				})
 			}
 		}
@@ -416,6 +434,7 @@ func (s *SessionStore) discoverWorkspaces() ([]string, []WorkspaceGroup) {
 				Path:   root,
 				Group:  label,
 				IsRoot: true,
+				IsGit:  isGitDir(root),
 			})
 		}
 
@@ -520,6 +539,10 @@ func canonicalExternalID(harness, id string) string {
 }
 
 func (s *SessionStore) create(harness, cwd, model, effort, title, externalID string) (*Session, error) {
+	return s.createWithWorktree(harness, cwd, model, effort, title, externalID, "", "")
+}
+
+func (s *SessionStore) createWithWorktree(harness, cwd, model, effort, title, externalID, repoRoot, worktreeBranch string) (*Session, error) {
 	externalID = canonicalExternalID(harness, externalID)
 	// A mutable thread name could otherwise bypass the UUID's run queue.
 	if harness == "codex" && externalID != "" && !codexUUID.MatchString(externalID) {
@@ -538,16 +561,18 @@ func (s *SessionStore) create(harness, cwd, model, effort, title, externalID str
 		title = "New conversation"
 	}
 	sess := &Session{
-		ID:         newID(),
-		Harness:    harness,
-		ExternalID: externalID,
-		Cwd:        validCwd,
-		Model:      validModel,
-		Effort:     validEffort,
-		Title:      truncateText(strings.TrimSpace(title), 80),
-		Source:     "managed",
-		CreatedAt:  now,
-		UpdatedAt:  now,
+		ID:             newID(),
+		Harness:        harness,
+		ExternalID:     externalID,
+		Cwd:            validCwd,
+		RepoRoot:       strings.TrimSpace(repoRoot),
+		WorktreeBranch: strings.TrimSpace(worktreeBranch),
+		Model:          validModel,
+		Effort:         validEffort,
+		Title:          truncateText(strings.TrimSpace(title), 80),
+		Source:         "managed",
+		CreatedAt:      now,
+		UpdatedAt:      now,
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

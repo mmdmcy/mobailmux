@@ -14,6 +14,11 @@ func (s *server) allowedFileRoots() []string {
 	var raw []string
 	if s.sessions != nil {
 		raw = append(raw, s.sessions.roots()...)
+		if fb := s.sessions.worktreeFallbackRoot(); fb != "" {
+			if st, err := os.Stat(fb); err == nil && st.IsDir() {
+				raw = append(raw, fb)
+			}
+		}
 	}
 	raw = append(raw, s.fileRoots...)
 	// Automatically allow Antigravity artifact/scratch output directory for agy sessions.

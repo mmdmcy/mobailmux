@@ -554,6 +554,7 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("GET /api/sessions", s.auth.require(s.handleListSessions))
 	mux.HandleFunc("POST /api/sessions", s.auth.require(s.handleCreateSession))
 	mux.HandleFunc("GET /api/sessions/{id}", s.auth.require(s.handleGetSession))
+	mux.HandleFunc("GET /api/sessions/{id}/worktree", s.auth.require(s.handleGetSessionWorktree))
 	mux.HandleFunc("GET /api/sessions/{id}/subagents/{subid}", s.auth.require(s.handleGetSessionSubagent))
 	mux.HandleFunc("PATCH /api/sessions/{id}", s.auth.require(s.handleUpdateSession))
 	mux.HandleFunc("DELETE /api/sessions/{id}", s.auth.require(s.handleDeleteSession))
@@ -871,6 +872,7 @@ func (s *server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		sess.Active = sess.Activity != nil
 		sess.QueuedCount = s.runs.queueCount(sess.ID)
 		sess.Empty = !sess.Active && sess.QueuedCount == 0 && s.sessions.isEmpty(sess)
+		markWorktreeRemoved(sess)
 		s.markSessionPresence(sess, pres)
 		s.enrichManagedAgyTitle(sess, svcTitles)
 		if sess.Harness == "agy" {
@@ -964,20 +966,27 @@ func (s *server) populateModelLabel(sess *Session) {
 
 func (s *server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Harness    string `json:"harness"`
-		Cwd        string `json:"cwd"`
-		Model      string `json:"model"`
-		Effort     string `json:"effort"`
-		Title      string `json:"title"`
-		ExternalID string `json:"external_id"`
+		Harness        string `json:"harness"`
+		Cwd            string `json:"cwd"`
+		Model          string `json:"model"`
+		Effort         string `json:"effort"`
+		Title          string `json:"title"`
+		ExternalID     string `json:"external_id"`
+		Worktree       bool   `json:"worktree"`
+		WorktreeBranch string `json:"worktree_branch"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
 		return
 	}
 	if req.ExternalID != "" {
+		if req.Worktree {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "cannot create a worktree when resuming an existing conversation"})
+			return
+		}
 		if existing, ok := s.sessions.findByExternalID(req.Harness, req.ExternalID); ok {
 			existing.Active = s.runs.isActive(existing.ID)
+			markWorktreeRemoved(existing)
 			s.populateModelLabel(existing)
 			writeJSON(w, http.StatusOK, existing)
 			return
@@ -988,14 +997,59 @@ func (s *server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	sess, err := s.sessions.create(req.Harness, req.Cwd, model, effort, req.Title, req.ExternalID)
+	cwd := req.Cwd
+	var repoRoot, worktreeBranch string
+	if req.Worktree {
+		validBase, err := s.sessions.validateCwd(req.Cwd)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		resolvedRepo, err := resolveGitRepoRoot(r.Context(), validBase)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		validRepo, err := s.sessions.validateCwd(resolvedRepo)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "repository root is outside allowed roots"})
+			return
+		}
+		wtPath, branch, err := createManagedWorktree(r.Context(), validRepo, req.WorktreeBranch, req.Title, s.sessions.roots(), s.sessions.worktreeFallbackRoot())
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		cwd = wtPath
+		repoRoot = validRepo
+		worktreeBranch = branch
+	}
+	sess, err := s.sessions.createWithWorktree(req.Harness, cwd, model, effort, req.Title, req.ExternalID, repoRoot, worktreeBranch)
 	if err != nil {
+		if req.Worktree {
+			rollbackManagedWorktree(r.Context(), repoRoot, cwd, worktreeBranch)
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	sess.Empty = s.sessions.isEmpty(sess)
 	s.populateModelLabel(sess)
 	writeJSON(w, http.StatusCreated, sess)
+}
+
+func (s *server) handleGetSessionWorktree(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	sess, ok := s.sessions.get(id)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
+		return
+	}
+	if sess.RepoRoot == "" || sess.WorktreeBranch == "" {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "session does not use a managed worktree"})
+		return
+	}
+	st := inspectWorktree(r.Context(), sess, s.sessions.roots(), s.sessions.worktreeFallbackRoot())
+	writeJSON(w, http.StatusOK, st)
 }
 
 func (s *server) handleUpdateSession(w http.ResponseWriter, r *http.Request) {
@@ -1291,6 +1345,7 @@ func (s *server) serveManagedSession(w http.ResponseWriter, r *http.Request, ses
 	queued := s.runs.listQueue(sess.ID)
 	sess.QueuedCount = len(queued)
 	sess.Empty = !sess.Active && sess.QueuedCount == 0 && s.sessions.isEmpty(sess)
+	markWorktreeRemoved(sess)
 	sess.QueuePaused = s.runs.queuePaused(sess.ID)
 	pres := s.sessionPresence(r.Context(), sess)
 	s.markSessionPresence(sess, pres)
@@ -1476,6 +1531,22 @@ func (s *server) handleGetSessionSubagent(w http.ResponseWriter, r *http.Request
 func (s *server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	emptyOnly := r.URL.Query().Get("empty_only") == "1" || r.URL.Query().Get("empty_only") == "true"
+	existing, _ := s.sessions.get(id)
+	writeDeleteResult := func(sess *Session) {
+		resp := map[string]any{"ok": true}
+		if sess != nil && sess.RepoRoot != "" && sess.WorktreeBranch != "" {
+			removed, keptReason := cleanupManagedWorktreeIfSafe(r.Context(), sess, s.sessions.roots(), s.sessions.worktreeFallbackRoot())
+			if removed {
+				resp["worktree_removed"] = true
+			} else if keptReason != "" {
+				resp["worktree_kept"] = true
+				resp["worktree_reason"] = keptReason
+				resp["worktree_path"] = sess.Cwd
+				resp["worktree_branch"] = sess.WorktreeBranch
+			}
+		}
+		writeJSON(w, http.StatusOK, resp)
+	}
 	if emptyOnly {
 		if !s.runs.tryBeginEmptyDelete(id) {
 			writeJSON(w, http.StatusConflict, map[string]string{"error": "Conversation is active or has queued messages. Refreshing list."})
@@ -1494,7 +1565,7 @@ func (s *server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to delete session"})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		writeDeleteResult(existing)
 		return
 	}
 	s.runs.beginDelete(id)
@@ -1519,7 +1590,7 @@ func (s *server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.runs.clearQueue(id)
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	writeDeleteResult(existing)
 }
 
 func (s *server) handleCancel(w http.ResponseWriter, r *http.Request) {
@@ -1610,6 +1681,11 @@ func (s *server) prepareTurn(r *http.Request, sessionID, rawText string, imageID
 	}
 	validCwd, err := s.sessions.validateCwd(sess.Cwd)
 	if err != nil {
+		if sess.RepoRoot != "" {
+			if _, serr := os.Stat(sess.Cwd); errors.Is(serr, os.ErrNotExist) {
+				return nil, http.StatusGone, "This session's worktree was removed. Start a new chat in " + filepath.Base(sess.RepoRoot) + "."
+			}
+		}
 		return nil, http.StatusForbidden, "session workspace is outside allowed roots"
 	}
 	sessCopy := *sess
@@ -1900,10 +1976,16 @@ func (s *server) startQueuedTurn(runCtx context.Context, cancelRun context.Cance
 	}
 	validCwd, err := s.sessions.validateCwd(sess.Cwd)
 	if err != nil {
-		_ = s.sessions.appendMessage(sess.ID, Message{Role: "error", Text: "Session workspace is outside allowed roots."})
+		msg := "Session workspace is outside allowed roots."
+		if sess.RepoRoot != "" {
+			if _, serr := os.Stat(sess.Cwd); errors.Is(serr, os.ErrNotExist) {
+				msg = "This session's worktree was removed. Start a new chat in " + filepath.Base(sess.RepoRoot) + "."
+			}
+		}
+		_ = s.sessions.appendMessage(sess.ID, Message{Role: "error", Text: msg})
 		cancelRun()
 		s.runs.requeueFrontPaused(sessionID, run, item)
-		return errors.New("Session workspace is outside allowed roots.")
+		return errors.New(msg)
 	}
 	sessCopy := *sess
 	sessCopy.Cwd = validCwd
@@ -2186,9 +2268,17 @@ func (s *server) handleDrainQueue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, err := s.sessions.validateCwd(sess.Cwd); err != nil {
-		writeJSON(w, http.StatusForbidden, map[string]any{
+		status := http.StatusForbidden
+		msg := "Session workspace is outside allowed roots."
+		if sess.RepoRoot != "" {
+			if _, serr := os.Stat(sess.Cwd); errors.Is(serr, os.ErrNotExist) {
+				status = http.StatusGone
+				msg = "This session's worktree was removed. Start a new chat in " + filepath.Base(sess.RepoRoot) + "."
+			}
+		}
+		writeJSON(w, status, map[string]any{
 			"started":         false,
-			"error":           "Session workspace is outside allowed roots.",
+			"error":           msg,
 			"queued_messages": s.runs.listQueue(id),
 		})
 		return

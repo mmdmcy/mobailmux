@@ -329,6 +329,7 @@
     cwdFilter: "",
     cwdActiveIdx: -1,
     cwdVisibleItems: [],
+    newWorktreeEdited: false,
   };
 
   const voice = {
@@ -382,6 +383,7 @@
     chatSubtitle: document.getElementById("chat-subtitle"),
     btnSubtitleSubagents: document.getElementById("btn-subtitle-subagents"),
     chatTerminalBadge: document.getElementById("chat-terminal-badge"),
+    chatWorktreeBadge: document.getElementById("chat-worktree-badge"),
     chatBadge: document.getElementById("chat-badge"),
     chatModelSelect: document.getElementById("chat-model-select"),
     chatModelLabel: document.getElementById("chat-model-label"),
@@ -448,6 +450,12 @@
     newCwdSelectedName: document.getElementById("new-cwd-selected-name"),
     newCwdSelectedPath: document.getElementById("new-cwd-selected-path"),
     newCwdList: document.getElementById("new-cwd-list"),
+    newWorktreeField: document.getElementById("new-worktree-field"),
+    newWorktreeRow: document.getElementById("new-worktree-row"),
+    newWorktreeToggle: document.getElementById("new-worktree-toggle"),
+    newWorktreeDesc: document.getElementById("new-worktree-desc"),
+    newWorktreeBranchWrap: document.getElementById("new-worktree-branch-wrap"),
+    newWorktreeBranch: document.getElementById("new-worktree-branch"),
     newModelWarning: document.getElementById("new-model-warning"),
     newModelSelect: document.getElementById("new-model-select"),
     newOptionsSummary: document.querySelector("#new-options > summary"),
@@ -1578,9 +1586,57 @@
     return ts > 0 && (nowMs - ts) <= RECENT_SESSION_WINDOW_MS;
   }
 
+  function sessionProjectPath(s) {
+    return (s && (s.repo_root || s.cwd)) || "";
+  }
+
   function sessionGroupName(s) {
-    const base = s && s.cwd ? basename(s.cwd) : "";
+    const projectPath = sessionProjectPath(s);
+    const base = projectPath ? basename(projectPath) : "";
     return base || "General";
+  }
+
+  function buildWorktreeIconSvg() {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 16 16");
+    svg.setAttribute("width", "11");
+    svg.setAttribute("height", "11");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.6");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    const c1 = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+    c1.setAttribute("cx", "4.5");
+    c1.setAttribute("cy", "3.5");
+    c1.setAttribute("r", "1.8");
+    const c2 = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+    c2.setAttribute("cx", "4.5");
+    c2.setAttribute("cy", "12.5");
+    c2.setAttribute("r", "1.8");
+    const c3 = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+    c3.setAttribute("cx", "11.5");
+    c3.setAttribute("cy", "5.5");
+    c3.setAttribute("r", "1.8");
+    const p1 = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    p1.setAttribute("d", "M4.5 5.3v5.4M11.5 7.3c0 2.6-2 3.2-7 3.2");
+    svg.append(c1, c2, c3, p1);
+    return svg;
+  }
+
+  function buildWorktreePill(branch, removed, wtPath) {
+    const pill = document.createElement("span");
+    pill.className = "worktree-pill" + (removed ? " is-removed" : "");
+    pill.appendChild(buildWorktreeIconSvg());
+    const text = document.createElement("span");
+    text.className = "worktree-pill-text";
+    text.textContent = branch;
+    pill.appendChild(text);
+    pill.title = removed
+      ? `Worktree removed (${branch}): ${wtPath || ""}`.trim()
+      : `Git worktree (${branch}): ${wtPath || ""}`.trim();
+    return pill;
   }
 
   function buildFolderIcon() {
@@ -2864,7 +2920,7 @@
     for (let i = 0; i < list.length; i++) {
       const s = list[i];
       parts.push(
-        `${s.id}|${s.title || ""}|${s.updated_at || ""}|${s.active_at || (s.activity && s.activity.started_at) || ""}|${s.harness || ""}|${s.cwd || ""}|` +
+        `${s.id}|${s.title || ""}|${s.updated_at || ""}|${s.active_at || (s.activity && s.activity.started_at) || ""}|${s.harness || ""}|${s.cwd || ""}|${s.repo_root || ""}|${s.worktree_branch || ""}|${s.worktree_removed ? 1 : 0}|` +
         `${s.active ? 1 : 0}|${s.archived ? 1 : 0}|${s.empty ? 1 : 0}|${s.open_in_terminal ? 1 : 0}|${s.running_subagents || 0}|${s.queued_count || 0}`
       );
     }
@@ -2930,9 +2986,9 @@
     try {
       const url = `/api/sessions/${encodeURIComponent(id)}${enforceEmpty ? "?empty_only=1" : ""}`;
       const res = await apiFetch(url, { method: "DELETE" });
+      const delData = await res.json().catch(() => ({}));
       if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        setStatus(data.error || "Could not delete session.", true);
+        setStatus(delData.error || "Could not delete session.", true);
         if (res.status === 409 && !skipReload) {
           await loadSessions(true);
         }
@@ -2957,6 +3013,12 @@
         renderMessages();
       }
       if (!skipReload) {
+        if (delData.worktree_kept) {
+          const reason = delData.worktree_reason ? ` (${delData.worktree_reason})` : "";
+          setStatus(`Chat deleted — worktree kept${reason}: ${delData.worktree_path || sess.cwd}`, false);
+        } else if (delData.worktree_removed) {
+          setStatus("Chat and isolated worktree removed.", false);
+        }
         await loadSessions(true);
       }
       return true;
@@ -3096,8 +3158,11 @@
         const fChip = document.createElement("span");
         fChip.className = "session-folder-chip";
         fChip.textContent = sessionGroupName(s);
-        fChip.title = s.cwd || sessionGroupName(s);
+        fChip.title = sessionProjectPath(s) || sessionGroupName(s);
         metaLeft.appendChild(fChip);
+      }
+      if (s.worktree_branch) {
+        metaLeft.appendChild(buildWorktreePill(s.worktree_branch, Boolean(s.worktree_removed), s.cwd));
       }
       if (s.open_in_terminal) {
         const termBadge = document.createElement("span");
@@ -3465,11 +3530,11 @@
     for (const s of state.sessions) {
       const name = sessionGroupName(s);
       if (!names.has(name)) names.set(name, new Set());
-      names.get(name).add(s.cwd);
+      names.get(name).add(sessionProjectPath(s));
     }
     for (const s of list) {
       const name = sessionGroupName(s);
-      const key = s.cwd || name;
+      const key = sessionProjectPath(s) || name;
       if (!byGroup.has(key)) {
         byGroup.set(key, { key, name, activeCount: 0, items: [] });
       }
@@ -3546,12 +3611,13 @@
       rightWrap.appendChild(countEl);
 
       const latest = group.items.reduce((a, b) => sessionTimestamp(a) >= sessionTimestamp(b) ? a : b);
-      if (latest.cwd) {
+      const targetCwd = sessionProjectPath(latest);
+      if (targetCwd) {
         const add = document.createElement("button");
         add.type = "button";
         add.className = "folder-new";
         add.textContent = "+";
-        add.title = "New chat in " + latest.cwd;
+        add.title = "New chat in " + targetCwd;
         add.setAttribute("aria-label", add.title);
         add.addEventListener("click", event => {
           event.preventDefault();
@@ -3560,7 +3626,7 @@
           const selection = preferredHarness === latest.harness ? turnSelection(latest) : {};
           openDrawer(false);
           openNewDialog({
-            cwd: latest.cwd,
+            cwd: targetCwd,
             harness: preferredHarness,
             ...selection,
           });
@@ -3993,6 +4059,7 @@
       el.chatSubtitle.textContent = "";
       if (el.chatSubtitleRow) el.chatSubtitleRow.hidden = true;
       el.chatTerminalBadge.hidden = true;
+      if (el.chatWorktreeBadge) el.chatWorktreeBadge.hidden = true;
       el.chatBadge.hidden = true;
       if (el.btnArchiveSession) el.btnArchiveSession.hidden = true;
       el.btnDeleteSession.hidden = true;
@@ -4005,12 +4072,31 @@
     }
     el.chatTitle.textContent = s.title || "Untitled session";
     const subParts = [];
-    if (s.cwd) subParts.push(basename(s.cwd));
+    const projPath = sessionProjectPath(s);
+    if (projPath) subParts.push(basename(projPath));
     if (s.source === "agy-db") subParts.push("imported");
     if (s.archived) subParts.push("archived");
     el.chatSubtitle.textContent = subParts.join("  ");
+    el.chatSubtitle.title = s.cwd || projPath || "";
     if (el.chatSubtitleRow) el.chatSubtitleRow.hidden = false;
     el.chatTerminalBadge.hidden = !Boolean(s.open_in_terminal);
+    if (el.chatWorktreeBadge) {
+      if (s.worktree_branch) {
+        el.chatWorktreeBadge.textContent = "";
+        el.chatWorktreeBadge.className = "worktree-pill" + (s.worktree_removed ? " is-removed" : "");
+        el.chatWorktreeBadge.appendChild(buildWorktreeIconSvg());
+        const wtText = document.createElement("span");
+        wtText.className = "worktree-pill-text";
+        wtText.textContent = s.worktree_branch;
+        el.chatWorktreeBadge.appendChild(wtText);
+        el.chatWorktreeBadge.title = s.worktree_removed
+          ? `Worktree removed (${s.worktree_branch}): ${s.cwd || ""}`.trim()
+          : `Git worktree (${s.worktree_branch}): ${s.cwd || ""}`.trim();
+        el.chatWorktreeBadge.hidden = false;
+      } else {
+        el.chatWorktreeBadge.hidden = true;
+      }
+    }
     el.chatBadge.textContent = s.harness;
     el.chatBadge.className = "harness-pill " + s.harness;
     el.chatBadge.hidden = false;
@@ -4695,8 +4781,12 @@
       const h2 = document.createElement("h2");
       h2.textContent = state.activeSession.title || "Ready";
       const p = document.createElement("p");
-      const folderLabel = state.activeSession.cwd ? basename(state.activeSession.cwd) : "workspace";
-      p.textContent = `Connected to ${state.activeSession.harness} in ${folderLabel}. Send a message below to begin.`;
+      const projPath = sessionProjectPath(state.activeSession);
+      const folderLabel = projPath ? basename(projPath) : "workspace";
+      const wtLabel = state.activeSession.worktree_branch
+        ? ` (worktree ${state.activeSession.worktree_branch})`
+        : "";
+      p.textContent = `Connected to ${state.activeSession.harness} in ${folderLabel}${wtLabel}. Send a message below to begin.`;
       if (state.activeSession.cwd) p.title = state.activeSession.cwd;
       empty.append(h2, p);
       el.messages.appendChild(empty);
@@ -6819,14 +6909,27 @@
     }
   }
 
+  function isGitWorkspacePath(path, index) {
+    const p = normalizePath(path);
+    if (!p) return false;
+    const item = index ? index.get(p) : buildWorkspaceIndex(getWorkspaceGroups()).get(p);
+    if (item && item.is_git) return true;
+    return (state.sessions || []).some((s) => normalizePath(s.repo_root) === p);
+  }
+
   function createNewChatInSameFolder(btn) {
     const cur = state.activeSession;
-    const cwd = cur?.cwd || state.meta.roots?.[0];
+    const avoidConflict = btn === el.btnNewSameFolder;
+    const cwd = (avoidConflict ? sessionProjectPath(cur) : cur?.cwd) || state.meta.roots?.[0];
     if (!cwd) return openNewDialog();
     const harness = cur?.harness || state.selectedHarness;
-    createChat({
+    const payload = {
       harness, cwd, ...turnSelection(cur), title: "",
-    }, btn, false);
+    };
+    if (avoidConflict && isGitWorkspacePath(cwd)) {
+      payload.worktree = true;
+    }
+    createChat(payload, btn, false);
   }
 
   // --- New session dialog ---
@@ -6899,6 +7002,7 @@
             path: normalizePath(it.path),
             group: it.group || g.label || basename(g.root),
             is_root: Boolean(it.is_root),
+            is_git: Boolean(it.is_git),
           })),
         }))
         .filter((g) => g.items.length > 0);
@@ -6949,7 +7053,7 @@
     const recent = [];
     for (const s of sorted) {
       if (recent.length >= 5) break;
-      const p = normalizePath(s && s.cwd);
+      const p = normalizePath(sessionProjectPath(s));
       if (!p || seen.has(p)) continue;
       const known = index.get(p);
       if (!known && !isWithinAnyRoot(p, roots)) continue;
@@ -7011,10 +7115,48 @@
     }
   }
 
+  function updateWorktreeControls(index) {
+    if (!el.newWorktreeField || !el.newWorktreeToggle) return;
+    const p = normalizePath(state.selectedCwd);
+    const isGit = isGitWorkspacePath(p, index);
+    if (!p || !isGit) {
+      el.newWorktreeField.hidden = true;
+      el.newWorktreeToggle.checked = false;
+      if (el.newWorktreeBranchWrap) el.newWorktreeBranchWrap.hidden = true;
+      return;
+    }
+    const activeInRepo = (state.sessions || []).filter(
+      (s) => isSessionRunning(s) && normalizePath(sessionProjectPath(s)) === p
+    ).length;
+    el.newWorktreeField.hidden = false;
+    if (!state.newWorktreeEdited) {
+      el.newWorktreeToggle.checked = activeInRepo > 0;
+    }
+    if (el.newWorktreeRow) {
+      el.newWorktreeRow.classList.toggle("is-recommended", activeInRepo > 0);
+    }
+    if (el.newWorktreeDesc) {
+      if (activeInRepo > 0) {
+        const label = basename(p) || p;
+        el.newWorktreeDesc.textContent = `${activeInRepo === 1 ? "1 active session" : `${activeInRepo} active sessions`} in ${label} — isolated worktree selected to avoid conflicts.`;
+      } else {
+        el.newWorktreeDesc.textContent = "Run on a separate git branch and folder so parallel chats do not collide.";
+      }
+    }
+    if (el.newWorktreeBranchWrap) {
+      el.newWorktreeBranchWrap.hidden = !el.newWorktreeToggle.checked;
+    }
+  }
+
   function selectCwd(path, index) {
-    state.selectedCwd = normalizePath(path);
+    const nextPath = normalizePath(path);
+    if (nextPath !== state.selectedCwd) {
+      state.newWorktreeEdited = false;
+    }
+    state.selectedCwd = nextPath;
     el.newError.hidden = true;
     renderSelectedCwd(index);
+    updateWorktreeControls(index);
     const buttons = el.newCwdList.querySelectorAll(".cwd-option");
     buttons.forEach((btn) => {
       const isSel = btn.dataset.path === state.selectedCwd;
@@ -7035,6 +7177,7 @@
     const hasQuery = tokens.length > 0;
 
     renderSelectedCwd(index);
+    updateWorktreeControls(index);
     el.newCwdList.textContent = "";
     state.cwdVisibleItems = [];
 
@@ -7163,6 +7306,10 @@
 
     el.newError.hidden = true;
     el.newTitleInput.value = "";
+    state.newWorktreeEdited = false;
+    if (el.newWorktreeToggle) el.newWorktreeToggle.checked = false;
+    if (el.newWorktreeBranch) el.newWorktreeBranch.value = "";
+    if (el.newWorktreeBranchWrap) el.newWorktreeBranchWrap.hidden = true;
     document.getElementById("new-options").open = false;
     el.newForm.scrollTop = 0;
     state.cwdFilter = "";
@@ -9686,6 +9833,15 @@
     }
   });
 
+  if (el.newWorktreeToggle) {
+    el.newWorktreeToggle.addEventListener("change", () => {
+      state.newWorktreeEdited = true;
+      if (el.newWorktreeBranchWrap) {
+        el.newWorktreeBranchWrap.hidden = !el.newWorktreeToggle.checked;
+      }
+    });
+  }
+
   el.newDialog.addEventListener("cancel", cancelCreate);
   el.newForm.addEventListener("submit", (e) => {
     e.preventDefault();
@@ -9698,13 +9854,20 @@
       el.newCwdSearch.focus();
       return;
     }
-    createChat({
+    const useWorktree = Boolean(el.newWorktreeField && !el.newWorktreeField.hidden && el.newWorktreeToggle && el.newWorktreeToggle.checked);
+    const payload = {
       harness: state.selectedHarness,
       cwd,
       model: el.newModelSelect.value || "",
       effort: state.selectedEffort,
       title: el.newTitleInput.value.trim(),
-    }, el.newForm.querySelector('button[type="submit"]'), true);
+    };
+    if (useWorktree) {
+      payload.worktree = true;
+      const customBranch = el.newWorktreeBranch ? el.newWorktreeBranch.value.trim() : "";
+      if (customBranch) payload.worktree_branch = customBranch;
+    }
+    createChat(payload, el.newForm.querySelector('button[type="submit"]'), true);
   });
 
   // Prevent iOS Safari / touch blur of #prompt-input when tapping composer controls,
