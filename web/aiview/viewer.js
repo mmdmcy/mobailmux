@@ -2,7 +2,7 @@
 // Works as an ES module (import { ... } from '/kit/viewer.js') and also exposes
 // globalThis.AIView for classic deferred scripts.
 
-export const FILE_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".svg"]);
+export const FILE_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif"]);
 export const FILE_VIDEO_EXTS = new Set([".mp4", ".m4v", ".webm", ".mov"]);
 export const FILE_AUDIO_EXTS = new Set([".mp3", ".wav", ".m4a", ".ogg"]);
 export const FILE_HTML_EXTS = new Set([".html", ".htm"]);

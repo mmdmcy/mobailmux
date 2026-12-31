@@ -28,6 +28,7 @@ func TestServiceSecurityRangeSandboxAndPreview(t *testing.T) {
 	mp4Bytes := []byte("0000ftypisom00001234567890abcdef")
 	vidPath := filepath.Join(root, "renders", "reel.mp4")
 	htmlPath := filepath.Join(root, "proto.html")
+	svgPath := filepath.Join(root, "bad.svg")
 	mdPath := filepath.Join(root, "REPORT.md")
 	envPath := filepath.Join(root, ".env")
 	keyPath := filepath.Join(root, ".ssh", "id_ed25519")
@@ -39,6 +40,7 @@ func TestServiceSecurityRangeSandboxAndPreview(t *testing.T) {
 		imgPath:     pngBytes,
 		vidPath:     mp4Bytes,
 		htmlPath:    []byte("<!doctype html><h1>Demo</h1>"),
+		svgPath:     []byte("<svg onload=alert(1)></svg>"),
 		mdPath:      []byte("# Audit\n\nSee [proto](proto.html)"),
 		envPath:     []byte("SECRET=1"),
 		keyPath:     []byte("KEY"),
@@ -77,7 +79,14 @@ func TestServiceSecurityRangeSandboxAndPreview(t *testing.T) {
 		t.Fatalf("video range = %d body=%q ct=%q", rec.Code, rec.Body.String(), rec.Header().Get("Content-Type"))
 	}
 
-	// 3. HTML sandbox: opaque null-origin CSP without allow-same-origin.
+	// 3. SVG raw forces attachment download (never inline XSS vector);
+	// HTML sandbox sets opaque null-origin CSP without allow-same-origin.
+	rec = httptest.NewRecorder()
+	svc.HandleRaw(rec, httptest.NewRequest(http.MethodGet, "/api/files/raw?path="+url.QueryEscape(svgPath), nil))
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "application/octet-stream" || !strings.HasPrefix(rec.Header().Get("Content-Disposition"), "attachment;") {
+		t.Fatalf("svg raw must force attachment download: code=%d ct=%q cd=%q", rec.Code, rec.Header().Get("Content-Type"), rec.Header().Get("Content-Disposition"))
+	}
+
 	rec = httptest.NewRecorder()
 	svc.HandleSandbox(rec, httptest.NewRequest(http.MethodGet, "/api/files/sandbox?path="+url.QueryEscape(htmlPath), nil))
 	csp := rec.Header().Get("Content-Security-Policy")

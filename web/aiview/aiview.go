@@ -40,7 +40,6 @@ var inlineSafeMIMEs = map[string]string{
 	".webp": "image/webp",
 	".gif":  "image/gif",
 	".avif": "image/avif",
-	".svg":  "image/svg+xml",
 	".mp4":  "video/mp4",
 	".m4v":  "video/mp4",
 	".webm": "video/webm",
@@ -141,7 +140,7 @@ func NormalizeRoots(raw []string) []string {
 
 func IsImageExt(ext string) bool {
 	switch strings.ToLower(ext) {
-	case ".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".svg":
+	case ".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif":
 		return true
 	}
 	return false
