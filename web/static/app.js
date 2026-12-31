@@ -450,6 +450,7 @@
     newCwdList: document.getElementById("new-cwd-list"),
     newModelWarning: document.getElementById("new-model-warning"),
     newModelSelect: document.getElementById("new-model-select"),
+    newOptionsSummary: document.querySelector("#new-options > summary"),
     newEffortField: document.getElementById("new-effort-field"),
     effortOptions: document.getElementById("effort-options"),
     newTitleInput: document.getElementById("new-title-input"),
@@ -3667,7 +3668,7 @@
 
   function formatModelLabel(harness, rawModel, fallbackLabel = "") {
     const raw = String(rawModel || "").trim();
-    if (!raw) return fallbackLabel || "Default";
+    if (!raw) return fallbackLabel || harnessDefaultLabel(harness);
     const h = getHarnessMeta(harness);
     const models = (h && Array.isArray(h.models)) ? h.models : [];
     const lower = raw.toLowerCase();
@@ -3698,6 +3699,13 @@
   }
 
   function harnessDefaultLabel(harnessId) {
+    const h = getHarnessMeta(harnessId);
+    const emptyOpt = (h?.models || []).find(m => m && String(m.id || "").trim() === "" && String(m.label || "").trim());
+    if (emptyOpt) return String(emptyOpt.label).trim();
+    if (h?.default_model) {
+      const resolved = formatModelLabel(harnessId, h.default_model);
+      if (resolved) return `Default (${resolved})`;
+    }
     if (harnessId === "codex") return "Codex CLI default";
     if (harnessId === "grok") return "Grok CLI default";
     return "Default";
@@ -3706,8 +3714,11 @@
   // Keep the subtitle, picker and sent arguments in agreement when a saved
   // effort disappears. Preserve explicit settings if discovery is offline.
   function turnSelection(session) {
-    if (!harnessSupportsEffort(session?.harness)) return session?.model ? { model: session.model } : {};
-    const h = getHarnessMeta(session.harness);
+    const h = getHarnessMeta(session?.harness);
+    if (!harnessSupportsEffort(session?.harness)) {
+      const model = session?.model || h?.default_model || "";
+      return model ? { model } : {};
+    }
     const model = session.model || h?.default_model || "";
     const effort = h?.models?.some(m => m.id === model)
       ? effortChoices(h, model, session.effort).selected
@@ -3898,13 +3909,14 @@
     const h = getHarnessMeta(s.harness);
     const rawModels = (h && Array.isArray(h.models)) ? h.models : [];
     const curModel = String(s.model || "").trim();
-    const curLabel = curModel ? formatModelLabel(s.harness, curModel, s.model_label) : "Default";
+    const defaultLabel = harnessDefaultLabel(s.harness);
+    const curLabel = curModel ? formatModelLabel(s.harness, curModel, s.model_label) : defaultLabel;
     const opts = [];
     const seen = new Set();
     for (const m of rawModels) {
       if (!m) continue;
       const id = String(m.id || "").trim();
-      const label = String(m.label || id || "Default").trim();
+      const label = String(m.label || id || defaultLabel).trim();
       if (seen.has(id)) continue;
       seen.add(id);
       opts.push({ id, label });
@@ -3914,7 +3926,7 @@
       seen.add(curModel);
     }
     if (opts.length === 0) {
-      opts.push({ id: "", label: "Default" });
+      opts.push({ id: "", label: defaultLabel });
     }
 
     el.chatModelSelect.textContent = "";
@@ -6842,10 +6854,25 @@
     }
   }
 
+  function renderNewOptionsSummary() {
+    if (!el.newOptionsSummary) return;
+    const h = getHarnessMeta(state.selectedHarness);
+    const selectedOpt = el.newModelSelect?.selectedOptions?.[0];
+    const modelLabel = String(selectedOpt?.textContent || "").trim() || harnessDefaultLabel(state.selectedHarness);
+    const parts = [modelLabel];
+    if (harnessSupportsEffort(state.selectedHarness) && state.selectedEffort) {
+      const { efforts } = effortChoices(h, el.newModelSelect?.value || "", state.selectedEffort);
+      const effortLabel = efforts.find(e => e.id === state.selectedEffort)?.label || state.selectedEffort;
+      if (effortLabel) parts.push(effortLabel);
+    }
+    el.newOptionsSummary.textContent = parts.length ? `Model · ${parts.join(" · ")}` : "Model and reasoning";
+  }
+
   function renderModelOptions(preferred = "") {
     const h = getHarnessMeta(state.selectedHarness);
     fillModels(el.newModelSelect, el.newModelWarning, h, preferred);
     if (!el.newModelWarning.hidden) document.getElementById("new-options").open = true;
+    renderNewOptionsSummary();
   }
 
   function renderEffortControls() {
@@ -6858,6 +6885,7 @@
       state.newModelEdited = true;
       renderEffortControls();
     });
+    renderNewOptionsSummary();
   }
 
   function getWorkspaceGroups() {

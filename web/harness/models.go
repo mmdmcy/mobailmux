@@ -119,6 +119,44 @@ func DiscoverAgy(ctx context.Context, bin string, env []string) ([]Model, error)
 	return ParseAgyModels(string(out)), nil
 }
 
+// ResolveAgyDefaultModel reads the configured "model" field from
+// agyBaseDir/settings.json and matches it against discovered models (by ID or
+// label, case-insensitively). When matched it returns the canonical (id, label);
+// when configured but not in models (e.g. cold discovery) it returns ("", raw)
+// so callers can display the configured default without passing an unverified
+// --model flag.
+func ResolveAgyDefaultModel(agyBaseDir string, models []Model) (id, label string) {
+	if strings.TrimSpace(agyBaseDir) == "" {
+		return "", ""
+	}
+	raw, err := os.ReadFile(filepath.Join(agyBaseDir, "settings.json"))
+	if err != nil || len(raw) == 0 || len(raw) > 256<<10 {
+		return "", ""
+	}
+	var cfg struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return "", ""
+	}
+	configured := strings.TrimSpace(cfg.Model)
+	if configured == "" {
+		return "", ""
+	}
+	lower := strings.ToLower(configured)
+	for _, m := range models {
+		if strings.ToLower(strings.TrimSpace(m.ID)) == lower ||
+			strings.ToLower(strings.TrimSpace(m.Label)) == lower {
+			lbl := strings.TrimSpace(m.Label)
+			if lbl == "" {
+				lbl = m.ID
+			}
+			return m.ID, lbl
+		}
+	}
+	return "", configured
+}
+
 // DiscoverCodex queries `bin app-server` over stdio JSON-RPC for visible models
 // and configured defaults.
 func DiscoverCodex(ctx context.Context, bin string, env []string, clientName string) (Catalog, error) {

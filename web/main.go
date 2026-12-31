@@ -735,13 +735,21 @@ func (s *server) discoverAgyModels(ctx context.Context, bin string) []modelOptio
 	return out
 }
 
+func (s *server) resolveAgyDefault(models []modelOption) (string, string) {
+	hm := make([]harness.Model, 0, len(models))
+	for _, m := range models {
+		hm = append(hm, harness.Model{ID: m.ID, Label: m.Label})
+	}
+	return harness.ResolveAgyDefaultModel(s.agyBaseDir(), hm)
+}
+
 func (s *server) handleMeta(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	agyBin, hasAgy := s.resolveBinary(s.agyBin)
 
 	var (
 		wg              sync.WaitGroup
-		agyModels       = []modelOption{{ID: "", Label: "Default"}}
+		discoveredAgy   []modelOption
 		codexH          harnessInfo
 		grokH           harnessInfo
 		dirs            []string
@@ -751,7 +759,7 @@ func (s *server) handleMeta(w http.ResponseWriter, r *http.Request) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			agyModels = append(agyModels, s.discoverAgyModels(ctx, agyBin)...)
+			discoveredAgy = s.discoverAgyModels(ctx, agyBin)
 		}()
 	}
 	wg.Add(3)
@@ -769,8 +777,23 @@ func (s *server) handleMeta(w http.ResponseWriter, r *http.Request) {
 	}()
 	wg.Wait()
 
+	var (
+		agyDefaultID    string
+		agyDefaultLabel string
+	)
+	if hasAgy {
+		agyDefaultID, agyDefaultLabel = s.resolveAgyDefault(discoveredAgy)
+	}
+	defaultOptionLabel := "Default"
+	if agyDefaultLabel != "" {
+		defaultOptionLabel = "Default (" + agyDefaultLabel + ")"
+	}
+	agyModels := make([]modelOption, 0, 1+len(discoveredAgy))
+	agyModels = append(agyModels, modelOption{ID: "", Label: defaultOptionLabel})
+	agyModels = append(agyModels, discoveredAgy...)
+
 	harnesses := []harnessInfo{
-		{ID: "agy", Label: "agy", Available: hasAgy, Models: agyModels},
+		{ID: "agy", Label: "agy", Available: hasAgy, DefaultModel: agyDefaultID, Models: agyModels},
 		codexH,
 		grokH,
 	}

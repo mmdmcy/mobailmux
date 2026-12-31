@@ -18,6 +18,26 @@ func TestModelParsersAndDiscovery(t *testing.T) {
 		t.Fatalf("unexpected agy models: %+v", agy)
 	}
 
+	agyDir := t.TempDir()
+	if id, lbl := ResolveAgyDefaultModel(agyDir, agy); id != "" || lbl != "" {
+		t.Fatalf("expected empty default without settings.json, got %q %q", id, lbl)
+	}
+	if err := os.WriteFile(filepath.Join(agyDir, "settings.json"), []byte(`{"model":"Gemini Neon (High)"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if id, lbl := ResolveAgyDefaultModel(agyDir, agy); id != "gemini-4-neon-high" || lbl != "Gemini Neon (High)" {
+		t.Fatalf("expected label match gemini-4-neon-high, got id=%q lbl=%q", id, lbl)
+	}
+	if id, lbl := ResolveAgyDefaultModel(agyDir, nil); id != "" || lbl != "Gemini Neon (High)" {
+		t.Fatalf("expected unmatched fallback label, got id=%q lbl=%q", id, lbl)
+	}
+	if err := os.WriteFile(filepath.Join(agyDir, "settings.json"), []byte(`{"model":"gemini-helium-medium"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if id, lbl := ResolveAgyDefaultModel(agyDir, agy); id != "gemini-helium-medium" || lbl != "Gemini Helium (Medium)" {
+		t.Fatalf("expected id match gemini-helium-medium, got id=%q lbl=%q", id, lbl)
+	}
+
 	grokRaw := "Default model: grok-4.7\n* grok-4.7 (default)\n- grok-4.7-fast\n"
 	gids, gdef := ParseGrokModels(grokRaw)
 	if len(gids) != 2 || gdef != "grok-4.7" {
