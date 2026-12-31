@@ -457,6 +457,22 @@
     lightbox: document.getElementById("lightbox"),
     lightboxClose: document.getElementById("lightbox-close"),
     lightboxImg: document.getElementById("lightbox-img"),
+    lightboxCaption: document.getElementById("lightbox-caption"),
+    lightboxCounter: document.getElementById("lightbox-counter"),
+    lightboxFolder: document.getElementById("lightbox-folder"),
+    lightboxDownload: document.getElementById("lightbox-download"),
+    lightboxPrev: document.getElementById("lightbox-prev"),
+    lightboxNext: document.getElementById("lightbox-next"),
+    lightboxError: document.getElementById("lightbox-error"),
+    fileViewer: document.getElementById("file-viewer"),
+    fileViewerBack: document.getElementById("file-viewer-back"),
+    fileViewerTitle: document.getElementById("file-viewer-title"),
+    fileViewerMeta: document.getElementById("file-viewer-meta"),
+    fileViewerFolder: document.getElementById("file-viewer-folder"),
+    fileViewerOpen: document.getElementById("file-viewer-open"),
+    fileViewerDownload: document.getElementById("file-viewer-download"),
+    fileViewerClose: document.getElementById("file-viewer-close"),
+    fileViewerBody: document.getElementById("file-viewer-body"),
   };
 
   let pendingShellReload = false;
@@ -1047,7 +1063,8 @@
         (el.authDialog && el.authDialog.open) ||
         (el.newDialog && el.newDialog.open) ||
         (el.settingsDialog && el.settingsDialog.open) ||
-        (el.lightbox && !el.lightbox.hidden)
+        (el.fileViewer && el.fileViewer.open) ||
+        (el.lightbox && el.lightbox.open)
       );
 
     const hasHorizontalScrollRoom = (node, dx) => {
@@ -1805,7 +1822,7 @@
     ta.remove();
   }
 
-  function appendListItemContent(li, rawText) {
+  function appendListItemContent(li, rawText, ctx) {
     const task = rawText.match(/^\[([ xX])\]\s+(.*)$/);
     if (task) {
       li.classList.add("md-task-item");
@@ -1817,11 +1834,11 @@
       li.appendChild(box);
       const span = document.createElement("span");
       span.className = "md-task-text";
-      appendInline(span, task[2]);
+      appendInline(span, task[2], 0, ctx);
       li.appendChild(span);
       return;
     }
-    appendInline(li, rawText);
+    appendInline(li, rawText, 0, ctx);
   }
 
   function parseFenceOpen(line) {
@@ -1857,8 +1874,187 @@
     return drop > 0 ? line.slice(drop) : line;
   }
 
+  // --- Local file/media link parsing and safe viewer helpers ---
+  const FILE_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".svg"]);
+  const FILE_VIDEO_EXTS = new Set([".mp4", ".m4v", ".webm", ".mov"]);
+  const FILE_AUDIO_EXTS = new Set([".mp3", ".wav", ".m4a", ".ogg"]);
+  const FILE_HTML_EXTS = new Set([".html", ".htm"]);
+  const FILE_MD_EXTS = new Set([".md", ".markdown"]);
+  const FILE_TEXT_EXTS = new Set([
+    ".txt", ".log", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".csv", ".tsv", ".xml", ".ini", ".conf",
+    ".go", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".css", ".scss", ".py", ".rb", ".rs", ".c", ".h",
+    ".cpp", ".hpp", ".java", ".kt", ".swift", ".sh", ".bash", ".zsh", ".fish", ".sql", ".diff", ".patch",
+  ]);
+  const MEDIA_SHELF_INITIAL_LIMIT = 6;
+
+  function fileExtLower(p) {
+    const base = String(p || "").split("/").pop() || "";
+    const idx = base.lastIndexOf(".");
+    return idx > 0 ? base.slice(idx).toLowerCase() : "";
+  }
+
+  function fileDirName(p) {
+    const clean = String(p || "").replace(/\/+$/, "");
+    const idx = clean.lastIndexOf("/");
+    return idx > 0 ? clean.slice(0, idx) : "";
+  }
+
+  function fileBaseName(p) {
+    const clean = String(p || "").replace(/\/+$/, "");
+    const idx = clean.lastIndexOf("/");
+    return idx >= 0 ? clean.slice(idx + 1) : clean;
+  }
+
+  function classifyLocalPathKind(p) {
+    if (!p) return "file";
+    if (p.endsWith("/")) return "dir";
+    const ext = fileExtLower(p);
+    if (FILE_IMAGE_EXTS.has(ext)) return "image";
+    if (FILE_VIDEO_EXTS.has(ext)) return "video";
+    if (FILE_AUDIO_EXTS.has(ext)) return "audio";
+    if (FILE_HTML_EXTS.has(ext)) return "html";
+    if (FILE_MD_EXTS.has(ext)) return "markdown";
+    if (ext === ".pdf") return "pdf";
+    if (FILE_TEXT_EXTS.has(ext)) return "text";
+    return "file";
+  }
+
+  function parseLineFragment(frag) {
+    if (!frag) return { lineStart: 0, lineEnd: 0 };
+    const m = frag.match(/^L(\d+)(?:-L?(\d+))?$/i);
+    if (!m) return { lineStart: 0, lineEnd: 0 };
+    const s = parseInt(m[1], 10) || 0;
+    const e = m[2] ? (parseInt(m[2], 10) || s) : s;
+    return { lineStart: s, lineEnd: Math.max(s, e) };
+  }
+
+  function parseLocalFileTarget(rawUrl, baseDir = "") {
+    if (!rawUrl) return null;
+    const trimmed = String(rawUrl).trim();
+    if (!trimmed || trimmed.startsWith("#")) return null;
+
+    let pathPart = "";
+    let base = "";
+    let frag = "";
+    if (/^file:\/\//i.test(trimmed)) {
+      const rest = trimmed.replace(/^file:\/\//i, "");
+      const hashIdx = rest.indexOf("#");
+      const rawPath = hashIdx >= 0 ? rest.slice(0, hashIdx) : rest;
+      frag = hashIdx >= 0 ? rest.slice(hashIdx + 1) : "";
+      try {
+        pathPart = decodeURIComponent(rawPath);
+      } catch {
+        pathPart = rawPath;
+      }
+      if (!pathPart.startsWith("/")) return null;
+    } else if (baseDir && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) && !trimmed.startsWith("//")) {
+      const hashIdx = trimmed.indexOf("#");
+      const rawPath = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+      frag = hashIdx >= 0 ? trimmed.slice(hashIdx + 1) : "";
+      try {
+        pathPart = decodeURIComponent(rawPath);
+      } catch {
+        pathPart = rawPath;
+      }
+      if (!pathPart) return null;
+      if (!pathPart.startsWith("/")) {
+        base = baseDir;
+      }
+    } else {
+      return null;
+    }
+
+    const { lineStart, lineEnd } = parseLineFragment(frag);
+    const kind = classifyLocalPathKind(pathPart);
+    const key = base ? `${base}\0${pathPart}` : pathPart;
+    return {
+      key,
+      path: pathPart,
+      base,
+      dir: base || fileDirName(pathPart),
+      name: fileBaseName(pathPart) || pathPart,
+      kind,
+      lineStart,
+      lineEnd,
+    };
+  }
+
+  function buildFileAPIURL(endpoint, target, extraParams = null) {
+    const params = new URLSearchParams();
+    params.set("path", target.path);
+    if (target.base) params.set("base", target.base);
+    if (extraParams) {
+      for (const [k, v] of Object.entries(extraParams)) {
+        params.set(k, String(v));
+      }
+    }
+    return `/api/files/${endpoint}?${params.toString()}`;
+  }
+
+  function formatByteSize(bytes) {
+    const n = Number(bytes) || 0;
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+
+  function fileKindGlyph(kind) {
+    switch (kind) {
+      case "image": return "IMG";
+      case "video": return "▶";
+      case "audio": return "♪";
+      case "html": return "</>";
+      case "markdown": return "MD";
+      case "pdf": return "PDF";
+      case "dir": return "DIR";
+      case "text": return "TXT";
+      default: return "FILE";
+    }
+  }
+
+  function createMarkdownContext(opts = {}) {
+    return {
+      baseDir: opts.baseDir || "",
+      inViewer: Boolean(opts.inViewer),
+      mediaRefs: [],
+      mediaSeen: new Set(),
+      inlineSeen: new Set(),
+      gallery: [],
+      galleryIndexByKey: new Map(),
+    };
+  }
+
+  function registerGalleryImage(ctx, target, label) {
+    if (!ctx || !target || target.kind !== "image") return -1;
+    if (ctx.galleryIndexByKey.has(target.key)) {
+      return ctx.galleryIndexByKey.get(target.key);
+    }
+    const idx = ctx.gallery.length;
+    ctx.gallery.push({
+      url: buildFileAPIURL("raw", target),
+      alt: label || target.name,
+      path: target.path,
+      base: target.base,
+      dir: target.dir,
+      downloadUrl: buildFileAPIURL("raw", target, { download: 1 }),
+    });
+    ctx.galleryIndexByKey.set(target.key, idx);
+    return idx;
+  }
+
+  function registerMediaRef(ctx, target, label) {
+    if (!ctx || !target) return;
+    if (target.kind !== "image" && target.kind !== "video" && target.kind !== "html") return;
+    if (ctx.mediaSeen.has(target.key)) return;
+    ctx.mediaSeen.add(target.key);
+    const galleryIndex = target.kind === "image" ? registerGalleryImage(ctx, target, label) : -1;
+    ctx.mediaRefs.push({ target, label: label || target.name, galleryIndex });
+  }
+
   // --- Safe DOM Markdown renderer (zero innerHTML with untrusted data) ---
-  function renderMarkdown(text) {
+  function renderMarkdown(text, opts = null) {
+    const ctx = opts && opts.mediaRefs ? opts : createMarkdownContext(opts || {});
     const frag = document.createDocumentFragment();
     if (!text) return frag;
 
@@ -1892,7 +2088,7 @@
       const heading = line.match(/^(#{1,6})\s+(.*)$/);
       if (heading) {
         const h = document.createElement(`h${heading[1].length}`);
-        appendInline(h, heading[2]);
+        appendInline(h, heading[2], 0, ctx);
         frag.appendChild(h);
         i++;
         continue;
@@ -1927,7 +2123,7 @@
         for (let c = 0; c < colCount; c++) {
           const th = document.createElement("th");
           if (aligns[c]) th.style.textAlign = aligns[c];
-          appendInline(th, headerCells[c] || "");
+          appendInline(th, headerCells[c] || "", 0, ctx);
           htr.appendChild(th);
         }
         thead.appendChild(htr);
@@ -1939,7 +2135,7 @@
             for (let c = 0; c < colCount; c++) {
               const td = document.createElement("td");
               if (aligns[c]) td.style.textAlign = aligns[c];
-              appendInline(td, row[c] || "");
+              appendInline(td, row[c] || "", 0, ctx);
               tr.appendChild(td);
             }
             tbody.appendChild(tr);
@@ -1959,7 +2155,7 @@
           i++;
         }
         const bq = document.createElement("blockquote");
-        bq.appendChild(renderMarkdown(qLines.join("\n")));
+        bq.appendChild(renderMarkdown(qLines.join("\n"), ctx));
         frag.appendChild(bq);
         continue;
       }
@@ -1973,7 +2169,7 @@
           const li = document.createElement("li");
           const level = Math.min(3, Math.max(0, Math.floor((indent - baseIndent) / 2)));
           if (level > 0) li.classList.add(`md-indent-${level}`);
-          appendListItemContent(li, lines[i].replace(/^\s*[-*+]\s+/, ""));
+          appendListItemContent(li, lines[i].replace(/^\s*[-*+]\s+/, ""), ctx);
           ul.appendChild(li);
           i++;
         }
@@ -1990,7 +2186,7 @@
           const li = document.createElement("li");
           const level = Math.min(3, Math.max(0, Math.floor((indent - baseIndent) / 2)));
           if (level > 0) li.classList.add(`md-indent-${level}`);
-          appendListItemContent(li, lines[i].replace(/^\s*\d+\.\s+/, ""));
+          appendListItemContent(li, lines[i].replace(/^\s*\d+\.\s+/, ""), ctx);
           ol.appendChild(li);
           i++;
         }
@@ -2017,7 +2213,7 @@
       const p = document.createElement("p");
       for (let k = 0; k < pLines.length; k++) {
         if (k > 0) p.appendChild(document.createElement("br"));
-        appendInline(p, pLines[k]);
+        appendInline(p, pLines[k], 0, ctx);
       }
       frag.appendChild(p);
     }
@@ -2095,9 +2291,9 @@
     return "";
   }
 
-  function appendInline(parent, text, depth = 0) {
-    // Handles inline code, links, bold, italic, strikethrough safely (no innerHTML).
-    const re = /(`[^`\n]+`)|(\[([^\]\n]+)\]\(([^)\s]+)\))|(\*\*((?:[^*\n]|\*(?!\*))+)\*\*)|(~~([^~\n]+)~~)|(\*([^*\n]+)\*)/g;
+  function appendInline(parent, text, depth = 0, ctx = null) {
+    // Handles inline code, images, links, local file previews, bold, italic, strikethrough safely (no innerHTML).
+    const re = /(`[^`\n]+`)|(!\[([^\]\n]*)\]\(([^)\s]+)\))|(\[([^\]\n]+)\]\(([^)\s]+)\))|(\*\*((?:[^*\n]|\*(?!\*))+)\*\*)|(~~([^~\n]+)~~)|(\*([^*\n]+)\*)/g;
     let last = 0;
     let m;
     while ((m = re.exec(text)) !== null) {
@@ -2109,43 +2305,116 @@
         code.textContent = m[1].slice(1, -1);
         parent.appendChild(code);
       } else if (m[2]) {
+        const alt = m[3] || "";
         const rawUrl = m[4];
-        const href = safeURL(rawUrl);
+        const target = parseLocalFileTarget(rawUrl, ctx?.baseDir || "");
+        if (target && target.kind === "image") {
+          const gIdx = registerGalleryImage(ctx, target, alt || target.name);
+          if (ctx) ctx.inlineSeen.add(target.key);
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "md-inline-media";
+          btn.title = target.path;
+          btn.setAttribute("aria-label", `Preview image ${alt || target.name}`);
+          const im = document.createElement("img");
+          im.src = buildFileAPIURL("raw", target);
+          im.alt = alt || target.name;
+          im.loading = "lazy";
+          im.addEventListener("error", () => {
+            const fallback = document.createElement("code");
+            fallback.className = "file-link-ref";
+            fallback.textContent = alt || target.name;
+            fallback.title = target.path;
+            btn.replaceWith(fallback);
+          });
+          btn.appendChild(im);
+          if (alt) {
+            const cap = document.createElement("span");
+            cap.className = "md-inline-media-cap";
+            cap.textContent = alt;
+            btn.appendChild(cap);
+          }
+          btn.addEventListener("click", () => {
+            openLightbox(buildFileAPIURL("raw", target), alt || target.name, btn, {
+              gallery: ctx && ctx.gallery.length ? ctx.gallery : null,
+              index: gIdx >= 0 ? gIdx : 0,
+              downloadUrl: buildFileAPIURL("raw", target, { download: 1 }),
+              dir: target.dir,
+            });
+          });
+          parent.appendChild(btn);
+        } else {
+          const href = safeURL(rawUrl);
+          if (href) {
+            const a = document.createElement("a");
+            a.href = href;
+            a.target = "_blank";
+            a.rel = "noopener noreferrer";
+            a.textContent = alt || rawUrl;
+            parent.appendChild(a);
+          } else {
+            parent.appendChild(document.createTextNode(m[2]));
+          }
+        }
+      } else if (m[5]) {
+        const label = m[6];
+        const rawUrl = m[7];
+        const target = parseLocalFileTarget(rawUrl, ctx?.baseDir || "");
+        const href = target ? "" : safeURL(rawUrl);
         if (href) {
           const a = document.createElement("a");
           a.href = href;
           a.target = "_blank";
           a.rel = "noopener noreferrer";
-          if (depth < 3) appendInline(a, m[3], depth + 1);
-          else a.textContent = m[3];
+          if (depth < 3) appendInline(a, label, depth + 1, ctx);
+          else a.textContent = label;
           parent.appendChild(a);
-        } else if (/^file:\/\//i.test(rawUrl)) {
-          const ref = document.createElement("code");
-          ref.className = "file-link-ref";
-          ref.textContent = m[3];
-          try {
-            ref.title = decodeURIComponent(rawUrl.replace(/^file:\/\//i, ""));
-          } catch {
-            ref.title = rawUrl;
-          }
-          parent.appendChild(ref);
+        } else if (target) {
+          registerMediaRef(ctx, target, label);
+          const gIdx = target.kind === "image" ? registerGalleryImage(ctx, target, label) : -1;
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "file-link-btn";
+          btn.dataset.fileKind = target.kind;
+          btn.title = target.lineStart ? `${target.path}#L${target.lineStart}` : target.path;
+          const badge = document.createElement("span");
+          badge.className = "file-link-badge";
+          badge.setAttribute("aria-hidden", "true");
+          badge.textContent = fileKindGlyph(target.kind);
+          const textEl = document.createElement("span");
+          textEl.className = "file-link-label";
+          textEl.textContent = label;
+          btn.append(badge, textEl);
+          btn.addEventListener("click", () => {
+            if (target.kind === "image") {
+              openLightbox(buildFileAPIURL("raw", target), label || target.name, btn, {
+                gallery: ctx && ctx.gallery.length ? ctx.gallery : null,
+                index: gIdx >= 0 ? gIdx : 0,
+                downloadUrl: buildFileAPIURL("raw", target, { download: 1 }),
+                dir: target.dir,
+              });
+            } else {
+              openFileViewer(target, btn, { pushHistory: Boolean(ctx?.inViewer) });
+            }
+          });
+          parent.appendChild(btn);
         } else {
-          parent.appendChild(document.createTextNode(m[2]));
+          parent.appendChild(document.createTextNode(m[5]));
         }
-      } else if (m[5]) {
+      } else if (m[8]) {
         const strong = document.createElement("strong");
-        if (depth < 3) appendInline(strong, m[6], depth + 1);
-        else strong.textContent = m[6];
+        if (depth < 3) appendInline(strong, m[9], depth + 1, ctx);
+        else strong.textContent = m[9];
         parent.appendChild(strong);
-      } else if (m[7]) {
+      } else if (m[10]) {
         const del = document.createElement("del");
-        if (depth < 3) appendInline(del, m[8], depth + 1);
-        else del.textContent = m[8];
+        if (depth < 3) appendInline(del, m[11], depth + 1, ctx);
+        else del.textContent = m[11];
         parent.appendChild(del);
-      } else if (m[9]) {
+      } else if (m[12]) {
         const em = document.createElement("em");
-        if (depth < 3) appendInline(em, m[10], depth + 1);
-        else em.textContent = m[10];
+        if (depth < 3) appendInline(em, m[13], depth + 1, ctx);
+        else em.textContent = m[13];
         parent.appendChild(em);
       }
       last = re.lastIndex;
@@ -2153,6 +2422,132 @@
     if (last < text.length) {
       parent.appendChild(document.createTextNode(text.slice(last)));
     }
+  }
+
+  function buildMediaShelf(ctx) {
+    if (!ctx || !ctx.mediaRefs || ctx.mediaRefs.length === 0) return null;
+    const items = ctx.mediaRefs.filter((item) => !ctx.inlineSeen.has(item.target.key));
+    if (items.length === 0) return null;
+
+    const shelf = document.createElement("div");
+    shelf.className = "msg-media-shelf";
+    shelf.setAttribute("aria-label", "Visual previews");
+
+    const grid = document.createElement("div");
+    grid.className = "msg-media-grid";
+    shelf.appendChild(grid);
+
+    let activeCards = 0;
+    const pruneEmptyShelf = () => {
+      if (activeCards <= 0 && shelf.isConnected) {
+        shelf.hidden = true;
+      }
+    };
+
+    const appendCard = (item) => {
+      const { target, label, galleryIndex } = item;
+      const card = document.createElement("div");
+      card.className = `media-card media-card--${target.kind}`;
+      activeCards++;
+
+      if (target.kind === "image") {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "media-card-img-btn";
+        btn.title = target.path;
+        btn.setAttribute("aria-label", `Open image ${label}`);
+        const im = document.createElement("img");
+        im.src = buildFileAPIURL("raw", target);
+        im.alt = label;
+        im.loading = "lazy";
+        im.addEventListener("error", () => {
+          card.remove();
+          activeCards--;
+          pruneEmptyShelf();
+        });
+        btn.appendChild(im);
+        btn.addEventListener("click", () => {
+          openLightbox(buildFileAPIURL("raw", target), label, btn, {
+            gallery: ctx.gallery.length ? ctx.gallery : null,
+            index: galleryIndex >= 0 ? galleryIndex : 0,
+            downloadUrl: buildFileAPIURL("raw", target, { download: 1 }),
+            dir: target.dir,
+          });
+        });
+        card.appendChild(btn);
+      } else if (target.kind === "video") {
+        const vid = document.createElement("video");
+        vid.className = "media-card-video";
+        vid.controls = true;
+        vid.playsInline = true;
+        vid.setAttribute("playsinline", "");
+        vid.preload = "metadata";
+        vid.src = buildFileAPIURL("raw", target);
+        vid.addEventListener("error", () => {
+          vid.replaceWith(Object.assign(document.createElement("div"), {
+            className: "media-card-unavail",
+            textContent: "Video unavailable",
+          }));
+        });
+        card.appendChild(vid);
+      } else if (target.kind === "html") {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "media-card-html-btn";
+        const tag = document.createElement("span");
+        tag.className = "media-card-html-tag";
+        tag.textContent = "</> HTML Preview";
+        const sub = document.createElement("span");
+        sub.className = "media-card-html-sub";
+        sub.textContent = target.name;
+        btn.append(tag, sub);
+        btn.addEventListener("click", () => {
+          openFileViewer(target, btn, { pushHistory: Boolean(ctx.inViewer) });
+        });
+        card.appendChild(btn);
+      }
+
+      const foot = document.createElement("div");
+      foot.className = "media-card-foot";
+      const cap = document.createElement("span");
+      cap.className = "media-card-cap";
+      cap.textContent = label !== target.name ? `${label} · ${target.name}` : target.name;
+      cap.title = target.path;
+      foot.appendChild(cap);
+
+      const dl = document.createElement("a");
+      dl.className = "media-card-dl";
+      dl.href = buildFileAPIURL("raw", target, { download: 1 });
+      dl.download = target.name;
+      dl.title = `Download ${target.name}`;
+      dl.setAttribute("aria-label", `Download ${target.name}`);
+      dl.textContent = "↓";
+      foot.appendChild(dl);
+
+      card.appendChild(foot);
+      grid.appendChild(card);
+    };
+
+    const initialCount = Math.min(items.length, MEDIA_SHELF_INITIAL_LIMIT);
+    for (let idx = 0; idx < initialCount; idx++) {
+      appendCard(items[idx]);
+    }
+
+    if (items.length > initialCount) {
+      const moreBtn = document.createElement("button");
+      moreBtn.type = "button";
+      moreBtn.className = "btn btn-ghost btn-sm media-shelf-more";
+      moreBtn.textContent = `Show ${items.length - initialCount} more visual${items.length - initialCount === 1 ? "" : "s"}`;
+      moreBtn.addEventListener("click", () => {
+        for (let idx = initialCount; idx < items.length; idx++) {
+          appendCard(items[idx]);
+        }
+        moreBtn.remove();
+      });
+      shelf.appendChild(moreBtn);
+    }
+
+    return shelf;
   }
 
   // --- Scrollback control (never yank user when scrolled up) ---
@@ -4184,8 +4579,10 @@
 
     const body = document.createElement("div");
     body.className = "msg-body md";
+    let mdCtx = null;
     if (msg.text) {
-      body.appendChild(renderMarkdown(msg.text));
+      mdCtx = createMarkdownContext();
+      body.appendChild(renderMarkdown(msg.text, mdCtx));
     }
     if (isStreamingLast) {
       if (msg.text) {
@@ -4195,6 +4592,9 @@
         const target = body.lastElementChild && body.lastElementChild.tagName === "P" ? body.lastElementChild : body;
         target.appendChild(cur);
       }
+    } else if (mdCtx) {
+      const shelf = buildMediaShelf(mdCtx);
+      if (shelf) body.appendChild(shelf);
     } else if (msg.stop_reason === "cancelled") {
       const note = document.createElement("p");
       note.className = "msg-empty-done";
@@ -9429,24 +9829,455 @@
       maybeApplyPendingReload();
     }
   });
-  function openLightbox(url, alt, triggerEl) {
+  const lightboxState = {
+    gallery: [],
+    index: 0,
+    touchStartX: 0,
+    touchStartY: 0,
+  };
+
+  function renderLightboxCurrent() {
+    const item = lightboxState.gallery[lightboxState.index];
+    if (!item) return;
+    if (el.lightboxError) el.lightboxError.hidden = true;
+    el.lightboxImg.hidden = false;
+    el.lightboxImg.src = item.url;
+    el.lightboxImg.alt = item.alt || "Attached preview";
+    if (el.lightboxCaption) {
+      el.lightboxCaption.textContent = item.alt || "";
+      el.lightboxCaption.title = item.path || item.alt || "";
+    }
+    const total = lightboxState.gallery.length;
+    if (el.lightboxCounter) {
+      el.lightboxCounter.hidden = total <= 1;
+      el.lightboxCounter.textContent = total > 1 ? `${lightboxState.index + 1} / ${total}` : "";
+    }
+    if (el.lightboxPrev) el.lightboxPrev.hidden = total <= 1;
+    if (el.lightboxNext) el.lightboxNext.hidden = total <= 1;
+    if (el.lightboxDownload) {
+      if (item.downloadUrl) {
+        el.lightboxDownload.href = item.downloadUrl;
+        el.lightboxDownload.download = fileBaseName(item.path || item.alt || "image");
+        el.lightboxDownload.hidden = false;
+      } else {
+        el.lightboxDownload.hidden = true;
+      }
+    }
+    if (el.lightboxFolder) {
+      el.lightboxFolder.hidden = !item.dir;
+    }
+  }
+
+  function stepLightbox(delta) {
+    const total = lightboxState.gallery.length;
+    if (total <= 1) return;
+    lightboxState.index = (lightboxState.index + delta + total) % total;
+    renderLightboxCurrent();
+  }
+
+  function openLightbox(url, alt, triggerEl, opts = null) {
     state.lightboxReturnFocus = triggerEl || document.activeElement;
-    el.lightboxImg.src = url;
-    el.lightboxImg.alt = alt || "Attached preview";
-    el.lightbox.hidden = false;
+    if (opts && Array.isArray(opts.gallery) && opts.gallery.length > 0) {
+      lightboxState.gallery = opts.gallery.slice();
+      lightboxState.index = Math.max(0, Math.min(opts.index || 0, lightboxState.gallery.length - 1));
+    } else {
+      lightboxState.gallery = [{
+        url,
+        alt: alt || "Attached preview",
+        path: opts?.path || "",
+        dir: opts?.dir || "",
+        downloadUrl: opts?.downloadUrl || "",
+      }];
+      lightboxState.index = 0;
+    }
+    renderLightboxCurrent();
+    if (!el.lightbox.open) el.lightbox.showModal();
     if (el.lightboxClose) el.lightboxClose.focus();
   }
 
   function closeLightbox() {
-    el.lightbox.hidden = true;
+    if (el.lightbox.open) el.lightbox.close();
     el.lightboxImg.src = "";
+    lightboxState.gallery = [];
+    lightboxState.index = 0;
     const target = state.lightboxReturnFocus;
     state.lightboxReturnFocus = null;
     if (target && typeof target.focus === "function") target.focus();
   }
 
+  // --- Same-tab file, Markdown, HTML sandbox, video, and folder viewer ---
+  const fileViewerState = {
+    history: [],
+    current: null,
+    returnFocus: null,
+    reqGen: 0,
+  };
+
+  function closeFileViewer() {
+    if (!el.fileViewer) return;
+    fileViewerState.reqGen++;
+    if (el.fileViewerBody) el.fileViewerBody.replaceChildren();
+    if (el.fileViewer.open) el.fileViewer.close();
+    fileViewerState.history = [];
+    fileViewerState.current = null;
+    const target = fileViewerState.returnFocus;
+    fileViewerState.returnFocus = null;
+    if (target && typeof target.focus === "function") target.focus();
+  }
+
+  function renderViewerError(msg) {
+    if (!el.fileViewerBody) return;
+    const box = document.createElement("div");
+    box.className = "file-viewer-empty";
+    box.textContent = msg || "Could not load file preview.";
+    el.fileViewerBody.replaceChildren(box);
+  }
+
+  function renderViewerDirectory(data) {
+    const wrap = document.createElement("div");
+    wrap.className = "fv-dir";
+
+    if (data.parent) {
+      const upBtn = document.createElement("button");
+      upBtn.type = "button";
+      upBtn.className = "btn btn-ghost btn-sm fv-up-btn";
+      upBtn.textContent = "↑ Up one folder";
+      upBtn.addEventListener("click", () => {
+        openFileViewer({ path: data.parent, name: fileBaseName(data.parent), kind: "dir" }, upBtn, { pushHistory: true });
+      });
+      wrap.appendChild(upBtn);
+    }
+
+    const entries = Array.isArray(data.entries) ? data.entries : [];
+    if (entries.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "file-viewer-empty";
+      empty.textContent = "This folder has no viewable files.";
+      wrap.appendChild(empty);
+      return wrap;
+    }
+
+    const dirs = entries.filter((e) => e.kind === "dir");
+    const images = entries.filter((e) => e.kind === "image");
+    const others = entries.filter((e) => e.kind !== "dir" && e.kind !== "image");
+
+    if (dirs.length > 0) {
+      const dirGrid = document.createElement("div");
+      dirGrid.className = "fv-dir-grid";
+      for (const d of dirs) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "fv-dir-card";
+        const badge = document.createElement("span");
+        badge.className = "file-link-badge";
+        badge.textContent = "DIR";
+        const name = document.createElement("span");
+        name.className = "fv-dir-name";
+        name.textContent = d.name;
+        b.append(badge, name);
+        b.addEventListener("click", () => {
+          openFileViewer({ path: d.path, name: d.name, kind: "dir" }, b, { pushHistory: true });
+        });
+        dirGrid.appendChild(b);
+      }
+      wrap.appendChild(dirGrid);
+    }
+
+    if (images.length > 0) {
+      const gallery = images.map((im) => ({
+        url: im.raw_url,
+        alt: im.name,
+        path: im.path,
+        dir: data.path,
+        downloadUrl: im.download_url,
+      }));
+      const imgGrid = document.createElement("div");
+      imgGrid.className = "fv-img-grid";
+      images.forEach((im, idx) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "fv-thumb";
+        const elImg = document.createElement("img");
+        elImg.src = im.raw_url;
+        elImg.alt = im.name;
+        elImg.loading = "lazy";
+        const cap = document.createElement("span");
+        cap.className = "fv-thumb-name";
+        cap.textContent = im.name;
+        btn.append(elImg, cap);
+        btn.addEventListener("click", () => {
+          openLightbox(im.raw_url, im.name, btn, { gallery, index: idx });
+        });
+        imgGrid.appendChild(btn);
+      });
+      wrap.appendChild(imgGrid);
+    }
+
+    if (others.length > 0) {
+      const list = document.createElement("div");
+      list.className = "fv-file-list";
+      for (const f of others) {
+        const row = document.createElement("div");
+        row.className = "fv-file-row";
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "fv-file-btn";
+        const badge = document.createElement("span");
+        badge.className = "file-link-badge";
+        badge.textContent = fileKindGlyph(f.kind);
+        const name = document.createElement("span");
+        name.className = "fv-file-name";
+        name.textContent = f.name;
+        const size = document.createElement("span");
+        size.className = "fv-file-size";
+        size.textContent = formatByteSize(f.size);
+        btn.append(badge, name, size);
+        btn.addEventListener("click", () => {
+          openFileViewer({ path: f.path, name: f.name, kind: f.kind }, btn, { pushHistory: true });
+        });
+        row.appendChild(btn);
+        if (f.download_url) {
+          const dl = document.createElement("a");
+          dl.className = "media-card-dl";
+          dl.href = f.download_url;
+          dl.download = f.name;
+          dl.title = `Download ${f.name}`;
+          dl.textContent = "↓";
+          row.appendChild(dl);
+        }
+        list.appendChild(row);
+      }
+      wrap.appendChild(list);
+    }
+
+    if (data.truncated) {
+      const note = document.createElement("p");
+      note.className = "fv-note";
+      note.textContent = "Showing the first 500 entries in this folder.";
+      wrap.appendChild(note);
+    }
+    return wrap;
+  }
+
+  function renderViewerText(text, lineStart, lineEnd, truncated) {
+    const wrap = document.createElement("div");
+    wrap.className = "fv-text-wrap";
+
+    const bar = document.createElement("div");
+    bar.className = "fv-text-bar";
+    const info = document.createElement("span");
+    info.className = "fv-note";
+    info.textContent = lineStart ? `Lines ${lineStart}${lineEnd > lineStart ? `–${lineEnd}` : ""}` : `${text.split("\n").length} lines`;
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "copy-btn";
+    copyBtn.textContent = "Copy";
+    copyBtn.addEventListener("click", async () => {
+      try {
+        await copyPlainText(text);
+        copyBtn.textContent = "Copied";
+        setTimeout(() => { copyBtn.textContent = "Copy"; }, 1400);
+      } catch {
+        copyBtn.textContent = "Failed";
+      }
+    });
+    bar.append(info, copyBtn);
+    wrap.appendChild(bar);
+
+    const pre = document.createElement("pre");
+    pre.className = "fv-code";
+    const lines = text.replace(/\r\n/g, "\n").split("\n");
+    let scrollTarget = null;
+    for (let idx = 0; idx < lines.length; idx++) {
+      const ln = idx + 1;
+      const row = document.createElement("div");
+      row.className = "fv-code-line";
+      if (lineStart && ln >= lineStart && ln <= (lineEnd || lineStart)) {
+        row.classList.add("highlighted");
+        if (!scrollTarget) scrollTarget = row;
+      }
+      const num = document.createElement("span");
+      num.className = "fv-code-num";
+      num.textContent = String(ln);
+      const code = document.createElement("span");
+      code.className = "fv-code-src";
+      code.textContent = lines[idx] || " ";
+      row.append(num, code);
+      pre.appendChild(row);
+    }
+    wrap.appendChild(pre);
+
+    if (truncated) {
+      const note = document.createElement("p");
+      note.className = "fv-note";
+      note.textContent = "Preview capped at 512 KB. Use Download for the full file.";
+      wrap.appendChild(note);
+    }
+    if (scrollTarget) {
+      requestAnimationFrame(() => scrollTarget.scrollIntoView({ block: "center" }));
+    }
+    return wrap;
+  }
+
+  async function openFileViewer(target, triggerEl, opts = {}) {
+    if (!el.fileViewer || !target || !target.path) return;
+    if (!el.fileViewer.open) {
+      fileViewerState.returnFocus = triggerEl || document.activeElement;
+      fileViewerState.history = [];
+      el.fileViewer.showModal();
+    } else if (opts.pushHistory && fileViewerState.current) {
+      fileViewerState.history.push(fileViewerState.current);
+    }
+    fileViewerState.current = target;
+    if (el.fileViewerBack) el.fileViewerBack.hidden = fileViewerState.history.length === 0;
+    if (el.fileViewerTitle) el.fileViewerTitle.textContent = target.name || fileBaseName(target.path);
+    if (el.fileViewerMeta) el.fileViewerMeta.textContent = target.path;
+    if (el.fileViewerFolder) el.fileViewerFolder.hidden = true;
+    if (el.fileViewerOpen) el.fileViewerOpen.hidden = true;
+    if (el.fileViewerDownload) el.fileViewerDownload.hidden = true;
+
+    const loading = document.createElement("p");
+    loading.className = "file-viewer-empty";
+    loading.textContent = "Loading preview…";
+    el.fileViewerBody.replaceChildren(loading);
+
+    const gen = ++fileViewerState.reqGen;
+    try {
+      const res = await apiFetch(buildFileAPIURL("preview", target));
+      if (gen !== fileViewerState.reqGen) return;
+      if (!res.ok) {
+        let msg = `Preview unavailable (${res.status})`;
+        try {
+          const errData = await res.json();
+          if (errData && errData.error) msg = errData.error;
+        } catch {}
+        renderViewerError(msg);
+        return;
+      }
+      const data = await res.json();
+      if (gen !== fileViewerState.reqGen) return;
+
+      if (el.fileViewerTitle) el.fileViewerTitle.textContent = data.name || target.name;
+      if (el.fileViewerMeta) {
+        const metaBits = [];
+        if (data.kind !== "dir") metaBits.push(formatByteSize(data.size));
+        metaBits.push(data.path || target.path);
+        el.fileViewerMeta.textContent = metaBits.join(" · ");
+      }
+      if (el.fileViewerFolder) {
+        const folderPath = data.kind === "dir" ? "" : (data.parent || "");
+        el.fileViewerFolder.hidden = !folderPath;
+        el.fileViewerFolder.dataset.folderPath = folderPath;
+      }
+      if (el.fileViewerDownload) {
+        if (data.download_url) {
+          el.fileViewerDownload.href = data.download_url;
+          el.fileViewerDownload.download = data.name || "download";
+          el.fileViewerDownload.hidden = false;
+        } else {
+          el.fileViewerDownload.hidden = true;
+        }
+      }
+      if (el.fileViewerOpen) {
+        if (data.kind === "pdf" && data.raw_url) {
+          el.fileViewerOpen.href = data.raw_url;
+          el.fileViewerOpen.hidden = false;
+        } else {
+          el.fileViewerOpen.hidden = true;
+        }
+      }
+
+      const body = el.fileViewerBody;
+      body.replaceChildren();
+
+      if (data.kind === "dir") {
+        body.appendChild(renderViewerDirectory(data));
+      } else if (data.kind === "markdown") {
+        const article = document.createElement("article");
+        article.className = "fv-markdown md";
+        const ctx = createMarkdownContext({ baseDir: data.dir, inViewer: true });
+        article.appendChild(renderMarkdown(data.text || "", ctx));
+        const shelf = buildMediaShelf(ctx);
+        if (shelf) article.appendChild(shelf);
+        if (data.truncated) {
+          const note = document.createElement("p");
+          note.className = "fv-note";
+          note.textContent = "Preview capped at 512 KB. Use Download for the full file.";
+          article.appendChild(note);
+        }
+        body.appendChild(article);
+      } else if (data.kind === "text") {
+        body.appendChild(renderViewerText(data.text || "", target.lineStart, target.lineEnd, Boolean(data.truncated)));
+      } else if (data.kind === "html" && data.sandbox_url) {
+        const note = document.createElement("p");
+        note.className = "fv-note fv-sandbox-note";
+        note.textContent = "Sandboxed static preview (isolated origin — external/relative script fetches are blocked).";
+        const frame = document.createElement("iframe");
+        frame.className = "file-viewer-frame";
+        frame.setAttribute("sandbox", "allow-scripts");
+        frame.setAttribute("referrerpolicy", "no-referrer");
+        frame.title = data.name || "HTML preview";
+        frame.src = data.sandbox_url;
+        body.append(note, frame);
+      } else if (data.kind === "video" && data.raw_url) {
+        const vid = document.createElement("video");
+        vid.className = "file-viewer-video";
+        vid.controls = true;
+        vid.playsInline = true;
+        vid.setAttribute("playsinline", "");
+        vid.preload = "metadata";
+        vid.src = data.raw_url;
+        body.appendChild(vid);
+      } else if (data.kind === "audio" && data.raw_url) {
+        const aud = document.createElement("audio");
+        aud.className = "file-viewer-audio";
+        aud.controls = true;
+        aud.preload = "metadata";
+        aud.src = data.raw_url;
+        body.appendChild(aud);
+      } else if (data.kind === "image" && data.raw_url) {
+        const img = document.createElement("img");
+        img.className = "file-viewer-img";
+        img.src = data.raw_url;
+        img.alt = data.name || "Image preview";
+        img.addEventListener("click", () => {
+          openLightbox(data.raw_url, data.name, img, {
+            path: data.path,
+            dir: data.parent || data.dir,
+            downloadUrl: data.download_url,
+          });
+        });
+        body.appendChild(img);
+      } else if (data.kind === "pdf" && data.raw_url) {
+        const card = document.createElement("div");
+        card.className = "file-viewer-empty";
+        const p = document.createElement("p");
+        p.textContent = "PDF ready to view in your browser's native PDF reader.";
+        const openBtn = document.createElement("a");
+        openBtn.className = "btn btn-primary btn-sm";
+        openBtn.href = data.raw_url;
+        openBtn.target = "_blank";
+        openBtn.rel = "noopener noreferrer";
+        openBtn.textContent = "Open PDF";
+        card.append(p, openBtn);
+        body.appendChild(card);
+      } else {
+        renderViewerError("Binary file — use Download above to open it on your device.");
+      }
+    } catch (err) {
+      if (gen !== fileViewerState.reqGen) return;
+      renderViewerError(err && err.message ? err.message : "Failed to load file preview.");
+    }
+  }
+
   function isComposerModalOpen() {
-    return Boolean(el.newDialog?.open || el.settingsDialog?.open || el.authDialog?.open || (el.lightbox && !el.lightbox.hidden));
+    return Boolean(
+      el.newDialog?.open ||
+      el.settingsDialog?.open ||
+      el.authDialog?.open ||
+      el.fileViewer?.open ||
+      el.lightbox?.open
+    );
   }
 
   function isUnrelatedEditable(target) {
@@ -9456,10 +10287,27 @@
   }
 
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") {
-      if (el.lightbox && !el.lightbox.hidden) {
+    if (el.lightbox?.open) {
+      if (e.key === "Escape") {
         e.preventDefault();
         closeLightbox();
+        return;
+      }
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        stepLightbox(-1);
+        return;
+      }
+      if (e.key === "ArrowRight") {
+        e.preventDefault();
+        stepLightbox(1);
+        return;
+      }
+    }
+    if (e.key === "Escape") {
+      if (el.fileViewer?.open) {
+        e.preventDefault();
+        closeFileViewer();
       } else if (isMobileDrawerLayout() && el.sidebar.classList.contains("open") && !isComposerModalOpen()) {
         e.preventDefault();
         openDrawer(false);
@@ -9531,10 +10379,84 @@
   });
 
   el.lightbox.addEventListener("click", (e) => {
-    if (e.target === el.lightbox || e.target === el.lightboxClose) closeLightbox();
+    if (e.target === el.lightbox || e.target === el.lightboxClose || e.target.classList.contains("lightbox-stage")) {
+      closeLightbox();
+    }
+  });
+  el.lightbox.addEventListener("cancel", (e) => {
+    e.preventDefault();
+    closeLightbox();
   });
   if (el.lightboxClose) {
     el.lightboxClose.addEventListener("click", closeLightbox);
+  }
+  if (el.lightboxPrev) {
+    el.lightboxPrev.addEventListener("click", (e) => {
+      e.stopPropagation();
+      stepLightbox(-1);
+    });
+  }
+  if (el.lightboxNext) {
+    el.lightboxNext.addEventListener("click", (e) => {
+      e.stopPropagation();
+      stepLightbox(1);
+    });
+  }
+  if (el.lightboxFolder) {
+    el.lightboxFolder.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const item = lightboxState.gallery[lightboxState.index];
+      const dir = item && item.dir;
+      if (!dir) return;
+      closeLightbox();
+      openFileViewer({ path: dir, name: fileBaseName(dir), kind: "dir" }, el.lightboxFolder, { pushHistory: false });
+    });
+  }
+  if (el.lightboxImg) {
+    el.lightboxImg.addEventListener("error", () => {
+      if (!el.lightbox.open || !el.lightboxImg.getAttribute("src")) return;
+      el.lightboxImg.hidden = true;
+      if (el.lightboxError) el.lightboxError.hidden = false;
+    });
+  }
+  el.lightbox.addEventListener("touchstart", (e) => {
+    if (!e.touches || e.touches.length !== 1) return;
+    lightboxState.touchStartX = e.touches[0].clientX;
+    lightboxState.touchStartY = e.touches[0].clientY;
+  }, { passive: true });
+  el.lightbox.addEventListener("touchend", (e) => {
+    if (!e.changedTouches || e.changedTouches.length !== 1 || lightboxState.gallery.length <= 1) return;
+    const dx = e.changedTouches[0].clientX - lightboxState.touchStartX;
+    const dy = e.changedTouches[0].clientY - lightboxState.touchStartY;
+    if (Math.abs(dx) >= 48 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+      stepLightbox(dx < 0 ? 1 : -1);
+    }
+  }, { passive: true });
+
+  if (el.fileViewerClose) {
+    el.fileViewerClose.addEventListener("click", closeFileViewer);
+  }
+  if (el.fileViewerBack) {
+    el.fileViewerBack.addEventListener("click", () => {
+      const prev = fileViewerState.history.pop();
+      if (prev) openFileViewer(prev, el.fileViewerBack, { pushHistory: false });
+    });
+  }
+  if (el.fileViewerFolder) {
+    el.fileViewerFolder.addEventListener("click", () => {
+      const folderPath = el.fileViewerFolder.dataset.folderPath || "";
+      if (!folderPath) return;
+      openFileViewer({ path: folderPath, name: fileBaseName(folderPath), kind: "dir" }, el.fileViewerFolder, { pushHistory: true });
+    });
+  }
+  if (el.fileViewer) {
+    el.fileViewer.addEventListener("click", (e) => {
+      if (e.target === el.fileViewer) closeFileViewer();
+    });
+    el.fileViewer.addEventListener("cancel", (e) => {
+      e.preventDefault();
+      closeFileViewer();
+    });
   }
 
   function renderVersionInfo() {

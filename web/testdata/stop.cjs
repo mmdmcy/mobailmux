@@ -69,6 +69,7 @@ async function test(browser) {
     await other.reload();
     await other.waitForFunction(() => document.querySelector("#prompt-input").value === "beta draft");
     await page.click("#btn-sign-out");
+    await page.waitForSelector("#auth-dialog[open]");
     await hide(other);
     assert.deepEqual(await drafts(), [], "sign-out must clear drafts across tabs");
     assert.deepEqual(errors, []);

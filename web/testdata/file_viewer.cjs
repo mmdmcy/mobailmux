@@ -1,0 +1,119 @@
+const assert = require("node:assert/strict");
+const { chromium } = require("playwright-core");
+const [url, sessionId] = process.argv.slice(2);
+const token = require("node:fs").readFileSync(0, "utf8").trim();
+
+async function test(browser) {
+  const context = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    serviceWorkers: "block",
+    extraHTTPHeaders: { Authorization: "Bearer " + token },
+  });
+  const page = await context.newPage();
+  page.setDefaultTimeout(6000);
+  const errors = [];
+  page.on("pageerror", err => errors.push(err.message));
+
+  await page.goto(url);
+  await page.waitForSelector(".session-item", { state: "attached" });
+  if (!(await page.locator(".msg-media-shelf").count())) {
+    await page.click("#btn-menu");
+    await page.locator(".session-item", { hasText: "Visual test" }).first().click();
+  }
+
+  // 1. Verify inline clickable file links and visual media shelf render on mobile.
+  await page.waitForSelector(".msg-media-shelf");
+  await page.waitForSelector(".media-card--image img");
+  await page.waitForSelector(".media-card--video video");
+  await page.waitForSelector(".media-card--html .media-card-html-btn");
+
+  const shelfStats = await page.evaluate(() => {
+    const imgs = Array.from(document.querySelectorAll(".media-card--image img"));
+    const vid = document.querySelector(".media-card--video video");
+    return {
+      imgCount: imgs.length,
+      imgsLoaded: imgs.every((im) => im.complete && im.naturalWidth > 0),
+      vidPlaysInline: Boolean(vid && vid.hasAttribute("playsinline")),
+      vidPreload: vid ? vid.getAttribute("preload") : "",
+      noOverflow: document.documentElement.scrollWidth <= window.innerWidth + 1,
+    };
+  });
+  assert.equal(shelfStats.imgCount, 2, "expected 2 image cards in media shelf");
+  assert.equal(shelfStats.imgsLoaded, true, "expected image thumbnails to load cleanly");
+  assert.equal(shelfStats.vidPlaysInline, true, "video must set playsinline for iPhone");
+  assert.equal(shelfStats.vidPreload, "metadata", "video must use preload=metadata");
+  assert.equal(shelfStats.noOverflow, true, "mobile layout must not overflow horizontally");
+
+  // 2. Open image lightbox, advance gallery, then jump to parent folder.
+  await page.click(".media-card--image .media-card-img-btn");
+  await page.waitForSelector("#lightbox[open]");
+  assert.equal(await page.textContent("#lightbox-counter"), "1 / 2");
+  await page.click("#lightbox-next");
+  assert.equal(await page.textContent("#lightbox-counter"), "2 / 2");
+  await page.click("#lightbox-folder");
+
+  // 3. Folder viewer opens and clicking a thumbnail opens lightbox ABOVE the dialog.
+  await page.waitForSelector("#file-viewer[open] .fv-thumb");
+  await page.click("#file-viewer .fv-thumb");
+  await page.waitForSelector("#lightbox[open]");
+  await page.click("#lightbox-close");
+  await page.waitForFunction(() => !document.getElementById("lightbox").open);
+  assert.equal(await page.evaluate(() => document.getElementById("file-viewer").open), true);
+  await page.click("#file-viewer-close");
+  await page.waitForFunction(() => !document.getElementById("file-viewer").open);
+
+  // 4. Open Markdown report, follow relative link to standalone HTML sandbox.
+  await page.click('.file-link-btn[data-file-kind="markdown"]');
+  await page.waitForSelector("#file-viewer[open] .fv-markdown h1");
+  assert.equal((await page.textContent("#file-viewer .fv-markdown h1")).trim(), "Audit");
+  await page.click('#file-viewer .fv-markdown .file-link-btn[data-file-kind="html"]');
+  await page.waitForSelector("#file-viewer iframe.file-viewer-frame");
+  const frameHandle = await page.$("#file-viewer iframe.file-viewer-frame");
+  const frame = await frameHandle.contentFrame();
+  await frame.waitForSelector("h1");
+  const sandboxCheck = await frame.evaluate(() => {
+    let parentBlocked = false;
+    try {
+      void window.parent.document.title;
+    } catch {
+      parentBlocked = true;
+    }
+    return {
+      heading: document.querySelector("h1")?.textContent || "",
+      origin: window.origin,
+      parentBlocked,
+      scriptRan: window.__demoRan === true,
+    };
+  });
+  assert.equal(sandboxCheck.heading, "Demo");
+  assert.equal(sandboxCheck.origin, "null", "sandboxed HTML must have opaque null origin");
+  assert.equal(sandboxCheck.parentBlocked, true, "sandboxed HTML must not access parent DOM");
+  assert.equal(sandboxCheck.scriptRan, true, "standalone inline script should run inside opaque sandbox");
+
+  // Back button returns to Markdown report.
+  await page.click("#file-viewer-back");
+  await page.waitForSelector("#file-viewer .fv-markdown h1");
+  await page.click("#file-viewer-close");
+
+  // 5. Restricted secret path shows error and never leaks secret contents.
+  await page.click('.file-link-btn[title$=".env"]');
+  await page.waitForSelector("#file-viewer[open] .file-viewer-empty");
+  const errBody = await page.textContent("#file-viewer-body");
+  assert.ok(!errBody.includes("SECRET=123"), "secret contents must never appear");
+  await page.click("#file-viewer-close");
+
+  assert.deepEqual(errors, [], "expected zero page errors");
+  await context.close();
+}
+
+(async () => {
+  const browser = await chromium.launch();
+  try {
+    await test(browser);
+  } finally {
+    await browser.close();
+  }
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

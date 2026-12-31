@@ -50,7 +50,7 @@ func shouldBypassGzip(r *http.Request) bool {
 		return true
 	}
 	p := r.URL.Path
-	if p == "/api/health" || strings.HasPrefix(p, "/api/uploads/") || strings.HasSuffix(p, ".png") {
+	if p == "/api/health" || strings.HasPrefix(p, "/api/uploads/") || p == "/api/files/raw" || r.Header.Get("Range") != "" || strings.HasSuffix(p, ".png") {
 		return true
 	}
 	if strings.HasPrefix(p, "/api/sessions/") && strings.HasSuffix(p, "/send") {

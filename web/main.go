@@ -48,9 +48,12 @@ type server struct {
 	hostName           string
 	staticDevices      []DeviceLink
 	devicesFile        string
-	sessions           *SessionStore
-	uploads            *UploadStore
-	runs               *RunManager
+	sessions                     *SessionStore
+	uploads                      *UploadStore
+	runs                         *RunManager
+	fileRoots                    []string
+	fileBlocked                  []string
+	disableDefaultAgentFileRoots bool
 	agyBin             string
 	codexBin           string
 	grokBin            string
@@ -298,6 +301,7 @@ func main() {
 	initToken := flag.Bool("init-token", false, "Create token file if missing, print its path, and exit")
 	dataDir := flag.String("data-dir", envOr("MBX_WEB_DATA_DIR", defData), "Directory for sessions, history, and uploads")
 	rootsFlag := flag.String("roots", envOr("MBX_WEB_ROOTS", defRoots), "Comma-separated allowed workspace root directories")
+	fileRootsFlag := flag.String("file-roots", envOr("MBX_WEB_FILE_ROOTS", ""), "Optional comma-separated extra read-only root directories for the file/media viewer")
 	agyBin := flag.String("agy-bin", envOr("MBX_WEB_AGY_BIN", "agy"), "Path or name of the agy CLI binary")
 	codexBin := flag.String("codex-bin", envOr("MBX_WEB_CODEX_BIN", "codex"), "Path or name of the codex CLI binary")
 	grokBin := flag.String("grok-bin", envOr("MBX_WEB_GROK_BIN", "grok"), "Path or name of the grok CLI binary")
@@ -374,6 +378,19 @@ func main() {
 			roots = append(roots, trimmed)
 		}
 	}
+	var fileRoots []string
+	for _, part := range strings.Split(*fileRootsFlag, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			fileRoots = append(fileRoots, trimmed)
+		}
+	}
+	var fileBlocked []string
+	if strings.TrimSpace(*tokenFile) != "" {
+		fileBlocked = append(fileBlocked, *tokenFile)
+	}
+	if strings.TrimSpace(*oidcClientSecretFile) != "" {
+		fileBlocked = append(fileBlocked, *oidcClientSecretFile)
+	}
 	sessions, err := newSessionStore(*dataDir, roots)
 	if err != nil {
 		log.Fatalf("init session store: %v", err)
@@ -393,6 +410,8 @@ func main() {
 		sessions:           sessions,
 		uploads:            uploads,
 		runs:               newRunManager(),
+		fileRoots:          fileRoots,
+		fileBlocked:        fileBlocked,
 		agyBin:             *agyBin,
 		codexBin:           *codexBin,
 		grokBin:            *grokBin,
@@ -536,6 +555,9 @@ func (s *server) handler() http.Handler {
 
 	mux.HandleFunc("POST /api/upload", s.auth.require(s.uploads.handleUpload))
 	mux.HandleFunc("GET /api/uploads/{id}", s.auth.require(s.uploads.handleGet))
+	mux.HandleFunc("GET /api/files/raw", s.auth.require(s.handleFileRaw))
+	mux.HandleFunc("GET /api/files/sandbox", s.auth.require(s.handleFileSandbox))
+	mux.HandleFunc("GET /api/files/preview", s.auth.require(s.handleFilePreview))
 
 	sub, err := fs.Sub(staticFS, "static")
 	if err != nil {
@@ -774,6 +796,7 @@ func (s *server) handleMeta(w http.ResponseWriter, r *http.Request) {
 		"devices":          s.resolveDevices(),
 		"harnesses":        harnesses,
 		"roots":            s.sessions.roots(),
+		"files_enabled":    len(s.allowedFileRoots()) > 0,
 		"dirs":             dirs,
 		"workspace_groups": workspaceGroups,
 	})

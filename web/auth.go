@@ -236,7 +236,7 @@ const (
 	// webAppVersion uses MAJOR.MINOR.PATCH (SemVer / Minecraft style):
 	// bump PATCH on fixes/small tweaks, MINOR on feature milestones, MAJOR on breaking overhauls.
 	// The 7-char git hash is appended automatically (e.g. 1.0.51.abc1234).
-	webAppVersion         = "1.3.11"
+	webAppVersion         = "1.4.0"
 	shellTokenPlaceholder = "__MBX_SHELL__"
 	bootScriptPlaceholder = "__MBX_BOOT_SCRIPT__"
 )
@@ -341,7 +341,7 @@ func securityHeaders(next http.Handler) http.Handler {
 	if bootCSP != "" {
 		scriptSrc += " " + bootCSP
 	}
-	csp := "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src " + scriptSrc + "; connect-src 'self'; frame-ancestors 'none'"
+	csp := "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src " + scriptSrc + "; connect-src 'self'; frame-src 'self'; frame-ancestors 'none'"
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")

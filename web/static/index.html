@@ -351,10 +351,50 @@
     </div>
   </dialog>
 
-  <div id="lightbox" class="lightbox" role="dialog" aria-modal="true" aria-label="Image preview" hidden>
-    <button id="lightbox-close" class="lightbox-close" type="button" aria-label="Close image preview">Close</button>
-    <img id="lightbox-img" src="" alt="Attached preview">
-  </div>
+  <dialog id="file-viewer" class="modal file-viewer-modal" aria-labelledby="file-viewer-title">
+    <div class="modal-card file-viewer-card">
+      <div class="file-viewer-head">
+        <div class="file-viewer-head-left">
+          <button id="file-viewer-back" class="icon-btn file-viewer-back" type="button" title="Back" aria-label="Go back" hidden>
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+          </button>
+          <div class="file-viewer-titles">
+            <h2 id="file-viewer-title" class="file-viewer-title">File preview</h2>
+            <p id="file-viewer-meta" class="file-viewer-meta"></p>
+          </div>
+        </div>
+        <div class="file-viewer-actions">
+          <button id="file-viewer-folder" class="btn btn-ghost btn-sm" type="button" hidden>Folder</button>
+          <a id="file-viewer-open" class="btn btn-ghost btn-sm" href="#" target="_blank" rel="noopener noreferrer" hidden>Open</a>
+          <a id="file-viewer-download" class="btn btn-ghost btn-sm" href="#" download hidden>Download</a>
+          <button id="file-viewer-close" class="icon-btn" type="button" aria-label="Close file preview">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+      </div>
+      <div id="file-viewer-body" class="file-viewer-body"></div>
+    </div>
+  </dialog>
+
+  <dialog id="lightbox" class="lightbox" aria-label="Image preview">
+    <div class="lightbox-bar">
+      <div class="lightbox-bar-info">
+        <span id="lightbox-caption" class="lightbox-caption"></span>
+        <span id="lightbox-counter" class="lightbox-counter" hidden></span>
+      </div>
+      <div class="lightbox-bar-actions">
+        <button id="lightbox-folder" class="lightbox-action" type="button" hidden>Folder</button>
+        <a id="lightbox-download" class="lightbox-action" href="#" download hidden>Download</a>
+        <button id="lightbox-close" class="lightbox-close" type="button" aria-label="Close image preview">Close</button>
+      </div>
+    </div>
+    <div class="lightbox-stage">
+      <button id="lightbox-prev" class="lightbox-nav lightbox-prev" type="button" aria-label="Previous image" hidden>‹</button>
+      <img id="lightbox-img" src="" alt="Attached preview">
+      <p id="lightbox-error" class="lightbox-error" hidden>Image preview unavailable.</p>
+      <button id="lightbox-next" class="lightbox-nav lightbox-next" type="button" aria-label="Next image" hidden>›</button>
+    </div>
+  </dialog>
 
   <script id="mbx-app-script" src="/app.js?v=__MBX_SHELL__" defer></script>
   <script id="mbx-boot">__MBX_BOOT_SCRIPT__</script>
