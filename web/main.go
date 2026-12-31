@@ -20,6 +20,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"mobailmux/web/aiview"
 )
 
 const reloadFlushGrace = 350 * time.Millisecond
@@ -558,6 +560,12 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("GET /api/files/raw", s.auth.require(s.handleFileRaw))
 	mux.HandleFunc("GET /api/files/sandbox", s.auth.require(s.handleFileSandbox))
 	mux.HandleFunc("GET /api/files/preview", s.auth.require(s.handleFilePreview))
+	mux.HandleFunc("GET /aiview.js", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("v") != "" {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		}
+		aiview.ServeViewerJS(w, r)
+	})
 
 	sub, err := fs.Sub(staticFS, "static")
 	if err != nil {

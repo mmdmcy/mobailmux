@@ -19,6 +19,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"mobailmux/web/aiview"
 )
 
 const (
@@ -236,7 +238,7 @@ const (
 	// webAppVersion uses MAJOR.MINOR.PATCH (SemVer / Minecraft style):
 	// bump PATCH on fixes/small tweaks, MINOR on feature milestones, MAJOR on breaking overhauls.
 	// The 7-char git hash is appended automatically (e.g. 1.0.51.abc1234).
-	webAppVersion         = "1.4.1"
+	webAppVersion         = "1.4.2"
 	shellTokenPlaceholder = "__MBX_SHELL__"
 	bootScriptPlaceholder = "__MBX_BOOT_SCRIPT__"
 )
@@ -273,6 +275,10 @@ func embeddedAssetsHash() string {
 			h.Write(raw)
 			h.Write([]byte{0})
 		}
+		h.Write([]byte("aiview/viewer.js"))
+		h.Write([]byte{0})
+		h.Write(aiview.ViewerJS())
+		h.Write([]byte{0})
 		assetsHashVal = hex.EncodeToString(h.Sum(nil))[:7]
 	})
 	return assetsHashVal

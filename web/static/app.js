@@ -1874,110 +1874,13 @@
     return drop > 0 ? line.slice(drop) : line;
   }
 
-  // --- Local file/media link parsing and safe viewer helpers ---
-  const FILE_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".svg"]);
-  const FILE_VIDEO_EXTS = new Set([".mp4", ".m4v", ".webm", ".mov"]);
-  const FILE_AUDIO_EXTS = new Set([".mp3", ".wav", ".m4a", ".ogg"]);
-  const FILE_HTML_EXTS = new Set([".html", ".htm"]);
-  const FILE_MD_EXTS = new Set([".md", ".markdown"]);
-  const FILE_TEXT_EXTS = new Set([
-    ".txt", ".log", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".csv", ".tsv", ".xml", ".ini", ".conf",
-    ".go", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".css", ".scss", ".py", ".rb", ".rs", ".c", ".h",
-    ".cpp", ".hpp", ".java", ".kt", ".swift", ".sh", ".bash", ".zsh", ".fish", ".sql", ".diff", ".patch",
-  ]);
+  // --- Local file/media link parsing and safe viewer helpers (backed by shared /aiview.js) ---
   const MEDIA_SHELF_INITIAL_LIMIT = 6;
-
-  function fileExtLower(p) {
-    const base = String(p || "").split("/").pop() || "";
-    const idx = base.lastIndexOf(".");
-    return idx > 0 ? base.slice(idx).toLowerCase() : "";
-  }
-
-  function fileDirName(p) {
-    const clean = String(p || "").replace(/\/+$/, "");
-    const idx = clean.lastIndexOf("/");
-    return idx > 0 ? clean.slice(0, idx) : "";
-  }
-
-  function fileBaseName(p) {
-    const clean = String(p || "").replace(/\/+$/, "");
-    const idx = clean.lastIndexOf("/");
-    return idx >= 0 ? clean.slice(idx + 1) : clean;
-  }
-
-  function classifyLocalPathKind(p) {
-    if (!p) return "file";
-    if (p.endsWith("/")) return "dir";
-    const ext = fileExtLower(p);
-    if (FILE_IMAGE_EXTS.has(ext)) return "image";
-    if (FILE_VIDEO_EXTS.has(ext)) return "video";
-    if (FILE_AUDIO_EXTS.has(ext)) return "audio";
-    if (FILE_HTML_EXTS.has(ext)) return "html";
-    if (FILE_MD_EXTS.has(ext)) return "markdown";
-    if (ext === ".pdf") return "pdf";
-    if (FILE_TEXT_EXTS.has(ext)) return "text";
-    return "file";
-  }
-
-  function parseLineFragment(frag) {
-    if (!frag) return { lineStart: 0, lineEnd: 0 };
-    const m = frag.match(/^L(\d+)(?:-L?(\d+))?$/i);
-    if (!m) return { lineStart: 0, lineEnd: 0 };
-    const s = parseInt(m[1], 10) || 0;
-    const e = m[2] ? (parseInt(m[2], 10) || s) : s;
-    return { lineStart: s, lineEnd: Math.max(s, e) };
-  }
-
-  function parseLocalFileTarget(rawUrl, baseDir = "") {
-    if (!rawUrl) return null;
-    const trimmed = String(rawUrl).trim();
-    if (!trimmed || trimmed.startsWith("#")) return null;
-
-    let pathPart = "";
-    let base = "";
-    let frag = "";
-    if (/^file:\/\//i.test(trimmed)) {
-      const rest = trimmed.replace(/^file:\/\//i, "");
-      const hashIdx = rest.indexOf("#");
-      const rawPath = hashIdx >= 0 ? rest.slice(0, hashIdx) : rest;
-      frag = hashIdx >= 0 ? rest.slice(hashIdx + 1) : "";
-      try {
-        pathPart = decodeURIComponent(rawPath);
-      } catch {
-        pathPart = rawPath;
-      }
-      if (!pathPart.startsWith("/")) return null;
-    } else if (baseDir && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) && !trimmed.startsWith("//")) {
-      const hashIdx = trimmed.indexOf("#");
-      const rawPath = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
-      frag = hashIdx >= 0 ? trimmed.slice(hashIdx + 1) : "";
-      try {
-        pathPart = decodeURIComponent(rawPath);
-      } catch {
-        pathPart = rawPath;
-      }
-      if (!pathPart) return null;
-      if (!pathPart.startsWith("/")) {
-        base = baseDir;
-      }
-    } else {
-      return null;
-    }
-
-    const { lineStart, lineEnd } = parseLineFragment(frag);
-    const kind = classifyLocalPathKind(pathPart);
-    const key = base ? `${base}\0${pathPart}` : pathPart;
-    return {
-      key,
-      path: pathPart,
-      base,
-      dir: base || fileDirName(pathPart),
-      name: fileBaseName(pathPart) || pathPart,
-      kind,
-      lineStart,
-      lineEnd,
-    };
-  }
+  const aiView = () => globalThis.AIView || {};
+  const fileBaseName = (p) => (aiView().fileBaseName ? aiView().fileBaseName(p) : String(p || "").split("/").pop() || "");
+  const parseLocalFileTarget = (rawUrl, baseDir = "") => (aiView().parseLocalFileTarget ? aiView().parseLocalFileTarget(rawUrl, baseDir) : null);
+  const formatByteSize = (bytes) => (aiView().formatByteSize ? aiView().formatByteSize(bytes) : `${Number(bytes) || 0} B`);
+  const fileKindGlyph = (kind) => (aiView().fileKindGlyph ? aiView().fileKindGlyph(kind) : "FILE");
 
   function buildFileAPIURL(endpoint, target, extraParams = null) {
     const params = new URLSearchParams();
@@ -1989,28 +1892,6 @@
       }
     }
     return `/api/files/${endpoint}?${params.toString()}`;
-  }
-
-  function formatByteSize(bytes) {
-    const n = Number(bytes) || 0;
-    if (n < 1024) return `${n} B`;
-    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-    if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
-    return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-  }
-
-  function fileKindGlyph(kind) {
-    switch (kind) {
-      case "image": return "IMG";
-      case "video": return "▶";
-      case "audio": return "♪";
-      case "html": return "</>";
-      case "markdown": return "MD";
-      case "pdf": return "PDF";
-      case "dir": return "DIR";
-      case "text": return "TXT";
-      default: return "FILE";
-    }
   }
 
   function createMarkdownContext(opts = {}) {
@@ -9832,24 +9713,8 @@
   const lightboxState = {
     gallery: [],
     index: 0,
-    touchActive: false,
-    touchInvalid: false,
-    touchId: null,
-    touchStartX: 0,
-    touchStartY: 0,
-    touchStartAt: 0,
-    lastMultiTouchAt: 0,
+    swipe: null,
   };
-
-  function isViewportZoomed() {
-    return Boolean(window.visualViewport && Number(window.visualViewport.scale) > 1.02);
-  }
-
-  function resetLightboxTouch(invalidate = false) {
-    lightboxState.touchActive = false;
-    lightboxState.touchId = null;
-    if (invalidate) lightboxState.touchInvalid = true;
-  }
 
   function renderLightboxCurrent() {
     const item = lightboxState.gallery[lightboxState.index];
@@ -9915,9 +9780,7 @@
     el.lightboxImg.src = "";
     lightboxState.gallery = [];
     lightboxState.index = 0;
-    lightboxState.touchActive = false;
-    lightboxState.touchInvalid = false;
-    lightboxState.touchId = null;
+    lightboxState.swipe?.reset();
     const target = state.lightboxReturnFocus;
     state.lightboxReturnFocus = null;
     if (target && typeof target.focus === "function") target.focus();
@@ -10437,77 +10300,13 @@
       if (el.lightboxError) el.lightboxError.hidden = false;
     });
   }
-  el.lightbox.addEventListener("touchstart", (e) => {
-    const touches = e.touches;
-    if (!touches || touches.length === 0) return;
-    if (touches.length > 1) {
-      // Any multi-touch (pinch-to-zoom) invalidates gallery swipe until all fingers lift.
-      lightboxState.lastMultiTouchAt = Date.now();
-      resetLightboxTouch(true);
-      return;
-    }
-    if (lightboxState.gallery.length <= 1 || isViewportZoomed()) {
-      resetLightboxTouch(true);
-      return;
-    }
-    if (Date.now() - lightboxState.lastMultiTouchAt < 400) {
-      resetLightboxTouch(true);
-      return;
-    }
-    const target = e.target instanceof Element ? e.target : null;
-    if (!target || !target.closest(".lightbox-stage") || target.closest("button, a")) {
-      resetLightboxTouch(false);
-      return;
-    }
-    const t = touches[0];
-    lightboxState.touchActive = true;
-    lightboxState.touchInvalid = false;
-    lightboxState.touchId = t.identifier;
-    lightboxState.touchStartX = t.clientX;
-    lightboxState.touchStartY = t.clientY;
-    lightboxState.touchStartAt = Date.now();
-  }, { passive: true });
-  el.lightbox.addEventListener("touchmove", (e) => {
-    if (e.touches && e.touches.length > 1) {
-      lightboxState.lastMultiTouchAt = Date.now();
-      resetLightboxTouch(true);
-    } else if (isViewportZoomed()) {
-      resetLightboxTouch(true);
-    }
-  }, { passive: true });
-  el.lightbox.addEventListener("touchcancel", () => {
-    resetLightboxTouch(true);
-  }, { passive: true });
-  el.lightbox.addEventListener("touchend", (e) => {
-    const remaining = e.touches ? e.touches.length : 0;
-    if (remaining > 0) {
-      // One finger lifted while another is still down (end of pinch): never swipe.
-      lightboxState.lastMultiTouchAt = Date.now();
-      resetLightboxTouch(true);
-      return;
-    }
-    const wasActive = lightboxState.touchActive;
-    const wasInvalid = lightboxState.touchInvalid;
-    const trackedId = lightboxState.touchId;
-    const startX = lightboxState.touchStartX;
-    const startY = lightboxState.touchStartY;
-    const startAt = lightboxState.touchStartAt;
-    lightboxState.touchActive = false;
-    lightboxState.touchInvalid = false;
-    lightboxState.touchId = null;
-
-    if (!wasActive || wasInvalid || lightboxState.gallery.length <= 1 || isViewportZoomed()) return;
-    if (Date.now() - lightboxState.lastMultiTouchAt < 400) return;
-    if (Date.now() - startAt > 650) return;
-    const changed = e.changedTouches ? Array.from(e.changedTouches) : [];
-    const match = changed.find((t) => t.identifier === trackedId);
-    if (!match) return;
-    const dx = match.clientX - startX;
-    const dy = match.clientY - startY;
-    if (Math.abs(dx) >= 64 && Math.abs(dx) > Math.abs(dy) * 1.5) {
-      stepLightbox(dx < 0 ? 1 : -1);
-    }
-  }, { passive: true });
+  if (aiView().attachSwipeNav) {
+    lightboxState.swipe = aiView().attachSwipeNav(el.lightbox, {
+      stageSelector: ".lightbox-stage",
+      canSwipe: () => Boolean(el.lightbox.open && lightboxState.gallery.length > 1),
+      onStep: (delta) => stepLightbox(delta),
+    });
+  }
 
   if (el.fileViewerClose) {
     el.fileViewerClose.addEventListener("click", closeFileViewer);
