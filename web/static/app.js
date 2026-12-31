@@ -9832,9 +9832,24 @@
   const lightboxState = {
     gallery: [],
     index: 0,
+    touchActive: false,
+    touchInvalid: false,
+    touchId: null,
     touchStartX: 0,
     touchStartY: 0,
+    touchStartAt: 0,
+    lastMultiTouchAt: 0,
   };
+
+  function isViewportZoomed() {
+    return Boolean(window.visualViewport && Number(window.visualViewport.scale) > 1.02);
+  }
+
+  function resetLightboxTouch(invalidate = false) {
+    lightboxState.touchActive = false;
+    lightboxState.touchId = null;
+    if (invalidate) lightboxState.touchInvalid = true;
+  }
 
   function renderLightboxCurrent() {
     const item = lightboxState.gallery[lightboxState.index];
@@ -9900,6 +9915,9 @@
     el.lightboxImg.src = "";
     lightboxState.gallery = [];
     lightboxState.index = 0;
+    lightboxState.touchActive = false;
+    lightboxState.touchInvalid = false;
+    lightboxState.touchId = null;
     const target = state.lightboxReturnFocus;
     state.lightboxReturnFocus = null;
     if (target && typeof target.focus === "function") target.focus();
@@ -10420,15 +10438,73 @@
     });
   }
   el.lightbox.addEventListener("touchstart", (e) => {
-    if (!e.touches || e.touches.length !== 1) return;
-    lightboxState.touchStartX = e.touches[0].clientX;
-    lightboxState.touchStartY = e.touches[0].clientY;
+    const touches = e.touches;
+    if (!touches || touches.length === 0) return;
+    if (touches.length > 1) {
+      // Any multi-touch (pinch-to-zoom) invalidates gallery swipe until all fingers lift.
+      lightboxState.lastMultiTouchAt = Date.now();
+      resetLightboxTouch(true);
+      return;
+    }
+    if (lightboxState.gallery.length <= 1 || isViewportZoomed()) {
+      resetLightboxTouch(true);
+      return;
+    }
+    if (Date.now() - lightboxState.lastMultiTouchAt < 400) {
+      resetLightboxTouch(true);
+      return;
+    }
+    const target = e.target instanceof Element ? e.target : null;
+    if (!target || !target.closest(".lightbox-stage") || target.closest("button, a")) {
+      resetLightboxTouch(false);
+      return;
+    }
+    const t = touches[0];
+    lightboxState.touchActive = true;
+    lightboxState.touchInvalid = false;
+    lightboxState.touchId = t.identifier;
+    lightboxState.touchStartX = t.clientX;
+    lightboxState.touchStartY = t.clientY;
+    lightboxState.touchStartAt = Date.now();
+  }, { passive: true });
+  el.lightbox.addEventListener("touchmove", (e) => {
+    if (e.touches && e.touches.length > 1) {
+      lightboxState.lastMultiTouchAt = Date.now();
+      resetLightboxTouch(true);
+    } else if (isViewportZoomed()) {
+      resetLightboxTouch(true);
+    }
+  }, { passive: true });
+  el.lightbox.addEventListener("touchcancel", () => {
+    resetLightboxTouch(true);
   }, { passive: true });
   el.lightbox.addEventListener("touchend", (e) => {
-    if (!e.changedTouches || e.changedTouches.length !== 1 || lightboxState.gallery.length <= 1) return;
-    const dx = e.changedTouches[0].clientX - lightboxState.touchStartX;
-    const dy = e.changedTouches[0].clientY - lightboxState.touchStartY;
-    if (Math.abs(dx) >= 48 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+    const remaining = e.touches ? e.touches.length : 0;
+    if (remaining > 0) {
+      // One finger lifted while another is still down (end of pinch): never swipe.
+      lightboxState.lastMultiTouchAt = Date.now();
+      resetLightboxTouch(true);
+      return;
+    }
+    const wasActive = lightboxState.touchActive;
+    const wasInvalid = lightboxState.touchInvalid;
+    const trackedId = lightboxState.touchId;
+    const startX = lightboxState.touchStartX;
+    const startY = lightboxState.touchStartY;
+    const startAt = lightboxState.touchStartAt;
+    lightboxState.touchActive = false;
+    lightboxState.touchInvalid = false;
+    lightboxState.touchId = null;
+
+    if (!wasActive || wasInvalid || lightboxState.gallery.length <= 1 || isViewportZoomed()) return;
+    if (Date.now() - lightboxState.lastMultiTouchAt < 400) return;
+    if (Date.now() - startAt > 650) return;
+    const changed = e.changedTouches ? Array.from(e.changedTouches) : [];
+    const match = changed.find((t) => t.identifier === trackedId);
+    if (!match) return;
+    const dx = match.clientX - startX;
+    const dy = match.clientY - startY;
+    if (Math.abs(dx) >= 64 && Math.abs(dx) > Math.abs(dy) * 1.5) {
       stepLightbox(dx < 0 ? 1 : -1);
     }
   }, { passive: true });

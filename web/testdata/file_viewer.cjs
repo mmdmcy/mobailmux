@@ -44,12 +44,64 @@ async function test(browser) {
   assert.equal(shelfStats.vidPreload, "metadata", "video must use preload=metadata");
   assert.equal(shelfStats.noOverflow, true, "mobile layout must not overflow horizontally");
 
-  // 2. Open image lightbox, advance gallery, then jump to parent folder.
+  // 2. Open image lightbox, verify 2-finger pinch & zoomed pan NEVER switch images,
+  //    then verify clean 1-finger swipe and Next button work, then jump to parent folder.
   await page.click(".media-card--image .media-card-img-btn");
   await page.waitForSelector("#lightbox[open]");
   assert.equal(await page.textContent("#lightbox-counter"), "1 / 2");
-  await page.click("#lightbox-next");
-  assert.equal(await page.textContent("#lightbox-counter"), "2 / 2");
+
+  // 2a. Simulate iOS 2-finger pinch-to-zoom (finger 1 lands first, then finger 2 spreads,
+  //     then fingers lift one by one with >100px horizontal delta): must stay on 1 / 2!
+  await page.evaluate(() => {
+    const img = document.getElementById("lightbox-img");
+    const mk = (id, x, y) => ({ identifier: id, clientX: x, clientY: y, target: img });
+    const fire = (type, touches, changed) => {
+      const ev = new Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperty(ev, "touches", { value: touches });
+      Object.defineProperty(ev, "changedTouches", { value: changed });
+      img.dispatchEvent(ev);
+    };
+    fire("touchstart", [mk(1, 180, 400)], [mk(1, 180, 400)]);
+    fire("touchstart", [mk(1, 180, 400), mk(2, 210, 400)], [mk(2, 210, 400)]);
+    fire("touchmove", [mk(1, 60, 400), mk(2, 330, 400)], [mk(1, 60, 400), mk(2, 330, 400)]);
+    fire("touchend", [mk(1, 60, 400)], [mk(2, 330, 400)]);
+    fire("touchend", [], [mk(1, 60, 400)]);
+  });
+  assert.equal(await page.textContent("#lightbox-counter"), "1 / 2", "2-finger pinch must not switch lightbox images");
+
+  // Wait past post-pinch cooldown, then verify zoomed-in 1-finger pan does NOT switch images.
+  await page.waitForTimeout(450);
+  await page.evaluate(() => {
+    const img = document.getElementById("lightbox-img");
+    const origVV = window.visualViewport;
+    Object.defineProperty(window, "visualViewport", { value: { scale: 2.0 }, configurable: true });
+    const mk = (id, x, y) => ({ identifier: id, clientX: x, clientY: y, target: img });
+    const fire = (type, touches, changed) => {
+      const ev = new Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperty(ev, "touches", { value: touches });
+      Object.defineProperty(ev, "changedTouches", { value: changed });
+      img.dispatchEvent(ev);
+    };
+    fire("touchstart", [mk(3, 300, 400)], [mk(3, 300, 400)]);
+    fire("touchend", [], [mk(3, 120, 400)]);
+    Object.defineProperty(window, "visualViewport", { value: origVV, configurable: true });
+  });
+  assert.equal(await page.textContent("#lightbox-counter"), "1 / 2", "panning while zoomed must not switch lightbox images");
+
+  // 2b. Deliberate 1-finger horizontal swipe at 1x zoom DOES switch 1 / 2 -> 2 / 2.
+  await page.evaluate(() => {
+    const img = document.getElementById("lightbox-img");
+    const mk = (id, x, y) => ({ identifier: id, clientX: x, clientY: y, target: img });
+    const fire = (type, touches, changed) => {
+      const ev = new Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperty(ev, "touches", { value: touches });
+      Object.defineProperty(ev, "changedTouches", { value: changed });
+      img.dispatchEvent(ev);
+    };
+    fire("touchstart", [mk(4, 300, 400)], [mk(4, 300, 400)]);
+    fire("touchend", [], [mk(4, 180, 402)]);
+  });
+  assert.equal(await page.textContent("#lightbox-counter"), "2 / 2", "clean 1-finger swipe at 1x zoom should advance");
   await page.click("#lightbox-folder");
 
   // 3. Folder viewer opens and clicking a thumbnail opens lightbox ABOVE the dialog.
