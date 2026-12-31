@@ -98,7 +98,7 @@ alice@laptop ~/projects/site %
 Turning the phone sideways switches to the sidebar and back. To keep one
 layout, run `mbx config layout side` or `mbx config layout top`; to show the
 program instead of the folder, `mbx config tab-label program` (see
-[Settings](#settings)).
+[settings.md](settings.md)).
 
 - Tap or click a slot to show it. `+ new` (or `+` on the tab row) creates the
   next empty slot.

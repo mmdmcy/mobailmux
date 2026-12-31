@@ -43,9 +43,9 @@ mbx status                 # inspect all ten terminals from outside tmux
 `commands/install.sh --copy` installs a standalone copy. The full command list is in [docs/usage.md](docs/usage.md).
 
 
-## Build
+## Build and check
 
-Nothing to build. Before a change:
+The `mbx` CLI is plain Bash; `web/` builds `mbx-web` and `desktop/` builds `mbx-app`. Before a change:
 
 ```sh
 bash -n commands/bin/mbx
@@ -53,6 +53,8 @@ python3 -m unittest discover -s tests -v
 shellcheck commands/bin/mbx commands/install.sh
 (cd web && node --check static/app.js && go vet ./... && go test -race ./...)
 ```
+
+`.githooks/pre-commit` also runs `writing-docs/scripts/doc_check.py` (when `myskills` is checked out beside this repo or at `~/myskills`).
 
 
 ## License

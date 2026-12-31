@@ -18,9 +18,10 @@ go test -race ./...
 
 ### Shared vendored packages (`web/aiview` and `web/harness`)
 
-`web/aiview` (safe local file/media preview endpoints and embedded `/aiview.js`) and `web/harness` (local CLI model discovery, flag builders, NDJSON parsers, and process-group turn runner) are vendored zero-dependency packages synced from the sibling `aiview` repository, tracked by `aiview.sha256` and `harness.sha256`. Sync or verify zero drift from `aiview`:
+`web/aiview` (safe local file/media preview endpoints and embedded `/aiview.js`) and `web/harness` (local CLI model discovery, flag builders, NDJSON parsers, and process-group turn runner) are vendored zero-dependency packages synced from the sibling `aiview` repository, tracked by `aiview.sha256` and `harness.sha256`. From the sibling `aiview` checkout (`cd ../aiview`), check drift (or omit `--check` to sync):
 
 ```bash
+cd ../aiview
 go run ./cmd/aiview-sync --part files --check --to ../mobailmux/web/aiview
 go run ./cmd/aiview-sync --part harness --check --to ../mobailmux/web/harness
 ```
