@@ -1669,7 +1669,7 @@ func (s *server) prepareTurn(r *http.Request, sessionID, rawText string, imageID
 		return nil, http.StatusBadRequest, "message cannot be empty"
 	}
 	if len(imageIDs) > 12 {
-		return nil, http.StatusBadRequest, "too many attached images"
+		return nil, http.StatusBadRequest, "too many attached files"
 	}
 
 	sess, err := s.ensureManagedSession(r, sessionID)
@@ -1718,7 +1718,7 @@ func (s *server) prepareTurn(r *http.Request, sessionID, rawText string, imageID
 	for _, imgID := range imageIDs {
 		p, err := s.uploads.resolve(imgID)
 		if err != nil {
-			return nil, http.StatusBadRequest, "invalid or missing image upload: " + imgID
+			return nil, http.StatusBadRequest, "invalid or missing upload: " + imgID
 		}
 		imagePaths = append(imagePaths, p)
 		imageRefs = append(imageRefs, ImageRef{

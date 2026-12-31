@@ -1041,12 +1041,13 @@ func buildCodexArgs(req RunRequest) []string {
 }
 
 func buildCodexArgsWithLastMessage(req RunRequest, lastMsgPath string) []string {
+	imgPaths, _ := splitUploadPaths(req.ImagePaths)
 	return harness.BuildCodexArgs(harness.TurnRequest{
 		Cwd:        req.Cwd,
 		Model:      req.Model,
 		Effort:     req.Effort,
 		ResumeID:   req.ExternalID,
-		ImagePaths: req.ImagePaths,
+		ImagePaths: imgPaths,
 		ExtraArgs:  req.ExtraArgs,
 	}, lastMsgPath)
 }
@@ -1067,7 +1068,8 @@ func executeTurn(ctx context.Context, run *ActiveRun, req RunRequest, onEvent fu
 			defer os.Remove(codexLastMsgTmp)
 		}
 		args = buildCodexArgsWithLastMessage(req, codexLastMsgTmp)
-		stdinText = req.Prompt
+		_, docPaths := splitUploadPaths(req.ImagePaths)
+		stdinText = formatAgyImagePrompt(req.Prompt, docPaths)
 	case "grok":
 		args = buildGrokArgs(req)
 		stdinText = formatAgyImagePrompt(req.Prompt, req.ImagePaths)

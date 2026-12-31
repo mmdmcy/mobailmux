@@ -142,7 +142,7 @@
       </section>
 
       <footer class="composer-bar">
-        <div id="drop-hint" class="drop-hint" hidden>Drop images to attach</div>
+        <div id="drop-hint" class="drop-hint" hidden>Drop images or files to attach</div>
         <div id="composer-inner" class="composer-inner">
           <div id="call-bar" class="call-bar" role="region" aria-label="Voice call mode" hidden>
             <div class="call-bar-top">
@@ -188,8 +188,8 @@
             <div id="codex-effort-group" class="compact-seg" role="radiogroup" aria-label="Reasoning effort"></div>
           </div>
           <div class="composer-row">
-            <input id="file-input" type="file" accept="image/*" multiple hidden aria-label="Attach images">
-            <button id="btn-attach" class="icon-btn attach-btn" type="button" title="Attach image" aria-label="Attach image">
+            <input id="file-input" type="file" accept="image/*,.pdf,application/pdf,.csv,text/csv,.tsv,.txt,.md,.json,.xml,.log,text/plain,application/json" multiple hidden aria-label="Attach images or files">
+            <button id="btn-attach" class="icon-btn attach-btn" type="button" title="Attach image or file" aria-label="Attach image or file">
               <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
             </button>
             <textarea id="prompt-input" class="prompt-input" rows="1" placeholder="Message..." aria-label="Message"></textarea>

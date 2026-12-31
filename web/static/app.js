@@ -4477,20 +4477,36 @@
         const imgRow = document.createElement("div");
         imgRow.className = "msg-images";
         for (const img of msg.images) {
-          const btn = document.createElement("button");
-          btn.type = "button";
-          btn.className = "msg-thumb-btn";
-          btn.setAttribute("aria-label", img.name ? `Open ${img.name}` : "Open attached image");
-          const im = document.createElement("img");
-          im.src = img.url;
-          im.alt = img.name || "Attached image";
-          im.className = "msg-thumb";
-          im.loading = "lazy";
-          btn.addEventListener("click", () => {
-            openLightbox(img.url, img.name || "Attached preview", btn);
-          });
-          btn.appendChild(im);
-          imgRow.appendChild(btn);
+          if (isImageAttachment(img)) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "msg-thumb-btn";
+            btn.setAttribute("aria-label", img.name ? `Open ${img.name}` : "Open attached image");
+            const im = document.createElement("img");
+            im.src = img.url;
+            im.alt = img.name || "Attached image";
+            im.className = "msg-thumb";
+            im.loading = "lazy";
+            btn.addEventListener("click", () => {
+              openLightbox(img.url, img.name || "Attached preview", btn);
+            });
+            btn.appendChild(im);
+            imgRow.appendChild(btn);
+          } else {
+            const link = document.createElement("a");
+            link.className = "msg-file-chip";
+            link.href = img.url;
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+            const badge = document.createElement("span");
+            badge.className = "msg-file-badge";
+            badge.textContent = attachmentBadge(img);
+            const label = document.createElement("span");
+            label.className = "msg-file-name";
+            label.textContent = img.name || attachmentFallbackName(img);
+            link.append(badge, label);
+            imgRow.appendChild(link);
+          }
         }
         wrap.appendChild(imgRow);
       }
@@ -4884,6 +4900,42 @@
     }
   }
 
+  function attachmentExt(item) {
+    const src = String((item && (item.name || item.id || item.url)) || "").toLowerCase();
+    const dot = src.lastIndexOf(".");
+    return dot >= 0 ? src.slice(dot) : "";
+  }
+
+  function isImageAttachment(item) {
+    if (!item) return false;
+    const mime = String(item.mime || item.type || "").toLowerCase();
+    if (mime.startsWith("image/")) return true;
+    return [".png", ".jpg", ".jpeg", ".webp", ".gif"].includes(attachmentExt(item));
+  }
+
+  function isAllowedUploadFile(file) {
+    if (!file) return false;
+    const mime = String(file.type || "").toLowerCase();
+    if (mime.startsWith("image/") || mime === "application/pdf") return true;
+    const ext = attachmentExt({ name: file.name });
+    return [".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf", ".csv", ".tsv", ".txt", ".md", ".json", ".xml", ".log"].includes(ext);
+  }
+
+  function attachmentBadge(item) {
+    const ext = attachmentExt(item).replace(/^\./, "").toUpperCase();
+    if (ext) return ext.slice(0, 4);
+    const mime = String((item && item.mime) || "").toLowerCase();
+    if (mime === "application/pdf") return "PDF";
+    return "FILE";
+  }
+
+  function attachmentFallbackName(item) {
+    const ext = attachmentExt(item);
+    if (ext === ".pdf") return "PDF document";
+    if (ext === ".csv") return "CSV file";
+    return ext ? `${ext.slice(1).toUpperCase()} file` : "Attached file";
+  }
+
   function renderAttachments() {
     el.attachmentStrip.textContent = "";
     if (state.pendingImages.length === 0) {
@@ -4893,21 +4945,34 @@
     el.attachmentStrip.hidden = false;
     for (const img of state.pendingImages) {
       const chip = document.createElement("div");
-      chip.className = "attach-chip";
-      const im = document.createElement("img");
-      im.src = img.url;
-      im.alt = img.name || "Pending image";
+      if (isImageAttachment(img)) {
+        chip.className = "attach-chip";
+        const im = document.createElement("img");
+        im.src = img.url;
+        im.alt = img.name || "Pending image";
+        chip.appendChild(im);
+      } else {
+        chip.className = "attach-chip is-file";
+        chip.title = img.name || attachmentFallbackName(img);
+        const badge = document.createElement("span");
+        badge.className = "attach-file-badge";
+        badge.textContent = attachmentBadge(img);
+        const name = document.createElement("span");
+        name.className = "attach-file-name";
+        name.textContent = img.name || attachmentFallbackName(img);
+        chip.append(badge, name);
+      }
       const rm = document.createElement("button");
       rm.type = "button";
       rm.className = "attach-remove";
-      rm.setAttribute("aria-label", "Remove image");
+      rm.setAttribute("aria-label", `Remove ${img.name || "attachment"}`);
       rm.textContent = "×";
       rm.addEventListener("click", () => {
         state.pendingImages = state.pendingImages.filter((x) => x.id !== img.id);
         saveCurrentDraft();
         renderAttachments();
       });
-      chip.append(im, rm);
+      chip.appendChild(rm);
       el.attachmentStrip.appendChild(chip);
     }
   }
@@ -7405,14 +7470,14 @@
   }
 
   async function uploadImageFile(file, token, draftKey = currentDraftKey()) {
-    if (!file || !file.type.startsWith("image/")) {
-      setStatus("Only image files can be attached.", true);
+    if (!isAllowedUploadFile(file)) {
+      setStatus("Supported files: PNG, JPEG, WebP, GIF, PDF, CSV, TSV, TXT, MD, JSON, XML, LOG.", true);
       return;
     }
     const count = adjustPendingUploads(draftKey, 1);
-    setStatus(count > 1 ? `Uploading ${file.name || "image"} (${count} pending)…` : `Uploading ${file.name || "image"}…`);
+    setStatus(count > 1 ? `Uploading ${file.name || "file"} (${count} pending)…` : `Uploading ${file.name || "file"}…`);
     const form = new FormData();
-    form.append("file", file, file.name || "image.png");
+    form.append("file", file, file.name || "upload");
     try {
       const res = await apiFetch("/api/upload", { method: "POST", body: form });
       const data = await res.json().catch(() => ({}));
@@ -10412,10 +10477,12 @@
     if (!items) return;
     const files = [];
     for (const item of items) {
-      if (item.kind === "file" && item.type.startsWith("image/")) {
-        e.preventDefault();
+      if (item.kind === "file") {
         const file = item.getAsFile();
-        if (file) files.push(file);
+        if (file && isAllowedUploadFile(file)) {
+          e.preventDefault();
+          files.push(file);
+        }
       }
     }
     if (files.length) uploadImages(files);
@@ -10447,7 +10514,7 @@
     const files = e.dataTransfer && e.dataTransfer.files;
     if (!files || files.length === 0) return;
     e.preventDefault();
-    uploadImages(Array.from(files).filter((file) => file.type.startsWith("image/")));
+    uploadImages(Array.from(files));
   });
 
   el.lightbox.addEventListener("click", (e) => {
