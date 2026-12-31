@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"mobailmux/web/aiview"
+	"mobailmux/web/harness"
 )
 
 const reloadFlushGrace = 350 * time.Millisecond
@@ -653,35 +654,10 @@ func (s *server) resolveBinary(name string) (string, bool) {
 }
 
 func parseAgyModelsOutput(raw string) []modelOption {
-	var models []modelOption
-	seen := make(map[string]bool)
-	for _, line := range strings.Split(raw, "\n") {
-		// Strip carriage-return spinner updates (e.g. "\r⠋ Fetching...\rgemini-4-neon-high  Gemini Neon (High)").
-		if idx := strings.LastIndexByte(line, '\r'); idx >= 0 {
-			line = line[idx+1:]
-		}
-		line = strings.TrimSpace(line)
-		if line == "" || strings.Contains(line, "Fetching available models") {
-			continue
-		}
-		var id, label string
-		if tabIdx := strings.IndexByte(line, '\t'); tabIdx > 0 {
-			id = strings.TrimSpace(line[:tabIdx])
-			label = strings.TrimSpace(line[tabIdx+1:])
-		} else if spIdx := strings.IndexByte(line, ' '); spIdx > 0 {
-			id = strings.TrimSpace(line[:spIdx])
-			label = strings.TrimSpace(line[spIdx+1:])
-		} else {
-			id = line
-		}
-		if id == "" || strings.HasPrefix(id, "-") || !safeModelRe.MatchString(id) || seen[id] {
-			continue
-		}
-		if label == "" {
-			label = id
-		}
-		seen[id] = true
-		models = append(models, modelOption{ID: id, Label: label})
+	discovered := harness.ParseAgyModels(raw)
+	models := make([]modelOption, 0, len(discovered))
+	for _, m := range discovered {
+		models = append(models, modelOption{ID: m.ID, Label: m.Label})
 	}
 	return models
 }

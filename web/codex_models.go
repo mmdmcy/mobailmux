@@ -1,14 +1,12 @@
 package main
 
 import (
-	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
-	"strings"
 	"sync"
-	"syscall"
 	"time"
+
+	"mobailmux/web/harness"
 )
 
 // Immutable after publication. A separate lock keeps a slow CLI from blocking
@@ -92,135 +90,34 @@ func (s *server) codexInfoFast(ctx context.Context) harnessInfo {
 	return s.codexInfo(ctx)
 }
 
-// Use the signed-in CLI's stdio app server. Never forward raw config,
-// diagnostics or unrelated RPC notifications to the web client.
+func catalogToHarnessInfo(id, label string, cat harness.Catalog) harnessInfo {
+	info := harnessInfo{
+		ID:            id,
+		Label:         label,
+		Available:     true,
+		HasEffort:     true,
+		DefaultModel:  cat.DefaultModel,
+		DefaultEffort: cat.DefaultEffort,
+		ModelWarning:  cat.Warning,
+	}
+	for _, m := range cat.Models {
+		opt := modelOption{ID: m.ID, Label: m.Label, DefaultEffort: m.DefaultEffort}
+		for _, e := range m.Efforts {
+			opt.Efforts = append(opt.Efforts, modelOption{ID: e.ID, Label: e.Label})
+		}
+		info.Models = append(info.Models, opt)
+	}
+	for _, e := range cat.Efforts {
+		info.Efforts = append(info.Efforts, modelOption{ID: e.ID, Label: e.Label})
+	}
+	return info
+}
+
+// Use the signed-in CLI's stdio app server via the shared harness package.
 func readCodexCatalog(ctx context.Context, bin string) (harnessInfo, error) {
-	info := harnessInfo{ID: "codex", Label: "codex", Available: true, HasEffort: true}
-	cmd := filteredCommand(ctx, bin, "app-server")
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return info, err
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return info, err
-	}
-	// A CLI launcher may leave a child holding stdout after it exits.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		stdout.Close()
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
-	if err = cmd.Start(); err != nil {
-		return info, err
-	}
-	defer func() {
-		stdin.Close()
-		stdout.Close()
-		// Allow the server to shut down normally on EOF. CommandContext
-		// terminates its group if the wrapper does not exit before the deadline.
-		cmd.Wait()
-	}()
-	enc := json.NewEncoder(stdin)
-	scan := bufio.NewScanner(stdout)
-	scan.Buffer(make([]byte, 65536), 8<<20)
-	id := 0
-	call := func(method string, params any, target any) error {
-		id++
-		if err := enc.Encode(map[string]any{"method": method, "id": id, "params": params}); err != nil {
-			return err
-		}
-		for scan.Scan() {
-			var reply struct {
-				ID     int
-				Result json.RawMessage
-			}
-			if json.Unmarshal(scan.Bytes(), &reply) != nil || reply.ID != id {
-				continue
-			}
-			return json.Unmarshal(reply.Result, target)
-		}
-		return errors.New("Codex stopped before responding")
-	}
-	if err = call("initialize", map[string]any{"clientInfo": map[string]string{"name": "mbx_web", "version": "1"}}, &struct{}{}); err != nil {
-		return info, err
-	}
-	if err = enc.Encode(map[string]string{"method": "initialized"}); err != nil {
-		return info, err
-	}
-	params := map[string]any{"includeHidden": false, "limit": 100}
-	seen := map[string]bool{}
-	for page := 0; ; page++ {
-		if page >= 32 {
-			return info, errors.New("too many Codex model pages")
-		}
-		var list struct {
-			Data []struct {
-				Model, DisplayName, DefaultReasoningEffort string
-				Hidden, IsDefault                          bool
-				SupportedReasoningEfforts                  []struct{ ReasoningEffort string }
-			}
-			NextCursor string
-		}
-		if err = call("model/list", params, &list); err != nil {
-			return info, err
-		}
-		for _, entry := range list.Data {
-			if entry.Hidden || !safeModelRe.MatchString(entry.Model) || seen[entry.Model] {
-				continue
-			}
-			seen[entry.Model] = true
-			m := modelOption{ID: entry.Model, Label: entry.DisplayName}
-			if m.Label == "" {
-				m.Label = m.ID
-			}
-			for _, e := range entry.SupportedReasoningEfforts {
-				v := e.ReasoningEffort
-				if !safeIDRe.MatchString(v) || m.supports(v) {
-					continue
-				}
-				m.Efforts = append(m.Efforts, modelOption{ID: v, Label: strings.ToUpper(v[:1]) + v[1:]})
-			}
-			if m.supports(entry.DefaultReasoningEffort) {
-				m.DefaultEffort = entry.DefaultReasoningEffort
-			}
-			if entry.IsDefault || info.DefaultModel == "" {
-				info.DefaultModel = m.ID
-			}
-			info.Models = append(info.Models, m)
-		}
-		if list.NextCursor == "" {
-			break
-		}
-		params["cursor"] = list.NextCursor
-	}
-	if len(info.Models) == 0 {
-		return info, errors.New("no visible Codex models")
-	}
-	var cfg struct {
-		Config struct {
-			Model  string
-			Effort string `json:"model_reasoning_effort"`
-		}
-	}
-	if call("config/read", struct{}{}, &cfg) != nil {
-		info.ModelWarning = "Could not read Codex settings. Using the catalog defaults."
-	} else if seen[cfg.Config.Model] {
-		info.DefaultModel = cfg.Config.Model
-	} else if cfg.Config.Model != "" {
-		info.ModelWarning = "Configured Codex model is unavailable. Using the catalog default."
-		cfg.Config.Effort = ""
-	}
-	for _, m := range info.Models {
-		if m.ID == info.DefaultModel {
-			info.Efforts = m.Efforts
-			info.DefaultEffort = m.DefaultEffort
-			if m.supports(cfg.Config.Effort) {
-				info.DefaultEffort = cfg.Config.Effort
-			}
-		}
-	}
-	return info, nil
+	cat, err := harness.DiscoverCodex(ctx, bin, filteredEnv(), "mbx_web")
+	info := catalogToHarnessInfo("codex", "codex", cat)
+	return info, err
 }
 
 func (m modelOption) supports(effort string) bool {

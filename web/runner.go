@@ -14,6 +14,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"mobailmux/web/harness"
 )
 
 // StreamEvent is emitted to SSE subscribers and persisted as turns complete.
@@ -965,45 +967,24 @@ func filteredCommand(ctx context.Context, name string, args ...string) *exec.Cmd
 }
 
 func buildAgyArgs(req RunRequest) []string {
-	args := []string{"--output-format", "stream-json"}
-	if req.AgySkipPermissions {
-		args = append(args, "--dangerously-skip-permissions")
-	}
-	model := strings.TrimSpace(req.Model)
-	if model != "" && !strings.HasPrefix(model, "-") && safeModelRe.MatchString(model) {
-		args = append(args, "--model", model)
-	}
-	if req.ExternalID != "" {
-		args = append(args, "--resume", req.ExternalID)
-	}
-	if len(req.ExtraArgs) > 0 {
-		args = append(args, req.ExtraArgs...)
-	}
-	args = append(args, "-p", formatAgyImagePrompt(req.Prompt, req.ImagePaths))
-	return args
+	return harness.BuildAgyArgs(harness.TurnRequest{
+		Model:           req.Model,
+		ResumeID:        req.ExternalID,
+		ExtraArgs:       req.ExtraArgs,
+		SkipPermissions: req.AgySkipPermissions,
+		Prompt:          formatAgyImagePrompt(req.Prompt, req.ImagePaths),
+	})
 }
 
 func buildGrokArgs(req RunRequest) []string {
-	args := []string{"--output-format", "streaming-json", "--cwd", req.Cwd}
-	if req.GrokAlwaysApprove {
-		args = append(args, "--always-approve")
-	}
-	model := strings.TrimSpace(req.Model)
-	if model != "" && !strings.HasPrefix(model, "-") && safeModelRe.MatchString(model) {
-		args = append(args, "--model", model)
-	}
-	effort := strings.TrimSpace(req.Effort)
-	if effort != "" && safeIDRe.MatchString(effort) {
-		args = append(args, "--effort", effort)
-	}
-	if req.ExternalID != "" {
-		args = append(args, "--resume", req.ExternalID)
-	}
-	if len(req.ExtraArgs) > 0 {
-		args = append(args, req.ExtraArgs...)
-	}
-	args = append(args, "-p")
-	return args
+	return harness.BuildGrokArgs(harness.TurnRequest{
+		Cwd:           req.Cwd,
+		Model:         req.Model,
+		Effort:        req.Effort,
+		ResumeID:      req.ExternalID,
+		ExtraArgs:     req.ExtraArgs,
+		AlwaysApprove: req.GrokAlwaysApprove,
+	})
 }
 
 func buildCodexArgs(req RunRequest) []string {
@@ -1011,36 +992,14 @@ func buildCodexArgs(req RunRequest) []string {
 }
 
 func buildCodexArgsWithLastMessage(req RunRequest, lastMsgPath string) []string {
-	var args []string
-	if req.ExternalID != "" {
-		// codex exec resume does not accept -C/--cd or -s/--sandbox; cmd.Dir sets cwd.
-		args = append(args, "exec", "resume", "--json", "--skip-git-repo-check")
-	} else {
-		args = append(args, "exec", "--json", "-C", req.Cwd, "--skip-git-repo-check")
-	}
-	if lastMsgPath != "" {
-		args = append(args, "--output-last-message", lastMsgPath)
-	}
-	model := strings.TrimSpace(req.Model)
-	if safeModelRe.MatchString(model) {
-		args = append(args, "--model", model)
-	}
-	effort := strings.TrimSpace(req.Effort)
-	if safeIDRe.MatchString(effort) {
-		args = append(args, "-c", "model_reasoning_effort="+effort)
-	}
-	for _, img := range req.ImagePaths {
-		args = append(args, "-i", img)
-	}
-	if len(req.ExtraArgs) > 0 {
-		args = append(args, req.ExtraArgs...)
-	}
-	args = append(args, "--")
-	if req.ExternalID != "" {
-		args = append(args, req.ExternalID)
-	}
-	args = append(args, "-")
-	return args
+	return harness.BuildCodexArgs(harness.TurnRequest{
+		Cwd:        req.Cwd,
+		Model:      req.Model,
+		Effort:     req.Effort,
+		ResumeID:   req.ExternalID,
+		ImagePaths: req.ImagePaths,
+		ExtraArgs:  req.ExtraArgs,
+	}, lastMsgPath)
 }
 
 func executeTurn(ctx context.Context, run *ActiveRun, req RunRequest, onEvent func(StreamEvent)) {
@@ -1497,8 +1456,7 @@ func (u *agyUsage) toUsage() *Usage {
 // isNonFatalCodexNotice identifies informational resume notices that codex
 // emits on an error item/event even though the turn succeeds normally.
 func isNonFatalCodexNotice(msg string) bool {
-	m := strings.TrimSpace(msg)
-	return strings.HasPrefix(m, "This session was recorded with model ") && strings.Contains(m, "is resuming with")
+	return harness.IsNonFatalCodexNotice(strings.TrimSpace(msg))
 }
 
 // parseCodexLine parses verified `codex exec --json` NDJSON lines.
