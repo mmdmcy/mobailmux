@@ -77,6 +77,8 @@ type ActiveRun struct {
 	cancel         context.CancelFunc
 	pid            int
 	pgid           int
+	lastPID        int
+	lastPGID       int
 	killed         bool
 	shutdownKilled bool
 	done           chan struct{}
@@ -95,24 +97,57 @@ type ActiveRun struct {
 	subagents      []SubagentInfo
 }
 
-const maxQueuedMessagesPerSession = 20
+const (
+	maxQueuedMessagesPerSession = 20
+	recentRunnerPIDGrace        = 5 * time.Second
+)
 
 // RunManager coordinates active turns and follow-up queues per session ID.
 type RunManager struct {
-	mu     sync.Mutex
-	runs     map[string]*ActiveRun
-	queues   map[string][]QueuedMessage
-	paused   map[string]bool
-	deleting map[string]bool
-	idleCh   chan struct{}
+	mu         sync.Mutex
+	runs       map[string]*ActiveRun
+	queues     map[string][]QueuedMessage
+	paused     map[string]bool
+	deleting   map[string]bool
+	recentPIDs map[int]time.Time
+	idleCh     chan struct{}
 }
 
 func newRunManager() *RunManager {
 	return &RunManager{
-		runs:     make(map[string]*ActiveRun),
-		queues:   make(map[string][]QueuedMessage),
-		paused:   make(map[string]bool),
-		deleting: make(map[string]bool),
+		runs:       make(map[string]*ActiveRun),
+		queues:     make(map[string][]QueuedMessage),
+		paused:     make(map[string]bool),
+		deleting:   make(map[string]bool),
+		recentPIDs: make(map[int]time.Time),
+	}
+}
+
+func (m *RunManager) recordRecentPIDsLocked(run *ActiveRun) {
+	if run == nil {
+		return
+	}
+	run.mu.Lock()
+	pid, pgid := run.pid, run.pgid
+	if pid <= 0 {
+		pid = run.lastPID
+	}
+	if pgid <= 0 {
+		pgid = run.lastPGID
+	}
+	run.mu.Unlock()
+	if pid <= 0 && pgid <= 0 {
+		return
+	}
+	exp := time.Now().Add(recentRunnerPIDGrace)
+	if m.recentPIDs == nil {
+		m.recentPIDs = make(map[int]time.Time)
+	}
+	if pid > 0 {
+		m.recentPIDs[pid] = exp
+	}
+	if pgid > 0 {
+		m.recentPIDs[pgid] = exp
 	}
 }
 
@@ -385,6 +420,7 @@ func (m *RunManager) endDelete(sessionID string) {
 func (m *RunManager) requeueFrontPaused(sessionID string, run *ActiveRun, item QueuedMessage) {
 	m.mu.Lock()
 	if m.runs[sessionID] == run {
+		m.recordRecentPIDsLocked(run)
 		delete(m.runs, sessionID)
 		if !m.deleting[sessionID] {
 			q := m.queues[sessionID]
@@ -698,9 +734,11 @@ func (m *RunManager) finishAndPopNext(sessionID string, run *ActiveRun, allowDra
 				m.runs[sessionID] = nr
 				next, nextRun, nextCtx, nextCancel = &first, nr, ctx, cancel
 			} else {
+				m.recordRecentPIDsLocked(run)
 				delete(m.runs, sessionID)
 			}
 		} else {
+			m.recordRecentPIDsLocked(run)
 			delete(m.runs, sessionID)
 		}
 	}
@@ -777,10 +815,16 @@ func (r *ActiveRun) emit(ev StreamEvent) {
 func (m *RunManager) activePIDs() map[int]bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if len(m.runs) == 0 {
+	now := time.Now()
+	for pid, exp := range m.recentPIDs {
+		if !exp.After(now) {
+			delete(m.recentPIDs, pid)
+		}
+	}
+	if len(m.runs) == 0 && len(m.recentPIDs) == 0 {
 		return nil
 	}
-	out := make(map[int]bool, len(m.runs)*2)
+	out := make(map[int]bool, len(m.runs)*2+len(m.recentPIDs))
 	for _, run := range m.runs {
 		run.mu.Lock()
 		if run.pid > 0 {
@@ -790,6 +834,9 @@ func (m *RunManager) activePIDs() map[int]bool {
 			out[run.pgid] = true
 		}
 		run.mu.Unlock()
+	}
+	for pid := range m.recentPIDs {
+		out[pid] = true
 	}
 	return out
 }
@@ -809,6 +856,8 @@ func (r *ActiveRun) startProcess(cmd *exec.Cmd, scope string) error {
 	r.scope = scope
 	r.pid = cmd.Process.Pid
 	r.pgid = r.pid // Setpgid with Pgid=0 creates a new group led by the child.
+	r.lastPID = r.pid
+	r.lastPGID = r.pgid
 	return nil
 }
 

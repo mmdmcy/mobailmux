@@ -1746,9 +1746,36 @@ func TestProcLocksAgyDBDetection(t *testing.T) {
 	}
 
 	// Held only by an ignored PID (e.g. mbx-web's own runner child) -> NOT locked in terminal.
-	ignoredLocks := parseProcLocks(rawLocks, map[int]bool{os.Getpid(): true, 424242: true})
-	if isAgySessionLockedInBaseWithLocks(base, "live-db-1", ignoredLocks) {
+	ignoredLocks, ignoredOnly := parseProcLocksWithHolders(rawLocks, map[int]bool{os.Getpid(): true, 424242: true})
+	if isAgySessionLockedDetailed(base, "live-db-1", ignoredLocks, ignoredOnly) {
 		t.Fatal("lock held only by ignored PID must not report open in terminal")
+	}
+
+	// Verify presence/<id>.lock flock held only by an ignored runner PID does NOT
+	// trigger open_in_terminal even if the file is actively flocked.
+	presenceDir := filepath.Join(base, "presence")
+	if err := os.MkdirAll(presenceDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(presenceDir, "runner-owned.lock")
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lockFile.Close()
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("acquire test flock: %v", err)
+	}
+	defer syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+	if linfo, err := os.Stat(lockPath); err == nil {
+		if lst, ok := linfo.Sys().(*syscall.Stat_t); ok && lst != nil {
+			lkey := devInodeKey(uint64(lst.Dev), uint64(lst.Ino))
+			runnerLocks := []byte("44: FLOCK  ADVISORY  WRITE 424242 " + lkey + " 0 EOF\n")
+			act, ign := parseProcLocksWithHolders(runnerLocks, map[int]bool{os.Getpid(): true, 424242: true})
+			if isAgySessionLockedDetailed(base, "runner-owned", act, ign) {
+				t.Fatal("presence lock held exclusively by ignored runner PID must not report open_in_terminal")
+			}
+		}
 	}
 
 	// Verify locked subagent propagates open_in_terminal to its parent conversation.

@@ -454,10 +454,50 @@ func devInodeKey(dev, ino uint64) string {
 	return fmt.Sprintf("%02x:%02x:%d", linuxDevMajor(dev), linuxDevMinor(dev), ino)
 }
 
-// parseProcLocks parses Linux /proc/locks content and returns a set of
-// "MM:mm:inode" keys currently locked by any PID not in ignorePIDs.
-func parseProcLocks(raw []byte, ignorePIDs map[int]bool) map[string]bool {
-	var out map[string]bool
+// procStatParentAndGroup returns (ppid, pgrp, ok) from Linux /proc/<pid>/stat.
+func procStatParentAndGroup(pid int) (int, int, bool) {
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return 0, 0, false
+	}
+	// comm field is wrapped in parentheses and may contain spaces/parens.
+	endComm := bytes.LastIndexByte(raw, ')')
+	if endComm < 0 || endComm+2 >= len(raw) {
+		return 0, 0, false
+	}
+	rest := strings.Fields(string(raw[endComm+2:]))
+	// After ") ": state(0), ppid(1), pgrp(2), ...
+	if len(rest) < 3 {
+		return 0, 0, false
+	}
+	ppid, err1 := strconv.Atoi(rest[1])
+	pgrp, err2 := strconv.Atoi(rest[2])
+	if err1 != nil || err2 != nil {
+		return 0, 0, false
+	}
+	return ppid, pgrp, true
+}
+
+func isIgnoredProcLockPID(pid int, ignorePIDs map[int]bool) bool {
+	if len(ignorePIDs) == 0 {
+		return false
+	}
+	if ignorePIDs[pid] {
+		return true
+	}
+	if ppid, pgrp, ok := procStatParentAndGroup(pid); ok {
+		if ignorePIDs[ppid] || ignorePIDs[pgrp] {
+			return true
+		}
+	}
+	return false
+}
+
+// parseProcLocksWithHolders parses Linux /proc/locks content and returns:
+//   - active: inode keys locked by any PID not ignored by ignorePIDs
+//   - ignoredOnly: inode keys locked ONLY by ignored PIDs (excluding os.Getpid())
+func parseProcLocksWithHolders(raw []byte, ignorePIDs map[int]bool) (active map[string]bool, ignoredOnly map[string]bool) {
+	selfPID := os.Getpid()
 	scanner := bufio.NewScanner(bytes.NewReader(raw))
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
@@ -469,19 +509,35 @@ func parseProcLocks(raw []byte, ignorePIDs map[int]bool) map[string]bool {
 		if err != nil || pid <= 0 {
 			continue
 		}
-		if ignorePIDs[pid] {
-			continue
-		}
 		inodeSpec := fields[5]
 		if strings.Count(inodeSpec, ":") != 2 {
 			continue
 		}
-		if out == nil {
-			out = make(map[string]bool)
+		if isIgnoredProcLockPID(pid, ignorePIDs) {
+			if pid != selfPID {
+				if ignoredOnly == nil {
+					ignoredOnly = make(map[string]bool)
+				}
+				ignoredOnly[inodeSpec] = true
+			}
+			continue
 		}
-		out[inodeSpec] = true
+		if active == nil {
+			active = make(map[string]bool)
+		}
+		active[inodeSpec] = true
 	}
-	return out
+	for k := range active {
+		delete(ignoredOnly, k)
+	}
+	return active, ignoredOnly
+}
+
+// parseProcLocks parses Linux /proc/locks content and returns a set of
+// "MM:mm:inode" keys currently locked by any PID not in ignorePIDs.
+func parseProcLocks(raw []byte, ignorePIDs map[int]bool) map[string]bool {
+	active, _ := parseProcLocksWithHolders(raw, ignorePIDs)
+	return active
 }
 
 func readProcLocks(ignorePIDs map[int]bool) map[string]bool {
@@ -490,6 +546,14 @@ func readProcLocks(ignorePIDs map[int]bool) map[string]bool {
 		return nil
 	}
 	return parseProcLocks(raw, ignorePIDs)
+}
+
+func readProcLocksDetailed(ignorePIDs map[int]bool) (active map[string]bool, ignoredOnly map[string]bool) {
+	raw, err := os.ReadFile("/proc/locks")
+	if err != nil {
+		return nil, nil
+	}
+	return parseProcLocksWithHolders(raw, ignorePIDs)
 }
 
 func isAgyDBLockedInProcLocks(base, externalID string, lockedInodes map[string]bool) bool {
@@ -634,26 +698,42 @@ func isAgySessionLockedInBase(base, externalID string) bool {
 }
 
 func isAgySessionLockedInBaseWithLocks(base, externalID string, procLocks map[string]bool) bool {
+	return isAgySessionLockedDetailed(base, externalID, procLocks, nil)
+}
+
+func isAgySessionLockedDetailed(base, externalID string, procLocks, ignoredOnlyLocks map[string]bool) bool {
 	if base == "" || !safeIDRe.MatchString(externalID) || strings.Contains(externalID, "..") {
 		return false
 	}
 	presenceDir := filepath.Join(base, "presence")
 	lockPath := filepath.Join(presenceDir, externalID+".lock")
 	if pathWithin(lockPath, presenceDir) {
-		if f, err := os.Open(lockPath); err == nil {
-			err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-			if err != nil {
-				_ = f.Close()
-				if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
-					return true
+		skipFlock := false
+		if len(ignoredOnlyLocks) > 0 {
+			if info, err := os.Stat(lockPath); err == nil {
+				if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
+					if ignoredOnlyLocks[devInodeKey(uint64(st.Dev), uint64(st.Ino))] {
+						skipFlock = true
+					}
 				}
-			} else {
-				_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-				_ = f.Close()
+			}
+		}
+		if !skipFlock {
+			if f, err := os.Open(lockPath); err == nil {
+				err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+				if err != nil {
+					_ = f.Close()
+					if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+						return true
+					}
+				} else {
+					_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+					_ = f.Close()
+				}
 			}
 		}
 	}
-	if procLocks == nil {
+	if procLocks == nil && ignoredOnlyLocks == nil {
 		procLocks = readProcLocks(map[int]bool{os.Getpid(): true})
 	}
 	return isAgyDBLockedInProcLocks(base, externalID, procLocks)

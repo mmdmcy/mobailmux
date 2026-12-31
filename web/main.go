@@ -213,25 +213,32 @@ func (s *server) enrichManagedAgyTitle(sess *Session, svcTitles map[string]agySe
 }
 
 type presenceSnapshot struct {
-	procLocks map[string]bool
-	parentIDs map[string]bool
+	procLocks        map[string]bool
+	ignoredOnlyLocks map[string]bool
+	parentIDs        map[string]bool
 }
 
 func (s *server) currentProcLocks() map[string]bool {
+	locks, _ := s.currentProcLocksDetailed()
+	return locks
+}
+
+func (s *server) currentProcLocksDetailed() (map[string]bool, map[string]bool) {
 	ignore := s.runs.activePIDs()
 	if ignore == nil {
 		ignore = map[int]bool{os.Getpid(): true}
 	} else {
 		ignore[os.Getpid()] = true
 	}
-	return readProcLocks(ignore)
+	return readProcLocksDetailed(ignore)
 }
 
 func (s *server) currentPresence(ctx context.Context) presenceSnapshot {
-	locks := s.currentProcLocks()
+	locks, ignored := s.currentProcLocksDetailed()
 	return presenceSnapshot{
-		procLocks: locks,
-		parentIDs: lockedAgyParentIDs(ctx, s.agyBaseDir(), locks),
+		procLocks:        locks,
+		ignoredOnlyLocks: ignored,
+		parentIDs:        lockedAgyParentIDs(ctx, s.agyBaseDir(), locks),
 	}
 }
 
@@ -239,16 +246,17 @@ func (s *server) sessionPresence(ctx context.Context, sess *Session) presenceSna
 	if sess != nil && sess.Harness == "agy" && sess.ExternalID != "" && !sess.Active {
 		return s.currentPresence(ctx)
 	}
-	return presenceSnapshot{procLocks: s.currentProcLocks()}
+	locks, ignored := s.currentProcLocksDetailed()
+	return presenceSnapshot{procLocks: locks, ignoredOnlyLocks: ignored}
 }
 
 func (s *server) markSessionPresence(sess *Session, pres presenceSnapshot) {
 	if sess == nil {
 		return
 	}
-	if sess.Harness == "agy" && sess.ExternalID != "" && !sess.Active {
+	if sess.Harness == "agy" && sess.ExternalID != "" && !sess.Active && !s.runs.isActive(sess.ID) {
 		sess.OpenInTerminal = pres.parentIDs[sess.ExternalID] ||
-			isAgySessionLockedInBaseWithLocks(s.agyBaseDir(), sess.ExternalID, pres.procLocks)
+			isAgySessionLockedDetailed(s.agyBaseDir(), sess.ExternalID, pres.procLocks, pres.ignoredOnlyLocks)
 	} else {
 		sess.OpenInTerminal = false
 	}
@@ -845,8 +853,6 @@ func (s *server) handleAuthInfo(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	svcTitles := s.agyServiceTitles(r.Context())
-	pres := s.currentPresence(r.Context())
-	subagentCounts := countRunningAgySubagentsByParent(r.Context(), s.agyBaseDir(), pres.procLocks)
 	agySummaries := listAgySummariesFromBaseWithService(r.Context(), s.agyBaseDir(), 25, svcTitles)
 	agyUserInputAt := make(map[string]*time.Time, len(agySummaries))
 	for _, dbSess := range agySummaries {
@@ -854,6 +860,10 @@ func (s *server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 			agyUserInputAt[dbSess.ExternalID] = dbSess.ActiveAt
 		}
 	}
+	// Snapshot /proc/locks right before inspecting session active state so
+	// sqlite3 latency above never widens a turn-start/turn-finish race.
+	pres := s.currentPresence(r.Context())
+	subagentCounts := countRunningAgySubagentsByParent(r.Context(), s.agyBaseDir(), pres.procLocks)
 	managed := s.sessions.list()
 	seenAgy := make(map[string]bool)
 	for _, sess := range managed {
