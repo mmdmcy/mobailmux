@@ -495,6 +495,7 @@
     fileViewerTitle: document.getElementById("file-viewer-title"),
     fileViewerMeta: document.getElementById("file-viewer-meta"),
     fileViewerFolder: document.getElementById("file-viewer-folder"),
+    fileViewerCopy: document.getElementById("file-viewer-copy"),
     fileViewerOpen: document.getElementById("file-viewer-open"),
     fileViewerDownload: document.getElementById("file-viewer-download"),
     fileViewerClose: document.getElementById("file-viewer-close"),
@@ -10405,6 +10406,11 @@
     if (el.fileViewerTitle) el.fileViewerTitle.textContent = target.name || fileBaseName(target.path);
     if (el.fileViewerMeta) el.fileViewerMeta.textContent = target.path;
     if (el.fileViewerFolder) el.fileViewerFolder.hidden = true;
+    if (el.fileViewerCopy) {
+      el.fileViewerCopy.hidden = true;
+      el.fileViewerCopy.dataset.copyUrl = "";
+      el.fileViewerCopy.textContent = "Copy link";
+    }
     if (el.fileViewerOpen) el.fileViewerOpen.hidden = true;
     if (el.fileViewerDownload) el.fileViewerDownload.hidden = true;
 
@@ -10452,6 +10458,16 @@
       }
       const htmlPreviewUrl = data.kind === "html" ? (data.preview_url || data.sandbox_url || "") : "";
       el.fileViewer.classList.toggle("is-html-preview", data.kind === "html");
+      if (el.fileViewerCopy) {
+        if (data.kind === "html" && htmlPreviewUrl) {
+          el.fileViewerCopy.dataset.copyUrl = new URL(htmlPreviewUrl, window.location.href).toString();
+          el.fileViewerCopy.textContent = "Copy link";
+          el.fileViewerCopy.hidden = false;
+        } else {
+          el.fileViewerCopy.dataset.copyUrl = "";
+          el.fileViewerCopy.hidden = true;
+        }
+      }
       if (el.fileViewerOpen) {
         if (data.kind === "pdf" && data.raw_url) {
           el.fileViewerOpen.href = data.raw_url;
@@ -10750,6 +10766,23 @@
       const folderPath = el.fileViewerFolder.dataset.folderPath || "";
       if (!folderPath) return;
       openFileViewer({ path: folderPath, name: fileBaseName(folderPath), kind: "dir" }, el.fileViewerFolder, { pushHistory: true });
+    });
+  }
+  if (el.fileViewerCopy) {
+    el.fileViewerCopy.addEventListener("click", async () => {
+      const url = el.fileViewerCopy.dataset.copyUrl || "";
+      if (!url) return;
+      try {
+        await navigator.clipboard.writeText(url);
+        el.fileViewerCopy.textContent = "Copied";
+        setTimeout(() => {
+          if (el.fileViewerCopy && el.fileViewerCopy.dataset.copyUrl === url) {
+            el.fileViewerCopy.textContent = "Copy link";
+          }
+        }, 1600);
+      } catch {
+        window.prompt("Copy preview link:", url);
+      }
     });
   }
   if (el.fileViewer) {

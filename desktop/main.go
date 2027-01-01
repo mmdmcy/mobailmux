@@ -123,12 +123,21 @@ func main() {
 		stopSetup = stop
 	}
 
-	app := application.New(application.Options{
+	var app *application.App
+	app = application.New(application.Options{
 		Name:        "Mobailmux",
 		Description: "Desktop client for Mobailmux web",
 		Icon:        appIcon,
 		Linux:       application.LinuxOptions{ApplicationID: "org.mobailmux.App"},
 		Mac:         application.MacOptions{ApplicationShouldTerminateAfterLastWindowClosed: true},
+		RawMessageHandler: func(_ application.Window, message string, originInfo *application.OriginInfo) {
+			isMainFrame := originInfo == nil || originInfo.IsMainFrame
+			if targetURL, ok := parseOpenURLMessage(message, isMainFrame); ok {
+				if err := app.Browser.OpenURL(targetURL); err != nil {
+					log.Printf("mbx-app: open external URL: %v", err)
+				}
+			}
+		},
 		OnShutdown: func() {
 			if stopSetup != nil {
 				stopSetup()
@@ -143,6 +152,7 @@ func main() {
 		MinWidth:           minWindowWidth,
 		MinHeight:          minWindowHeight,
 		URL:                openURL,
+		JS:                 externalLinkBridgeJS,
 		BackgroundColour:   application.NewRGBA(15, 17, 21, 255),
 		ZoomControlEnabled: true,
 		KeyBindings: map[string]func(window application.Window){

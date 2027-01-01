@@ -125,7 +125,9 @@ async function test(browser) {
   await page.waitForSelector("#file-viewer iframe.file-viewer-frame");
   const openHref = await page.getAttribute("#file-viewer-open", "href");
   const openHidden = await page.locator("#file-viewer-open").evaluate((el) => el.hidden);
+  const copyHidden = await page.locator("#file-viewer-copy").evaluate((el) => el.hidden);
   assert.equal(openHidden, false, "HTML viewer should expose Open in browser button");
+  assert.equal(copyHidden, false, "HTML viewer should expose Copy link button");
   assert.ok(openHref && openHref.startsWith("/p/") && openHref.endsWith("/proto.html"), `expected scoped /p/ href, got ${openHref}`);
 
   const frameHandle = await page.$("#file-viewer iframe.file-viewer-frame");

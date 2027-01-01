@@ -42,6 +42,10 @@ Example `app.json`:
 - `Cmd+Shift+R` / `Ctrl+Shift+R`: force reload
 - `Cmd+Q` (macOS) / `Alt+F4` (Windows/Linux): quit Mobailmux only, without affecting any browser
 
+### External links and HTML previews
+
+Clicking any `target="_blank"` link (including **Open in browser** and `↗` HTML preview links in `mbx-web`) forwards the validated `http(s)` URL from the main frame to the operating system's default browser via `Browser.OpenURL` (resolving `/api/files/open` to a cookie-free scoped `/p/{token}/...` preview URL first). Messages from child iframes, non-`http(s)` schemes, and credentialed URLs are rejected.
+
 ## Build
 
 ```sh
