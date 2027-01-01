@@ -205,8 +205,14 @@ func buildStaticAssets(sub fs.FS) map[string]staticAssetMeta {
 			meta.contentType = "text/html; charset=utf-8"
 		case strings.HasSuffix(path, ".svg"):
 			meta.contentType = "image/svg+xml"
+		case strings.HasSuffix(path, ".png"):
+			meta.contentType = "image/png"
 		case strings.HasSuffix(path, ".webmanifest"):
 			meta.contentType = "application/manifest+json"
+		default:
+			if len(raw) > 0 {
+				meta.contentType = http.DetectContentType(raw)
+			}
 		}
 		if isPrecompressibleStatic(path) && len(raw) >= 256 {
 			var buf strings.Builder

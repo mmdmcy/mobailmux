@@ -618,7 +618,7 @@ func (s *server) handler() http.Handler {
 			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 		} else if p == "/" || p == "/index.html" || p == "/app.js" || p == "/boot.js" || p == "/style.css" || p == "/sw.js" {
 			w.Header().Set("Cache-Control", "no-cache")
-		} else if strings.HasPrefix(p, "/icon") {
+		} else if strings.HasPrefix(p, "/icon") || strings.HasPrefix(p, "/apple-touch-icon") {
 			w.Header().Set("Cache-Control", "public, max-age=86400")
 		}
 		if p == "/manifest.webmanifest" {
@@ -628,6 +628,8 @@ func (s *server) handler() http.Handler {
 			rel := strings.TrimPrefix(p, "/")
 			if rel == "" {
 				rel = "index.html"
+			} else if rel == "apple-touch-icon.png" || rel == "apple-touch-icon-precomposed.png" || rel == "apple-touch-icon-180x180.png" || rel == "apple-touch-icon-180x180-precomposed.png" {
+				rel = "icon-180.png"
 			}
 			if meta, ok := staticAssets[rel]; ok {
 				useGzip := r.Method == http.MethodGet && len(meta.gzipBody) > 0 && acceptsGzip(r)

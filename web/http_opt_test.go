@@ -93,16 +93,21 @@ func TestGzipMiddlewareAndStaticETag(t *testing.T) {
 		t.Fatalf("GET /boot.js?v=17 status=%d cache-control=%q", recBootVer.Code, recBootVer.Header().Get("Cache-Control"))
 	}
 
-	// 4. PNG icons bypass gzip.
-	reqPNG := httptest.NewRequest(http.MethodGet, "/icon-192.png", nil)
-	reqPNG.Header.Set("Accept-Encoding", "gzip")
-	recPNG := httptest.NewRecorder()
-	h.ServeHTTP(recPNG, reqPNG)
-	if recPNG.Code != http.StatusOK {
-		t.Fatalf("GET /icon-192.png status = %d, want 200", recPNG.Code)
-	}
-	if got := recPNG.Header().Get("Content-Encoding"); got != "" {
-		t.Fatalf("PNG should bypass gzip, got Content-Encoding=%q", got)
+	// 4. PNG icons bypass gzip and always send Content-Type: image/png (required under nosniff for iOS apple-touch-icon).
+	for _, p := range []string{"/icon-180.png", "/icon-192.png", "/icon-512.png", "/icon-maskable-512.png", "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png"} {
+		reqPNG := httptest.NewRequest(http.MethodGet, p, nil)
+		reqPNG.Header.Set("Accept-Encoding", "gzip")
+		recPNG := httptest.NewRecorder()
+		h.ServeHTTP(recPNG, reqPNG)
+		if recPNG.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", p, recPNG.Code)
+		}
+		if got := recPNG.Header().Get("Content-Encoding"); got != "" {
+			t.Fatalf("GET %s should bypass gzip, got Content-Encoding=%q", p, got)
+		}
+		if got := recPNG.Header().Get("Content-Type"); got != "image/png" {
+			t.Fatalf("GET %s Content-Type = %q, want image/png", p, got)
+		}
 	}
 
 	// 5. JSON API compresses cleanly and respects gzip;q=0 opt-out.
