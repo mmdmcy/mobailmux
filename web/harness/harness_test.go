@@ -151,3 +151,70 @@ func TestSanitizeImagePaths(t *testing.T) {
 		t.Fatalf("got %v, want [%s]", got, okImg)
 	}
 }
+
+func TestStructuredStatusEventsAndRunTurn(t *testing.T) {
+	if got := FormatToolDisplay("read_file", `{"Path":"/tmp/dir/plan.md"}`); got != "read_file · plan.md" {
+		t.Fatalf("FormatToolDisplay path = %q", got)
+	}
+	if got := FormatToolDisplay("run_command", `{"toolSummary":"Run unit tests","CommandLine":"go test ./..."}`); got != "run_command · Run unit tests" {
+		t.Fatalf("FormatToolDisplay summary = %q", got)
+	}
+	if got := FormatToolDisplay("shell", "go test ./...\nsecond line"); got != "shell · go test ./..." {
+		t.Fatalf("FormatToolDisplay plain = %q", got)
+	}
+
+	_, _, _, st := ParseAgyEvent(`{"event":"step_update","step_update":{"state":"RUNNING","tool_info":{"name":"read_file","parameters":{"Path":"/work/notes.md"}}}}`, false)
+	if st == nil || st.Kind != "tool" || st.Name != "read_file" || st.Detail != "read_file · notes.md" || st.State != "running" {
+		t.Fatalf("unexpected agy tool status: %+v", st)
+	}
+	_, _, _, st = ParseAgyEvent(`{"event":"step_update","step_update":{"state":"RUNNING","subagent_info":{"subagents":[{"role":"QA Auditor","type_name":"research"}]}}}`, false)
+	if st == nil || st.Name != "invoke_subagent" || st.Detail != "invoke_subagent · QA Auditor" {
+		t.Fatalf("unexpected agy subagent status: %+v", st)
+	}
+
+	_, _, _, st = ParseCodexEvent(`{"type":"item.started","item":{"type":"command_execution","command":"go test ./..."}}`)
+	if st == nil || st.Kind != "tool" || st.Name != "shell" || st.Detail != "shell · go test ./..." || st.State != "running" {
+		t.Fatalf("unexpected codex tool status: %+v", st)
+	}
+	_, _, _, st = ParseCodexEvent(`{"type":"item.completed","item":{"type":"web_search","query":"eu vat rules"}}`)
+	if st == nil || st.Name != "web_search" || st.Detail != "web_search · eu vat rules" || st.State != "done" {
+		t.Fatalf("unexpected codex web_search status: %+v", st)
+	}
+
+	_, _, _, st = ParseGrokEvent(`{"type":"tool_call","toolName":"read_file","status":"in_progress","rawInput":{"path":"docs/invoice.pdf"}}`)
+	if st == nil || st.Kind != "tool" || st.Name != "read_file" || st.Detail != "read_file · invoice.pdf" || st.State != "running" {
+		t.Fatalf("unexpected grok tool_call status: %+v", st)
+	}
+
+	dir := t.TempDir()
+	mockAgy := filepath.Join(dir, "mock-agy-status")
+	script := `#!/bin/sh
+echo '{"event":"init","conversation_id":"conv-status"}'
+echo '{"event":"step_update","step_update":{"state":"RUNNING","tool_info":{"name":"read_file","parameters":{"Path":"/work/receipt.pdf"}}}}'
+echo '{"event":"step_update","step_update":{"text_delta":"Parsed receipt."}}'
+echo '{"event":"result","result":{"conversation_id":"conv-status","status":"SUCCESS"}}'
+`
+	if err := os.WriteFile(mockAgy, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var gotStatuses []StatusEvent
+	var gotText strings.Builder
+	extID, err := RunTurn(context.Background(), TurnRequest{
+		Backend: "agy",
+		Bin:     mockAgy,
+		Cwd:     dir,
+		Prompt:  "check receipt",
+	}, TurnCallbacks{
+		OnDelta:  func(d string) { gotText.WriteString(d) },
+		OnStatus: func(s StatusEvent) { gotStatuses = append(gotStatuses, s) },
+	})
+	if err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	if extID != "conv-status" || gotText.String() != "Parsed receipt." {
+		t.Fatalf("got id=%q text=%q", extID, gotText.String())
+	}
+	if len(gotStatuses) != 1 || gotStatuses[0].Detail != "read_file · receipt.pdf" {
+		t.Fatalf("unexpected statuses: %+v", gotStatuses)
+	}
+}
