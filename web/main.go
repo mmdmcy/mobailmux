@@ -312,6 +312,8 @@ func main() {
 	initToken := flag.Bool("init-token", false, "Create token file if missing, print its path, and exit")
 	dataDir := flag.String("data-dir", envOr("MBX_WEB_DATA_DIR", defData), "Directory for sessions, history, and uploads")
 	rootsFlag := flag.String("roots", envOr("MBX_WEB_ROOTS", defRoots), "Comma-separated allowed workspace root directories")
+	workspacesFlag := flag.String("workspaces", envOr("MBX_WEB_WORKSPACES", ""), "Optional comma-separated name=path workspace shortcuts shown in New chat")
+	workspacesFile := flag.String("workspaces-file", envOr("MBX_WEB_WORKSPACES_FILE", ""), "Optional JSON file listing [{name,path}] workspace shortcuts (defaults to workspaces.json beside token file when present)")
 	fileRootsFlag := flag.String("file-roots", envOr("MBX_WEB_FILE_ROOTS", ""), "Optional comma-separated extra read-only root directories for the file/media viewer")
 	agyBin := flag.String("agy-bin", envOr("MBX_WEB_AGY_BIN", "agy"), "Path or name of the agy CLI binary")
 	codexBin := flag.String("codex-bin", envOr("MBX_WEB_CODEX_BIN", "codex"), "Path or name of the codex CLI binary")
@@ -382,6 +384,18 @@ func main() {
 			log.Fatalf("invalid devices file: %v", err)
 		}
 	}
+	staticWorkspaces, err := parseWorkspacesFlag(*workspacesFlag)
+	if err != nil {
+		log.Fatalf("invalid workspaces config: %v", err)
+	}
+	wsFile := strings.TrimSpace(*workspacesFile)
+	if wsFile != "" {
+		if _, err := loadWorkspacesFile(wsFile); err != nil {
+			log.Fatalf("invalid workspaces file: %v", err)
+		}
+	} else if strings.TrimSpace(*tokenFile) != "" {
+		wsFile = filepath.Join(filepath.Dir(*tokenFile), "workspaces.json")
+	}
 
 	var roots []string
 	for _, part := range strings.Split(*rootsFlag, ",") {
@@ -406,6 +420,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("init session store: %v", err)
 	}
+	sessions.setShortcuts(staticWorkspaces, wsFile)
 	uploads, err := newUploadStore(*dataDir)
 	if err != nil {
 		log.Fatalf("init upload store: %v", err)

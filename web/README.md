@@ -43,6 +43,8 @@ On first start, `mbx-web` binds to loopback (`127.0.0.1:7348`) and creates a ran
 | `--token-file` | `MBX_WEB_TOKEN_FILE` | `~/.config/mobailmux/web.token` |
 | `--data-dir` | `MBX_WEB_DATA_DIR` | `~/.local/share/mbx-web` |
 | `--roots` | `MBX_WEB_ROOTS` | `~/Documents,~/Code,~` |
+| `--workspaces` | `MBX_WEB_WORKSPACES` | Optional comma-separated `name=path` direct workspace shortcuts pinned in New chat |
+| `--workspaces-file` | `MBX_WEB_WORKSPACES_FILE` | Optional JSON file of `[{"name","path"}]` workspace shortcuts (reads `workspaces.json` beside `--token-file` automatically when present) |
 | `--file-roots` | `MBX_WEB_FILE_ROOTS` | Optional comma-separated extra read-only roots for the inline file/media viewer |
 | `--agent-scopes` | `MBX_WEB_AGENT_SCOPES` | Enabled on Linux when the user has installed `mbxagents.slice` as described below |
 | `--agy-bin` | `MBX_WEB_AGY_BIN` | `agy` |

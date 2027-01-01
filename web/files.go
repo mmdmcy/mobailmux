@@ -14,6 +14,7 @@ func (s *server) allowedFileRoots() []string {
 	var raw []string
 	if s.sessions != nil {
 		raw = append(raw, s.sessions.roots()...)
+		raw = append(raw, s.sessions.shortcutPaths()...)
 		if fb := s.sessions.worktreeFallbackRoot(); fb != "" {
 			if st, err := os.Stat(fb); err == nil && st.IsDir() {
 				raw = append(raw, fb)

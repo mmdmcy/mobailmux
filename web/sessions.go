@@ -187,15 +187,115 @@ type historyIndexEntry struct {
 	subagentTools []ToolEntry
 }
 
+// WorkspaceShortcut is a named direct workspace directory pinned in New chat
+// without exposing its subdirectories as separate workspaces.
+type WorkspaceShortcut struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+}
+
 // SessionStore persists sessions.json and per-session history JSONL files.
 type SessionStore struct {
-	mu          sync.RWMutex
-	dataDir     string
-	sessions    map[string]*Session
-	allowedRoot []string
+	mu              sync.RWMutex
+	dataDir         string
+	sessions        map[string]*Session
+	allowedRoot     []string
+	staticShortcuts []WorkspaceShortcut
+	shortcutsFile   string
 
 	histMu    sync.Mutex
 	histIndex map[string]*historyIndexEntry
+}
+
+func parseWorkspacesFlag(raw string) ([]WorkspaceShortcut, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	var out []WorkspaceShortcut
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		name, p, ok := strings.Cut(part, "=")
+		name, p = strings.TrimSpace(name), strings.TrimSpace(p)
+		if !ok || name == "" || p == "" {
+			return nil, fmt.Errorf("expected name=path entry, got %q", part)
+		}
+		out = append(out, WorkspaceShortcut{Name: name, Path: p})
+	}
+	return out, nil
+}
+
+func loadWorkspacesFile(path string) ([]WorkspaceShortcut, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var list []WorkspaceShortcut
+	if err := json.Unmarshal(data, &list); err != nil {
+		return nil, err
+	}
+	out := make([]WorkspaceShortcut, 0, len(list))
+	for _, item := range list {
+		name := strings.TrimSpace(item.Name)
+		p := strings.TrimSpace(item.Path)
+		if name == "" || p == "" {
+			continue
+		}
+		out = append(out, WorkspaceShortcut{Name: name, Path: p})
+	}
+	return out, nil
+}
+
+func (s *SessionStore) setShortcuts(static []WorkspaceShortcut, file string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.staticShortcuts = append([]WorkspaceShortcut(nil), static...)
+	s.shortcutsFile = strings.TrimSpace(file)
+}
+
+func (s *SessionStore) activeShortcuts() []WorkspaceShortcut {
+	s.mu.RLock()
+	static := append([]WorkspaceShortcut(nil), s.staticShortcuts...)
+	file := s.shortcutsFile
+	s.mu.RUnlock()
+
+	combined := make([]WorkspaceShortcut, 0, len(static))
+	combined = append(combined, static...)
+	if file != "" {
+		if fromFile, err := loadWorkspacesFile(file); err == nil {
+			combined = append(combined, fromFile...)
+		}
+	}
+	seen := make(map[string]bool, len(combined))
+	out := make([]WorkspaceShortcut, 0, len(combined))
+	for _, sc := range combined {
+		abs, err := canonicalPath(sc.Path)
+		if err != nil {
+			continue
+		}
+		info, err := os.Stat(abs)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		if seen[abs] {
+			continue
+		}
+		seen[abs] = true
+		out = append(out, WorkspaceShortcut{Name: sc.Name, Path: abs})
+	}
+	return out
+}
+
+func (s *SessionStore) shortcutPaths() []string {
+	list := s.activeShortcuts()
+	out := make([]string, 0, len(list))
+	for _, sc := range list {
+		out = append(out, sc.Path)
+	}
+	return out
 }
 
 func newSessionStore(dataDir string, roots []string) (*SessionStore, error) {
@@ -291,6 +391,11 @@ func (s *SessionStore) validateCwd(raw string) (string, error) {
 			return resolved, nil
 		}
 	}
+	for _, sc := range s.shortcutPaths() {
+		if pathWithin(resolved, sc) {
+			return resolved, nil
+		}
+	}
 	if fb := s.worktreeFallbackRoot(); fb != "" {
 		if fbResolved, ferr := filepath.EvalSymlinks(fb); ferr == nil && pathWithin(resolved, fbResolved) {
 			return resolved, nil
@@ -366,7 +471,8 @@ func workspaceGroupLabels(roots []string) map[string]string {
 
 func (s *SessionStore) discoverWorkspaces() ([]string, []WorkspaceGroup) {
 	roots := s.roots()
-	if len(roots) == 0 {
+	shortcuts := s.activeShortcuts()
+	if len(roots) == 0 && len(shortcuts) == 0 {
 		return []string{}, []WorkspaceGroup{}
 	}
 	// Visit most-specific (longest) roots first so an overlapping child root
@@ -382,8 +488,35 @@ func (s *SessionStore) discoverWorkspaces() ([]string, []WorkspaceGroup) {
 
 	labels := workspaceGroupLabels(ordered)
 	seen := make(map[string]bool)
-	groups := make([]WorkspaceGroup, 0, len(ordered))
+	groups := make([]WorkspaceGroup, 0, len(ordered)+1)
 	dirs := make([]string, 0)
+
+	if len(shortcuts) > 0 {
+		items := make([]WorkspaceItem, 0, len(shortcuts))
+		for _, sc := range shortcuts {
+			if len(dirs) >= maxDiscoveredWorkspaces {
+				break
+			}
+			if seen[sc.Path] {
+				continue
+			}
+			seen[sc.Path] = true
+			dirs = append(dirs, sc.Path)
+			items = append(items, WorkspaceItem{
+				Name:  sc.Name,
+				Path:  sc.Path,
+				Group: "Shortcuts",
+				IsGit: isGitDir(sc.Path),
+			})
+		}
+		if len(items) > 0 {
+			groups = append(groups, WorkspaceGroup{
+				Label: "Shortcuts",
+				Root:  "",
+				Items: items,
+			})
+		}
+	}
 
 	for _, root := range ordered {
 		if len(dirs) >= maxDiscoveredWorkspaces {
@@ -448,6 +581,9 @@ func (s *SessionStore) discoverWorkspaces() ([]string, []WorkspaceGroup) {
 	}
 
 	sort.Slice(groups, func(i, j int) bool {
+		if (groups[i].Root == "") != (groups[j].Root == "") {
+			return groups[i].Root == ""
+		}
 		li := strings.ToLower(groups[i].Label)
 		lj := strings.ToLower(groups[j].Label)
 		if li != lj {
