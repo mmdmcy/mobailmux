@@ -64,8 +64,11 @@ type server struct {
 	grokAlwaysApprove  bool
 	agyBase            string // optional override for tests
 	grokHome           string // optional override for tests
+	skillsHome         string // optional override for tests
 	agyLSAddr          string // optional override for Antigravity ConversationService host:port
 	agyCSRFToken       string // optional override for Antigravity CSRF token
+
+	usageCache         usageCache
 
 	modelMu          sync.Mutex
 	agyModels        []modelOption
@@ -566,6 +569,8 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("GET /auth/oidc/callback", s.handleOIDCCallback)
 
 	mux.HandleFunc("GET /api/meta", s.auth.require(s.handleMeta))
+	mux.HandleFunc("GET /api/usage", s.auth.require(s.handleUsage))
+	mux.HandleFunc("GET /api/skills", s.auth.require(s.handleSkills))
 	mux.HandleFunc("GET /api/sessions", s.auth.require(s.handleListSessions))
 	mux.HandleFunc("POST /api/sessions", s.auth.require(s.handleCreateSession))
 	mux.HandleFunc("GET /api/sessions/{id}", s.auth.require(s.handleGetSession))

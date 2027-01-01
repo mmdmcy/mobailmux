@@ -238,7 +238,7 @@ const (
 	// webAppVersion uses MAJOR.MINOR.PATCH (SemVer / Minecraft style):
 	// bump PATCH on fixes/small tweaks, MINOR on feature milestones, MAJOR on breaking overhauls.
 	// The 7-char git hash is appended automatically (e.g. 1.0.51.abc1234).
-	webAppVersion         = "1.4.3"
+	webAppVersion         = "1.5.0"
 	shellTokenPlaceholder = "__MBX_SHELL__"
 	bootScriptPlaceholder = "__MBX_BOOT_SCRIPT__"
 )
@@ -263,6 +263,7 @@ func embeddedAssetsHash() string {
 			"static/app.js",
 			"static/boot.js",
 			"static/style.css",
+			"static/icon.svg",
 			"static/sw.js",
 			"static/manifest.webmanifest",
 		} {

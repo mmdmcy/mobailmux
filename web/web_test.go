@@ -2174,7 +2174,7 @@ func TestPWAManifestAndIcons(t *testing.T) {
 	}
 	idxBody, _ := io.ReadAll(idxRes.Body)
 	idxRes.Body.Close()
-	if !strings.Contains(string(idxBody), `href="/icon-180.png"`) {
+	if !strings.Contains(string(idxBody), `href="/icon-180.png`) {
 		t.Fatalf("index.html missing PNG apple-touch-icon link")
 	}
 }

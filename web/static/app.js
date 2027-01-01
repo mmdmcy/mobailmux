@@ -365,6 +365,23 @@
     settingsDialog: document.getElementById("settings-dialog"),
     btnCloseSettings: document.getElementById("btn-close-settings"),
     btnDoneSettings: document.getElementById("btn-done-settings"),
+    btnUsage: document.getElementById("btn-usage"),
+    usageDialog: document.getElementById("usage-dialog"),
+    usageBody: document.getElementById("usage-body"),
+    usageUpdated: document.getElementById("usage-updated"),
+    btnRefreshUsage: document.getElementById("btn-refresh-usage"),
+    btnCloseUsage: document.getElementById("btn-close-usage"),
+    btnDoneUsage: document.getElementById("btn-done-usage"),
+    commandsDialog: document.getElementById("commands-dialog"),
+    commandsTabs: document.getElementById("commands-tabs"),
+    commandsSearch: document.getElementById("commands-search"),
+    commandsHint: document.getElementById("commands-hint"),
+    commandsList: document.getElementById("commands-list"),
+    btnCloseCommands: document.getElementById("btn-close-commands"),
+    composerPalette: document.getElementById("composer-palette"),
+    composerPaletteTitle: document.getElementById("composer-palette-title"),
+    composerPaletteHint: document.getElementById("composer-palette-hint"),
+    composerPaletteList: document.getElementById("composer-palette-list"),
     btnReloadApp: document.getElementById("btn-reload-app"),
     settingsShellVersion: document.getElementById("settings-shell-version"),
     appVersionTag: document.getElementById("app-version-tag"),
@@ -4071,6 +4088,9 @@
       return;
     }
     el.chatTitle.textContent = s.title || "Untitled session";
+    if (state.authInfo.authenticated && s.harness) {
+      ensureSkillsLoaded(s.harness, s.cwd || "");
+    }
     const subParts = [];
     const projPath = sessionProjectPath(s);
     if (projPath) subParts.push(basename(projPath));
@@ -6463,6 +6483,7 @@
       saveCurrentDraft(state.activeId, true);
     }
     if (voice.dictating) stopDictation();
+    closeComposerPalette();
     clearTimeout(state.selectRetryTimer);
     state.selectRetryTimer = null;
     state.selectRetryCount = 0;
@@ -7971,6 +7992,18 @@
 
   // --- Sending & SSE streaming ---
   async function sendMessage(overrideText = null) {
+    const preText = typeof overrideText === "string" ? overrideText : el.promptInput.value;
+    const localCmd = matchLocalCommand(preText);
+    if (localCmd && (typeof overrideText === "string" || state.pendingImages.length === 0)) {
+      if (typeof overrideText !== "string") {
+        el.promptInput.value = "";
+        autoResizePrompt();
+        saveCurrentDraft(state.activeId || NEW_DRAFT_KEY, true);
+      }
+      closeComposerPalette();
+      runLocalCommand(localCmd);
+      return;
+    }
     if (state.loadingSession) {
       setStatus("Still loading conversation…", false);
       return;
@@ -10040,9 +10073,23 @@
     if (voice.dictating) stopDictation();
     scheduleAutoResizePrompt();
     saveCurrentDraft();
+    updateComposerPalette();
     if (!el.promptInput.value.trim()) {
       maybeApplyPendingReload();
     }
+  });
+  el.promptInput.addEventListener("click", () => updateComposerPalette());
+  el.promptInput.addEventListener("keyup", (e) => {
+    if (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "Home" || e.key === "End") {
+      updateComposerPalette();
+    }
+  });
+  el.promptInput.addEventListener("blur", () => {
+    setTimeout(() => {
+      if (document.activeElement !== el.promptInput && (!el.composerPalette || !el.composerPalette.contains(document.activeElement))) {
+        closeComposerPalette();
+      }
+    }, 120);
   });
   const lightboxState = {
     gallery: [],
@@ -10489,6 +10536,8 @@
     return Boolean(
       el.newDialog?.open ||
       el.settingsDialog?.open ||
+      el.usageDialog?.open ||
+      el.commandsDialog?.open ||
       el.authDialog?.open ||
       el.fileViewer?.open ||
       el.lightbox?.open
@@ -10536,6 +10585,30 @@
     }
   });
   el.promptInput.addEventListener("keydown", (e) => {
+    if (paletteState.open && paletteState.items.length > 0 && !e.isComposing) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        stepComposerPalette(1);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        stepComposerPalette(-1);
+        return;
+      }
+      if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+        e.preventDefault();
+        const picked = paletteState.items[paletteState.activeIdx] || paletteState.items[0];
+        if (picked) applyPaletteItem(picked);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        dismissComposerPaletteForCurrentInput();
+        return;
+      }
+    }
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
       sendMessage();
@@ -10714,6 +10787,1008 @@
   if (el.btnDoneSettings && el.settingsDialog) {
     el.btnDoneSettings.addEventListener("click", () => el.settingsDialog.close());
   }
+
+  // --- Slash commands (/), $skill picker, and non-interrupting Usage popup ---
+  const LOCAL_SLASH_COMMANDS = Object.freeze([
+    {
+      id: "usage",
+      name: "usage",
+      aliases: ["quota"],
+      kind: "local",
+      badge: "Popup",
+      desc: "Show live account quota limits and this session's token usage without interrupting active turns.",
+    },
+    {
+      id: "context",
+      name: "context",
+      aliases: [],
+      kind: "local",
+      badge: "Popup",
+      desc: "Inspect this session's context window size and token breakdown.",
+    },
+    {
+      id: "skills",
+      name: "skills",
+      aliases: [],
+      kind: "local",
+      badge: "Popup",
+      desc: "Browse installed skills for the active agent and insert one into the message box.",
+    },
+    {
+      id: "model",
+      name: "model",
+      aliases: [],
+      kind: "local",
+      badge: "UI",
+      desc: "Open the model and reasoning effort picker for this chat.",
+    },
+    {
+      id: "new",
+      name: "new",
+      aliases: ["clear"],
+      kind: "local",
+      badge: "UI",
+      desc: "Start a new conversation.",
+    },
+    {
+      id: "settings",
+      name: "settings",
+      aliases: ["config"],
+      kind: "local",
+      badge: "UI",
+      desc: "Open display settings.",
+    },
+    {
+      id: "help",
+      name: "help",
+      aliases: ["commands"],
+      kind: "local",
+      badge: "Popup",
+      desc: "Show all slash commands, skills, and syntax for the active agent.",
+    },
+  ]);
+
+  const AGENT_SLASH_COMMANDS = Object.freeze({
+    agy: Object.freeze([
+      { name: "plan", kind: "agent", badge: "Agent", desc: "Explore the codebase and draft a reviewable implementation plan." },
+      { name: "goal", kind: "agent", badge: "Agent", desc: "Run autonomously until the goal is verified complete." },
+      { name: "compact", kind: "agent", badge: "Agent", desc: "Summarize the conversation into a compaction checkpoint to free context." },
+      { name: "grill-me", kind: "agent", badge: "Agent", desc: "Interview you one question at a time to resolve design decisions before coding." },
+      { name: "boost", kind: "agent", badge: "Agent", desc: "Run deep multi-agent reasoning, planning, and verification." },
+      { name: "swarm", kind: "agent", badge: "Agent", desc: "Launch a swarm of named workers coordinating on a shared board." },
+      { name: "teamwork", kind: "agent", badge: "Agent", desc: "Launch collaborative multi-agent teams for larger projects." },
+      { name: "browser", kind: "agent", badge: "Agent", desc: "Delegate web browsing or in-browser UI verification to the browser subagent." },
+      { name: "learn", kind: "agent", badge: "Agent", desc: "Capture session corrections as persistent rules or skills." },
+      { name: "schedule", kind: "agent", badge: "Agent", desc: "Set a one-shot timer or recurring cron schedule." },
+      { name: "btw", kind: "agent", badge: "Agent", desc: "Ask a side question without derailing the main task." },
+    ]),
+    codex: Object.freeze([]),
+    grok: Object.freeze([]),
+  });
+
+  function skillPrefixForHarness(harness) {
+    return harness === "codex" ? "$" : "/";
+  }
+
+  function activeComposerHarness() {
+    if (state.activeSession && state.activeSession.harness) {
+      return state.activeSession.harness;
+    }
+    return state.selectedHarness || "agy";
+  }
+
+  function activeComposerCwd() {
+    if (state.activeSession && state.activeSession.cwd) {
+      return state.activeSession.cwd;
+    }
+    return "";
+  }
+
+  function matchLocalCommand(text) {
+    const trimmed = String(text || "").trim();
+    if (!trimmed.startsWith("/")) return null;
+    if (/\s/.test(trimmed)) return null;
+    const token = trimmed.slice(1).toLowerCase();
+    if (!token) return null;
+    for (const cmd of LOCAL_SLASH_COMMANDS) {
+      if (cmd.name === token || (cmd.aliases && cmd.aliases.includes(token))) {
+        return cmd.id;
+      }
+    }
+    return null;
+  }
+
+  function detectComposerTrigger(text, cursorPos) {
+    const str = String(text || "");
+    const pos = typeof cursorPos === "number" ? Math.max(0, Math.min(cursorPos, str.length)) : str.length;
+    const before = str.slice(0, pos);
+    const after = str.slice(pos);
+    // Avoid triggering while editing in the middle of a path/word like /home/user.
+    if (after.length > 0 && !/^\s/.test(after)) {
+      return null;
+    }
+    const slashMatch = /^\/([a-zA-Z0-9_-]*)$/.exec(before);
+    if (slashMatch) {
+      return { mode: "slash", query: slashMatch[1], start: 0, end: pos };
+    }
+    const skillMatch = /(^|\s)\$([a-zA-Z0-9_-]*)$/.exec(before);
+    if (skillMatch) {
+      const dollarIdx = pos - skillMatch[2].length - 1;
+      return { mode: "skill", query: skillMatch[2], start: dollarIdx, end: pos };
+    }
+    return null;
+  }
+
+  const skillsCache = new Map();
+  const skillsInFlight = new Map();
+  const SKILLS_CACHE_TTL_MS = 60 * 1000;
+
+  function skillsCacheKey(harness, cwd) {
+    return `${harness || "agy"}|${cwd || ""}`;
+  }
+
+  function getCachedSkills(harness, cwd) {
+    const entry = skillsCache.get(skillsCacheKey(harness, cwd));
+    if (!entry) return null;
+    return entry;
+  }
+
+  async function ensureSkillsLoaded(harness, cwd, force = false) {
+    const h = harness || "agy";
+    const key = skillsCacheKey(h, cwd);
+    const existing = skillsCache.get(key);
+    if (!force && existing && (Date.now() - existing.loadedAt) < SKILLS_CACHE_TTL_MS) {
+      return existing;
+    }
+    if (skillsInFlight.has(key)) {
+      return skillsInFlight.get(key);
+    }
+    const params = new URLSearchParams({ harness: h });
+    if (cwd) params.set("cwd", cwd);
+    const p = (async () => {
+      try {
+        const res = await apiFetch(`/api/skills?${params.toString()}`);
+        if (!res.ok) return existing || { skills: [], skillPrefix: skillPrefixForHarness(h), loadedAt: Date.now() };
+        const data = await res.json();
+        const entry = {
+          skills: Array.isArray(data.skills) ? data.skills : [],
+          skillPrefix: data.skill_prefix || skillPrefixForHarness(h),
+          loadedAt: Date.now(),
+        };
+        skillsCache.set(key, entry);
+        return entry;
+      } catch {
+        return existing || { skills: [], skillPrefix: skillPrefixForHarness(h), loadedAt: Date.now() };
+      } finally {
+        skillsInFlight.delete(key);
+      }
+    })();
+    skillsInFlight.set(key, p);
+    return p;
+  }
+
+  const paletteState = {
+    open: false,
+    mode: "",
+    query: "",
+    start: 0,
+    end: 0,
+    items: [],
+    activeIdx: 0,
+    dismissedValue: "",
+  };
+
+  function closeComposerPalette() {
+    paletteState.open = false;
+    paletteState.items = [];
+    paletteState.activeIdx = 0;
+    if (el.composerPalette) {
+      el.composerPalette.hidden = true;
+    }
+  }
+
+  function dismissComposerPaletteForCurrentInput() {
+    paletteState.dismissedValue = el.promptInput ? el.promptInput.value : "";
+    closeComposerPalette();
+  }
+
+  function scoreMatch(query, name, aliases, desc) {
+    const q = String(query || "").trim().toLowerCase();
+    if (!q) return 10;
+    const n = String(name || "").toLowerCase();
+    if (n === q) return 100;
+    if (n.startsWith(q)) return 80;
+    if (Array.isArray(aliases) && aliases.some((a) => a.toLowerCase().startsWith(q))) return 70;
+    if (n.includes(q)) return 50;
+    if (String(desc || "").toLowerCase().includes(q)) return 25;
+    return 0;
+  }
+
+  function buildPaletteItems(mode, query, harness, skillList) {
+    const q = String(query || "").trim().toLowerCase();
+    const nativePrefix = skillPrefixForHarness(harness);
+    const out = [];
+
+    if (mode === "slash") {
+      for (const cmd of LOCAL_SLASH_COMMANDS) {
+        const sc = scoreMatch(q, cmd.name, cmd.aliases, cmd.desc);
+        if (sc > 0) {
+          out.push({
+            id: cmd.id,
+            name: cmd.name,
+            display: "/" + cmd.name,
+            kind: "local",
+            badge: cmd.badge,
+            desc: cmd.desc,
+            score: sc + 1000,
+          });
+        }
+      }
+      const agentCmds = AGENT_SLASH_COMMANDS[harness] || [];
+      for (const cmd of agentCmds) {
+        const sc = scoreMatch(q, cmd.name, null, cmd.desc);
+        if (sc > 0) {
+          out.push({
+            name: cmd.name,
+            display: "/" + cmd.name,
+            kind: "agent",
+            badge: cmd.badge,
+            desc: cmd.desc,
+            score: sc + 500,
+          });
+        }
+      }
+      // Show installed skills under / for harnesses that invoke skills with /skill-name.
+      if (nativePrefix === "/") {
+        for (const sk of skillList) {
+          if (sk.slash_disabled) continue;
+          const sc = scoreMatch(q, sk.name, null, sk.description);
+          if (sc > 0) {
+            out.push({
+              name: sk.name,
+              display: "/" + sk.name,
+              insertToken: "/" + sk.name,
+              kind: "skill",
+              badge: sk.scope === "workspace" ? "Workspace skill" : "Skill",
+              desc: sk.description || "Installed skill",
+              score: sc + (sk.scope === "workspace" ? 220 : 200),
+            });
+          }
+        }
+      }
+    } else if (mode === "skill") {
+      for (const sk of skillList) {
+        const sc = scoreMatch(q, sk.name, null, sk.description);
+        if (sc > 0) {
+          const tok = nativePrefix + sk.name;
+          out.push({
+            name: sk.name,
+            display: "$" + sk.name,
+            insertToken: tok,
+            kind: "skill",
+            badge: nativePrefix === "/" ? `→ ${tok}` : (sk.scope === "workspace" ? "Workspace" : "Skill"),
+            desc: sk.description || "Installed skill",
+            score: sc + (sk.scope === "workspace" ? 220 : 200),
+          });
+        }
+      }
+    }
+
+    out.sort((a, b) => (b.score - a.score) || a.name.localeCompare(b.name));
+    return out.slice(0, 18);
+  }
+
+  function renderComposerPalette() {
+    if (!el.composerPalette || !el.composerPaletteList) return;
+    if (!paletteState.open) {
+      el.composerPalette.hidden = true;
+      return;
+    }
+    const harness = activeComposerHarness();
+    const nativePrefix = skillPrefixForHarness(harness);
+    if (el.composerPaletteTitle) {
+      el.composerPaletteTitle.textContent = paletteState.mode === "skill" ? "Skills" : "Commands";
+    }
+    if (el.composerPaletteHint) {
+      el.composerPaletteHint.textContent = paletteState.mode === "skill"
+        ? (nativePrefix === "/" ? `${harness} uses /skill · Enter/Tab` : `${harness} uses $skill · Enter/Tab`)
+        : "Popup cmds never interrupt · ↑↓ Enter";
+    }
+    el.composerPaletteList.replaceChildren();
+    if (paletteState.items.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "palette-empty";
+      empty.textContent = paletteState.mode === "skill"
+        ? "No matching skills found for this agent."
+        : "No matching commands.";
+      el.composerPaletteList.appendChild(empty);
+      el.composerPalette.hidden = false;
+      return;
+    }
+
+    paletteState.activeIdx = Math.max(0, Math.min(paletteState.activeIdx, paletteState.items.length - 1));
+    paletteState.items.forEach((item, idx) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "palette-item" + (idx === paletteState.activeIdx ? " active" : "");
+      btn.setAttribute("role", "option");
+      btn.setAttribute("aria-selected", String(idx === paletteState.activeIdx));
+
+      const main = document.createElement("span");
+      main.className = "palette-item-main";
+      const top = document.createElement("span");
+      top.className = "palette-item-top";
+      const name = document.createElement("span");
+      name.className = "palette-item-name";
+      name.textContent = item.display;
+      top.appendChild(name);
+      main.appendChild(top);
+      if (item.desc) {
+        const desc = document.createElement("span");
+        desc.className = "palette-item-desc";
+        desc.textContent = item.desc;
+        main.appendChild(desc);
+      }
+
+      const right = document.createElement("span");
+      right.className = "palette-item-right";
+      const kind = document.createElement("span");
+      kind.className = `palette-kind ${item.kind}`;
+      kind.textContent = item.badge;
+      const enter = document.createElement("span");
+      enter.className = "palette-enter";
+      enter.setAttribute("aria-hidden", "true");
+      enter.textContent = "↵";
+      right.append(kind, enter);
+
+      btn.append(main, right);
+      btn.addEventListener("pointerdown", (e) => {
+        e.preventDefault();
+      });
+      btn.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+      });
+      btn.addEventListener("click", () => applyPaletteItem(item));
+      el.composerPaletteList.appendChild(btn);
+    });
+    el.composerPalette.hidden = false;
+    const activeEl = el.composerPaletteList.children[paletteState.activeIdx];
+    if (activeEl && typeof activeEl.scrollIntoView === "function") {
+      activeEl.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  function stepComposerPalette(delta) {
+    if (!paletteState.open || paletteState.items.length === 0) return;
+    const n = paletteState.items.length;
+    paletteState.activeIdx = (paletteState.activeIdx + delta + n) % n;
+    renderComposerPalette();
+  }
+
+  function updateComposerPalette() {
+    if (!el.promptInput) return;
+    const val = el.promptInput.value;
+    if (paletteState.dismissedValue && val === paletteState.dismissedValue) {
+      closeComposerPalette();
+      return;
+    }
+    paletteState.dismissedValue = "";
+    const pos = typeof el.promptInput.selectionStart === "number" ? el.promptInput.selectionStart : val.length;
+    const trig = detectComposerTrigger(val, pos);
+    if (!trig) {
+      closeComposerPalette();
+      return;
+    }
+    const harness = activeComposerHarness();
+    const cwd = activeComposerCwd();
+    const cached = getCachedSkills(harness, cwd);
+    const skillList = cached ? cached.skills : [];
+
+    paletteState.open = true;
+    paletteState.mode = trig.mode;
+    paletteState.query = trig.query;
+    paletteState.start = trig.start;
+    paletteState.end = trig.end;
+    paletteState.items = buildPaletteItems(trig.mode, trig.query, harness, skillList);
+    paletteState.activeIdx = 0;
+    renderComposerPalette();
+
+    if (!cached && state.authInfo.authenticated) {
+      ensureSkillsLoaded(harness, cwd).then((entry) => {
+        if (!paletteState.open) return;
+        const curPos = typeof el.promptInput.selectionStart === "number" ? el.promptInput.selectionStart : el.promptInput.value.length;
+        const curTrig = detectComposerTrigger(el.promptInput.value, curPos);
+        if (!curTrig || curTrig.mode !== trig.mode) return;
+        paletteState.query = curTrig.query;
+        paletteState.start = curTrig.start;
+        paletteState.end = curTrig.end;
+        paletteState.items = buildPaletteItems(curTrig.mode, curTrig.query, activeComposerHarness(), entry.skills || []);
+        paletteState.activeIdx = 0;
+        renderComposerPalette();
+      });
+    }
+  }
+
+  function insertTextIntoComposer(token, replaceStart, replaceEnd) {
+    const val = el.promptInput.value;
+    const start = typeof replaceStart === "number" ? replaceStart : (typeof el.promptInput.selectionStart === "number" ? el.promptInput.selectionStart : val.length);
+    const end = typeof replaceEnd === "number" ? replaceEnd : (typeof el.promptInput.selectionEnd === "number" ? el.promptInput.selectionEnd : start);
+    const before = val.slice(0, start);
+    const after = val.slice(end);
+    const needsLeadingSpace = before.length > 0 && !/\s$/.test(before);
+    const needsTrailingSpace = after.length === 0 || !/^\s/.test(after);
+    const insert = (needsLeadingSpace ? " " : "") + token + (needsTrailingSpace ? " " : "");
+    el.promptInput.value = before + insert + after;
+    const caret = before.length + insert.length;
+    el.promptInput.focus();
+    try {
+      el.promptInput.setSelectionRange(caret, caret);
+    } catch {
+      // ignore on unsupported inputs
+    }
+    autoResizePrompt();
+    saveCurrentDraft();
+  }
+
+  function applyPaletteItem(item) {
+    if (!item) return;
+    const start = paletteState.start;
+    const end = paletteState.end;
+    closeComposerPalette();
+    if (item.kind === "local") {
+      const val = el.promptInput.value;
+      const next = (val.slice(0, start) + val.slice(end)).trim();
+      el.promptInput.value = next;
+      autoResizePrompt();
+      saveCurrentDraft(state.activeId || NEW_DRAFT_KEY, true);
+      runLocalCommand(item.id);
+      return;
+    }
+    const token = item.insertToken || ("/" + item.name);
+    insertTextIntoComposer(token, start, end);
+  }
+
+  function runLocalCommand(id) {
+    switch (id) {
+      case "usage":
+        openUsageDialog({ refresh: false, focusSession: false });
+        return;
+      case "context":
+        openUsageDialog({ refresh: false, focusSession: true });
+        return;
+      case "skills":
+        openCommandsDialog("skills");
+        return;
+      case "help":
+        openCommandsDialog("commands");
+        return;
+      case "new":
+        openNewDialog();
+        return;
+      case "settings":
+        openDrawer(false);
+        applyDisplayPrefs();
+        renderVersionInfo();
+        if (el.settingsDialog && !el.settingsDialog.open) el.settingsDialog.showModal();
+        return;
+      case "model":
+        if (!state.activeSession) {
+          setStatus("Open a conversation to choose its model.");
+          return;
+        }
+        if (harnessSupportsEffort(state.activeSession.harness)) {
+          showModelSettings(true);
+          if (el.codexModelGroup) el.codexModelGroup.focus();
+        } else if (el.chatModelSelect && !el.chatModelSelect.hidden) {
+          el.chatModelSelect.focus();
+          if (typeof el.chatModelSelect.showPicker === "function") {
+            try { el.chatModelSelect.showPicker(); } catch { /* ignore */ }
+          }
+        }
+        return;
+    }
+  }
+
+  // --- Usage & limits popup ---
+  function formatTokenCount(n) {
+    const num = Number(n) || 0;
+    if (num >= 1000000) return `${(num / 1000000).toFixed(2).replace(/\.00$/, "")}M`;
+    if (num >= 1000) return `${(num / 1000).toFixed(num >= 100000 ? 0 : 1).replace(/\.0$/, "")}k`;
+    return String(num);
+  }
+
+  function formatResetTime(isoStr, nowMs = Date.now()) {
+    if (!isoStr) return "";
+    const ts = Date.parse(isoStr);
+    if (!Number.isFinite(ts)) return "";
+    const diffMs = ts - nowMs;
+    const d = new Date(ts);
+    const timePart = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    if (diffMs <= 0) return `Resetting soon (${timePart})`;
+    const totalMins = Math.max(1, Math.round(diffMs / 60000));
+    const days = Math.floor(totalMins / (24 * 60));
+    const hours = Math.floor((totalMins % (24 * 60)) / 60);
+    const mins = totalMins % 60;
+    let rel = "";
+    if (days > 0) {
+      rel = hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+      const datePart = d.toLocaleDateString([], { month: "short", day: "numeric" });
+      return `Resets in ${rel} (${datePart}, ${timePart})`;
+    }
+    if (hours > 0) {
+      rel = mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+    } else {
+      rel = `${mins}m`;
+    }
+    return `Resets in ${rel} (${timePart})`;
+  }
+
+  function localSessionUsageFallback() {
+    if (!state.activeSession) return null;
+    const s = state.activeSession;
+    let input = 0;
+    let output = 0;
+    let cached = 0;
+    let thinking = 0;
+    let total = 0;
+    let turns = 0;
+    for (const m of state.messages || []) {
+      if (!m || m.role !== "assistant") continue;
+      turns++;
+      if (!m.usage) continue;
+      input += m.usage.input_tokens || 0;
+      output += m.usage.output_tokens || 0;
+      cached += m.usage.cache_read_tokens || 0;
+      thinking += m.usage.thinking_tokens || 0;
+      total += m.usage.total_tokens || ((m.usage.input_tokens || 0) + (m.usage.output_tokens || 0));
+    }
+    const ctx = latestContextTokens(state.messages || [], s.harness);
+    return {
+      id: s.id,
+      title: s.title,
+      harness: s.harness,
+      model: s.model_label || s.model || "",
+      active: Boolean(state.streaming || s.active),
+      turns,
+      context_tokens: ctx,
+      input_tokens: input,
+      output_tokens: output,
+      cache_read_tokens: cached,
+      thinking_tokens: thinking,
+      total_tokens: total,
+    };
+  }
+
+  const usageState = {
+    reqGen: 0,
+    lastData: null,
+    loading: false,
+    error: "",
+  };
+
+  function renderUsageDialog() {
+    if (!el.usageBody) return;
+    const body = el.usageBody;
+    body.replaceChildren();
+
+    const data = usageState.lastData;
+    const sess = (data && data.session) || localSessionUsageFallback();
+    const activeHarness = state.activeSession ? state.activeSession.harness : "";
+
+    if (sess) {
+      const sec = document.createElement("section");
+      sec.className = "usage-section current-harness";
+      const head = document.createElement("div");
+      head.className = "usage-section-head";
+      const titleWrap = document.createElement("div");
+      titleWrap.className = "usage-section-title-wrap";
+      const h3 = document.createElement("h3");
+      h3.className = "usage-section-title";
+      h3.textContent = "This session";
+      const hPill = document.createElement("span");
+      hPill.className = "usage-pill";
+      hPill.textContent = sess.harness;
+      titleWrap.append(h3, hPill);
+      if (sess.model) {
+        const mPill = document.createElement("span");
+        mPill.className = "usage-pill";
+        mPill.textContent = sess.model;
+        titleWrap.appendChild(mPill);
+      }
+      const statusPill = document.createElement("span");
+      statusPill.className = "usage-pill " + (sess.active ? "running" : "ok");
+      statusPill.textContent = sess.active ? "● Running" : "Idle";
+      head.append(titleWrap, statusPill);
+      sec.appendChild(head);
+
+      const grid = document.createElement("div");
+      grid.className = "usage-stat-grid";
+      const stats = [];
+      if (sess.context_tokens > 0) {
+        const warnMark = sess.context_tokens >= 200000 ? " !" : sess.context_tokens >= 160000 ? " ⚠" : "";
+        stats.push({ label: "Context", value: formatTokenCount(sess.context_tokens) + warnMark });
+      }
+      if (sess.input_tokens > 0 || sess.output_tokens > 0) {
+        stats.push({ label: "Input", value: formatTokenCount(sess.input_tokens) });
+        stats.push({ label: "Output", value: formatTokenCount(sess.output_tokens) });
+      }
+      if (sess.cache_read_tokens > 0) {
+        stats.push({ label: "Cache read", value: formatTokenCount(sess.cache_read_tokens) });
+      }
+      if (sess.thinking_tokens > 0) {
+        stats.push({ label: "Thinking", value: formatTokenCount(sess.thinking_tokens) });
+      }
+      if (sess.turns > 0) {
+        stats.push({ label: "Replies", value: String(sess.turns) });
+      }
+      if (stats.length > 0) {
+        for (const st of stats) {
+          const box = document.createElement("div");
+          box.className = "usage-stat";
+          const lbl = document.createElement("span");
+          lbl.className = "usage-stat-label";
+          lbl.textContent = st.label;
+          const val = document.createElement("span");
+          val.className = "usage-stat-value";
+          val.textContent = st.value;
+          box.append(lbl, val);
+          grid.appendChild(box);
+        }
+        sec.appendChild(grid);
+      } else {
+        const note = document.createElement("p");
+        note.className = "usage-subcopy";
+        note.textContent = "No token usage recorded for this conversation yet.";
+        sec.appendChild(note);
+      }
+      body.appendChild(sec);
+    }
+
+    if (usageState.loading && !data) {
+      const loadingSec = document.createElement("section");
+      loadingSec.className = "usage-section";
+      const p = document.createElement("p");
+      p.className = "usage-subcopy";
+      p.textContent = "Checking live account limits…";
+      loadingSec.appendChild(p);
+      body.appendChild(loadingSec);
+    } else if (usageState.error && !data) {
+      const errSec = document.createElement("section");
+      errSec.className = "usage-section";
+      const p = document.createElement("p");
+      p.className = "form-error";
+      p.textContent = usageState.error;
+      errSec.appendChild(p);
+      body.appendChild(errSec);
+    } else if (data && Array.isArray(data.harnesses)) {
+      const ordered = data.harnesses
+        .filter((h) => h && (h.available || (Array.isArray(h.groups) && h.groups.length > 0)))
+        .slice()
+        .sort((a, b) => {
+          if (a.id === activeHarness && b.id !== activeHarness) return -1;
+          if (b.id === activeHarness && a.id !== activeHarness) return 1;
+          return 0;
+        });
+
+      if (ordered.length === 0) {
+        const empty = document.createElement("section");
+        empty.className = "usage-section";
+        const p = document.createElement("p");
+        p.className = "usage-subcopy";
+        p.textContent = "No local agent CLIs with quota info were found on this device.";
+        empty.appendChild(p);
+        body.appendChild(empty);
+      }
+
+      for (const h of ordered) {
+        const sec = document.createElement("section");
+        sec.className = "usage-section" + (h.id === activeHarness ? " current-harness" : "");
+
+        const head = document.createElement("div");
+        head.className = "usage-section-head";
+        const titleWrap = document.createElement("div");
+        titleWrap.className = "usage-section-title-wrap";
+        const h3 = document.createElement("h3");
+        h3.className = "usage-section-title";
+        h3.textContent = h.label || h.id;
+        titleWrap.appendChild(h3);
+        if (h.plan) {
+          const plan = document.createElement("span");
+          plan.className = "usage-pill";
+          plan.textContent = h.plan;
+          titleWrap.appendChild(plan);
+        }
+        const badge = document.createElement("span");
+        if (h.state === "ok") {
+          badge.className = "usage-pill ok";
+          badge.textContent = "✓ Live";
+        } else if (h.state === "tui_only") {
+          badge.className = "usage-pill warn";
+          badge.textContent = "TUI only";
+        } else {
+          badge.className = "usage-pill warn";
+          badge.textContent = "! Unavailable";
+        }
+        head.append(titleWrap, badge);
+        sec.appendChild(head);
+
+        if (Array.isArray(h.groups) && h.groups.length > 0) {
+          for (const g of h.groups) {
+            const grp = document.createElement("div");
+            grp.className = "usage-group";
+            if (g.name && g.name !== h.label) {
+              const gn = document.createElement("div");
+              gn.className = "usage-group-name";
+              gn.textContent = g.name;
+              grp.appendChild(gn);
+            }
+            if (g.description) {
+              const gd = document.createElement("div");
+              gd.className = "usage-group-desc";
+              gd.textContent = g.description;
+              grp.appendChild(gd);
+            }
+            for (const b of g.buckets || []) {
+              const row = document.createElement("div");
+              row.className = "usage-bucket";
+              const used = Math.max(0, Math.min(100, Number(b.used_percent) || 0));
+              const rem = Math.max(0, Math.min(100, Number(b.remaining_percent ?? (100 - used))));
+              const topRow = document.createElement("div");
+              topRow.className = "usage-bucket-row";
+              const lbl = document.createElement("span");
+              lbl.className = "usage-bucket-label";
+              lbl.textContent = b.label || "Limit";
+              const pct = document.createElement("span");
+              pct.className = "usage-bucket-pct";
+              const severityMark = used >= 95 ? "! " : used >= 80 ? "⚠ " : "";
+              pct.textContent = `${severityMark}${Math.round(rem)}% left · ${Math.round(used)}% used`;
+              topRow.append(lbl, pct);
+
+              const track = document.createElement("div");
+              track.className = "usage-bar-track";
+              track.setAttribute("role", "progressbar");
+              track.setAttribute("aria-valuemin", "0");
+              track.setAttribute("aria-valuemax", "100");
+              track.setAttribute("aria-valuenow", String(Math.round(used)));
+              track.setAttribute("aria-label", `${g.name || h.label} ${b.label || "limit"} used`);
+              const fill = document.createElement("div");
+              fill.className = "usage-bar-fill" + (used === 0 ? " zero" : used >= 95 ? " crit" : used >= 80 ? " warn" : "");
+              fill.style.width = `${used}%`;
+              track.appendChild(fill);
+
+              row.append(topRow, track);
+              const resetText = formatResetTime(b.resets_at);
+              if (resetText) {
+                const meta = document.createElement("div");
+                meta.className = "usage-bucket-meta";
+                meta.textContent = resetText;
+                row.appendChild(meta);
+              }
+              grp.appendChild(row);
+            }
+            sec.appendChild(grp);
+          }
+        } else if (h.detail) {
+          const note = document.createElement("p");
+          note.className = "usage-subcopy";
+          note.textContent = h.detail;
+          sec.appendChild(note);
+        }
+        body.appendChild(sec);
+      }
+    }
+
+    if (el.usageUpdated) {
+      if (usageState.loading) {
+        el.usageUpdated.textContent = "Refreshing…";
+      } else if (data && data.fetched_at) {
+        const dt = new Date(data.fetched_at);
+        const t = Number.isNaN(dt.getTime()) ? "" : dt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+        el.usageUpdated.textContent = t ? `Updated ${t}${data.cached ? " (cached)" : ""}` : "";
+      } else {
+        el.usageUpdated.textContent = "";
+      }
+    }
+    if (el.btnRefreshUsage) {
+      el.btnRefreshUsage.disabled = usageState.loading;
+    }
+  }
+
+  async function openUsageDialog({ refresh = false } = {}) {
+    if (!el.usageDialog) return;
+    const gen = ++usageState.reqGen;
+    usageState.loading = true;
+    usageState.error = "";
+    renderUsageDialog();
+    if (!el.usageDialog.open) {
+      el.usageDialog.showModal();
+    }
+    const params = new URLSearchParams();
+    if (state.activeId) params.set("session", state.activeId);
+    if (refresh) params.set("refresh", "1");
+    const qs = params.toString();
+    try {
+      const res = await apiFetch("/api/usage" + (qs ? `?${qs}` : ""));
+      if (gen !== usageState.reqGen) return;
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        usageState.error = errData.error || "Could not load usage right now.";
+      } else {
+        usageState.lastData = await res.json();
+      }
+    } catch (err) {
+      if (gen !== usageState.reqGen) return;
+      usageState.error = formatFetchError(err, "Could not load usage right now.");
+    } finally {
+      if (gen === usageState.reqGen) {
+        usageState.loading = false;
+        renderUsageDialog();
+      }
+    }
+  }
+
+  // --- Commands & skills browser dialog ---
+  const commandsDialogState = {
+    tab: "skills",
+    skills: [],
+  };
+
+  function renderCommandsDialog() {
+    if (!el.commandsList) return;
+    const harness = activeComposerHarness();
+    const nativePrefix = skillPrefixForHarness(harness);
+    const query = (el.commandsSearch ? el.commandsSearch.value : "").trim().toLowerCase();
+
+    if (el.commandsTabs) {
+      for (const btn of el.commandsTabs.querySelectorAll("[data-tab]")) {
+        const active = btn.dataset.tab === commandsDialogState.tab;
+        btn.setAttribute("aria-selected", String(active));
+        btn.classList.toggle("selected", active);
+      }
+    }
+    if (el.commandsHint) {
+      if (commandsDialogState.tab === "skills") {
+        el.commandsHint.textContent = nativePrefix === "/"
+          ? `Active agent: ${harness}. Type $ or / in the message box — selecting a skill inserts /skill-name.`
+          : `Active agent: ${harness}. Type $ in the message box — selecting a skill inserts $skill-name.`;
+      } else {
+        el.commandsHint.textContent = `Popup commands run immediately even while a turn is active. Agent commands send directly to ${harness}.`;
+      }
+    }
+
+    el.commandsList.replaceChildren();
+    let items = [];
+    if (commandsDialogState.tab === "skills") {
+      items = commandsDialogState.skills
+        .filter((sk) => !query || sk.name.toLowerCase().includes(query) || (sk.description || "").toLowerCase().includes(query))
+        .map((sk) => ({
+          name: sk.name,
+          display: nativePrefix + sk.name,
+          insertToken: nativePrefix + sk.name,
+          kind: "skill",
+          badge: sk.scope === "workspace" ? "Workspace" : sk.scope === "bundled" ? "Bundled" : "Global",
+          desc: sk.description || "Installed skill",
+        }));
+    } else {
+      for (const cmd of LOCAL_SLASH_COMMANDS) {
+        if (!query || scoreMatch(query, cmd.name, cmd.aliases, cmd.desc) > 0) {
+          items.push({
+            id: cmd.id,
+            name: cmd.name,
+            display: "/" + cmd.name,
+            kind: "local",
+            badge: cmd.badge,
+            desc: cmd.desc,
+          });
+        }
+      }
+      for (const cmd of AGENT_SLASH_COMMANDS[harness] || []) {
+        if (!query || scoreMatch(query, cmd.name, null, cmd.desc) > 0) {
+          items.push({
+            name: cmd.name,
+            display: "/" + cmd.name,
+            kind: "agent",
+            badge: cmd.badge,
+            desc: cmd.desc,
+          });
+        }
+      }
+    }
+
+    if (items.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "palette-empty";
+      empty.textContent = commandsDialogState.tab === "skills"
+        ? "No matching skills found for this agent."
+        : "No matching commands.";
+      el.commandsList.appendChild(empty);
+      return;
+    }
+
+    for (const item of items) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "commands-item";
+      const main = document.createElement("span");
+      main.className = "palette-item-main";
+      const name = document.createElement("span");
+      name.className = "palette-item-name";
+      name.textContent = item.display;
+      main.appendChild(name);
+      if (item.desc) {
+        const desc = document.createElement("span");
+        desc.className = "palette-item-desc";
+        desc.textContent = item.desc;
+        main.appendChild(desc);
+      }
+      const badge = document.createElement("span");
+      badge.className = `palette-kind ${item.kind}`;
+      badge.textContent = item.badge;
+      btn.append(main, badge);
+      btn.addEventListener("click", () => {
+        if (el.commandsDialog && el.commandsDialog.open) el.commandsDialog.close();
+        if (item.kind === "local") {
+          runLocalCommand(item.id);
+        } else {
+          insertTextIntoComposer(item.insertToken || ("/" + item.name));
+        }
+      });
+      el.commandsList.appendChild(btn);
+    }
+  }
+
+  async function openCommandsDialog(tab = "skills") {
+    if (!el.commandsDialog) return;
+    commandsDialogState.tab = tab === "commands" ? "commands" : "skills";
+    if (el.commandsSearch) el.commandsSearch.value = "";
+    const harness = activeComposerHarness();
+    const cwd = activeComposerCwd();
+    const cached = getCachedSkills(harness, cwd);
+    commandsDialogState.skills = cached ? cached.skills : [];
+    renderCommandsDialog();
+    if (!el.commandsDialog.open) el.commandsDialog.showModal();
+    if (el.commandsSearch) el.commandsSearch.focus();
+    const entry = await ensureSkillsLoaded(harness, cwd);
+    commandsDialogState.skills = entry.skills || [];
+    if (el.commandsDialog.open) renderCommandsDialog();
+  }
+
+  if (el.btnUsage) {
+    el.btnUsage.addEventListener("click", () => openUsageDialog({ refresh: false }));
+  }
+  if (el.btnRefreshUsage) {
+    el.btnRefreshUsage.addEventListener("click", () => openUsageDialog({ refresh: true }));
+  }
+  if (el.btnCloseUsage && el.usageDialog) {
+    el.btnCloseUsage.addEventListener("click", () => el.usageDialog.close());
+  }
+  if (el.btnDoneUsage && el.usageDialog) {
+    el.btnDoneUsage.addEventListener("click", () => el.usageDialog.close());
+  }
+  if (el.usageDialog) {
+    el.usageDialog.addEventListener("click", (e) => {
+      if (e.target === el.usageDialog) el.usageDialog.close();
+    });
+  }
+  if (el.btnCloseCommands && el.commandsDialog) {
+    el.btnCloseCommands.addEventListener("click", () => el.commandsDialog.close());
+  }
+  if (el.commandsDialog) {
+    el.commandsDialog.addEventListener("click", (e) => {
+      if (e.target === el.commandsDialog) el.commandsDialog.close();
+    });
+  }
+  if (el.commandsTabs) {
+    el.commandsTabs.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-tab]");
+      if (!btn) return;
+      commandsDialogState.tab = btn.dataset.tab === "commands" ? "commands" : "skills";
+      renderCommandsDialog();
+    });
+  }
+  if (el.commandsSearch) {
+    el.commandsSearch.addEventListener("input", () => renderCommandsDialog());
+  }
   const bindPrefToggle = (inputEl, key, onChange) => {
     if (!inputEl) return;
     inputEl.addEventListener("change", () => {
@@ -10757,6 +11832,10 @@
     buildContextNotice,
     formatModelLabel,
     latestContextTokens,
+    detectComposerTrigger,
+    matchLocalCommand,
+    formatResetTime,
+    skillPrefixForHarness,
   });
   if (typeof window.__mbxBootDisarm === "function") {
     window.__mbxBootDisarm();

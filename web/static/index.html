@@ -9,9 +9,9 @@
   <meta name="apple-mobile-web-app-title" content="mbx-web">
   <title>mbx-web</title>
   <link rel="manifest" href="/manifest.webmanifest">
-  <link rel="icon" type="image/svg+xml" href="/icon.svg">
-  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
-  <link rel="apple-touch-icon" sizes="180x180" href="/icon-180.png">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg?v=__MBX_SHELL__">
+  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png?v=__MBX_SHELL__">
+  <link rel="apple-touch-icon" sizes="180x180" href="/icon-180.png?v=__MBX_SHELL__">
   <link rel="stylesheet" href="/style.css?v=__MBX_SHELL__">
 </head>
 <body>
@@ -21,7 +21,7 @@
     <aside id="sidebar" class="sidebar" aria-label="Conversations">
       <div class="sidebar-top">
         <div class="brand">
-          <img src="/icon.svg" alt="" class="brand-mark" width="22" height="22">
+          <img src="/icon.svg?v=__MBX_SHELL__" alt="" class="brand-mark" width="22" height="22">
           <span class="brand-name">mbx-web</span>
           <span id="sidebar-host-badge" class="host-pill" hidden></span>
         </div>
@@ -90,6 +90,9 @@
             </button>
             <span id="header-host-badge" class="host-pill" hidden></span>
             <select id="header-device-select" class="device-select header-device-select" aria-label="Switch device" hidden></select>
+            <button id="btn-usage" class="icon-btn usage-toggle-btn" type="button" title="Usage &amp; limits (/usage)" aria-label="Usage and limits">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 14l4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/><path d="M7 19h10"/></svg>
+            </button>
             <button id="btn-call" class="icon-btn call-toggle-btn" type="button" title="Voice Call Mode" aria-label="Toggle voice call mode" aria-pressed="false" hidden>
               <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.79 19.79 0 0 1 2.12 4.18 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.362 1.903.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.907.338 1.85.573 2.81.7A2 2 0 0 1 22 16.92z"/></svg>
             </button>
@@ -187,6 +190,13 @@
             <span id="codex-model-warning" class="model-warning" role="status" hidden></span>
             <div id="codex-effort-group" class="compact-seg" role="radiogroup" aria-label="Reasoning effort"></div>
           </div>
+          <div id="composer-palette" class="composer-palette" role="region" aria-label="Commands and skills" hidden>
+            <div id="composer-palette-head" class="composer-palette-head">
+              <span id="composer-palette-title" class="composer-palette-title">Commands</span>
+              <span id="composer-palette-hint" class="composer-palette-hint"></span>
+            </div>
+            <div id="composer-palette-list" class="composer-palette-list" role="listbox" aria-label="Matching commands and skills"></div>
+          </div>
           <div class="composer-row">
             <input id="file-input" type="file" accept="image/*,.pdf,application/pdf,.csv,text/csv,.tsv,.txt,.md,.json,.xml,.log,text/plain,application/json" multiple hidden aria-label="Attach images or files">
             <button id="btn-attach" class="icon-btn attach-btn" type="button" title="Attach image or file" aria-label="Attach image or file">
@@ -212,7 +222,7 @@
   <dialog id="auth-dialog" class="modal" aria-labelledby="auth-title">
     <form id="auth-form" class="modal-card" method="dialog">
       <div class="modal-brand">
-        <img src="/icon.svg" alt="" width="28" height="28">
+        <img src="/icon.svg?v=__MBX_SHELL__" alt="" width="28" height="28">
         <h2 id="auth-title">Sign in to mbx-web</h2>
         <span id="auth-host-pill" class="host-pill" hidden></span>
       </div>
@@ -363,6 +373,45 @@
           <button id="btn-done-settings" class="btn btn-primary" type="button">Done</button>
         </div>
       </div>
+    </div>
+  </dialog>
+
+  <dialog id="usage-dialog" class="modal usage-modal" aria-labelledby="usage-title">
+    <div class="modal-card usage-card">
+      <div class="modal-header">
+        <h2 id="usage-title">Usage &amp; limits</h2>
+        <div class="usage-header-actions">
+          <button id="btn-refresh-usage" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+          <button id="btn-close-usage" class="icon-btn" type="button" aria-label="Close usage">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+      </div>
+      <div id="usage-body" class="usage-body"></div>
+      <div class="modal-actions usage-actions">
+        <span id="usage-updated" class="usage-updated"></span>
+        <button id="btn-done-usage" class="btn btn-primary" type="button">Done</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="commands-dialog" class="modal commands-modal" aria-labelledby="commands-title">
+    <div class="modal-card commands-card">
+      <div class="modal-header">
+        <h2 id="commands-title">Commands &amp; skills</h2>
+        <button id="btn-close-commands" class="icon-btn" type="button" aria-label="Close commands and skills">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="commands-toolbar">
+        <div id="commands-tabs" class="segmented commands-tabs" role="tablist" aria-label="Browse commands or skills">
+          <button type="button" class="seg-btn" role="tab" data-tab="skills" aria-selected="true">Skills</button>
+          <button type="button" class="seg-btn" role="tab" data-tab="commands" aria-selected="false">Commands</button>
+        </div>
+        <input id="commands-search" class="input input-sm" type="search" placeholder="Filter by name or description" autocomplete="off" autocapitalize="none" spellcheck="false" aria-label="Filter commands and skills">
+      </div>
+      <p id="commands-hint" class="commands-hint"></p>
+      <div id="commands-list" class="commands-list" role="list"></div>
     </div>
   </dialog>
 
