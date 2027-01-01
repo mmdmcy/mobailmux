@@ -7489,74 +7489,13 @@
     return next;
   }
 
-  const UPLOAD_MAX_IMAGE_EDGE = 1920;
-  const UPLOAD_COMPRESS_MIN_BYTES = 450 * 1024;
   const UPLOAD_CONCURRENCY = 3;
 
-  function decodeImageForUpload(file) {
-    if (typeof createImageBitmap === "function") {
-      return createImageBitmap(file).then((bmp) => ({
-        source: bmp,
-        width: bmp.width,
-        height: bmp.height,
-        cleanup: () => { try { bmp.close(); } catch {} },
-      }));
+  function prepareUploadFile(file) {
+    if (globalThis.AIView && typeof globalThis.AIView.prepareUploadFile === "function") {
+      return globalThis.AIView.prepareUploadFile(file);
     }
-    return new Promise((resolve, reject) => {
-      const url = URL.createObjectURL(file);
-      const img = new Image();
-      img.onload = () => resolve({
-        source: img,
-        width: img.naturalWidth || img.width,
-        height: img.naturalHeight || img.height,
-        cleanup: () => URL.revokeObjectURL(url),
-      });
-      img.onerror = () => {
-        URL.revokeObjectURL(url);
-        reject(new Error("image decode failed"));
-      };
-      img.src = url;
-    });
-  }
-
-  async function prepareUploadFile(file) {
-    const mime = String((file && file.type) || "").toLowerCase();
-    const isCompressibleImage = mime === "image/jpeg" || mime === "image/png" || mime === "image/webp";
-    if (!isCompressibleImage || file.size < UPLOAD_COMPRESS_MIN_BYTES) {
-      return { blob: file, name: file.name || "upload" };
-    }
-    let decoded = null;
-    try {
-      decoded = await decodeImageForUpload(file);
-      const { width, height } = decoded;
-      if (!width || !height) {
-        return { blob: file, name: file.name || "upload" };
-      }
-      const longest = Math.max(width, height);
-      const scale = longest > UPLOAD_MAX_IMAGE_EDGE ? UPLOAD_MAX_IMAGE_EDGE / longest : 1;
-      const targetW = Math.max(1, Math.round(width * scale));
-      const targetH = Math.max(1, Math.round(height * scale));
-      const canvas = document.createElement("canvas");
-      canvas.width = targetW;
-      canvas.height = targetH;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) {
-        return { blob: file, name: file.name || "upload" };
-      }
-      ctx.drawImage(decoded.source, 0, 0, targetW, targetH);
-      const outMime = mime === "image/png" && scale === 1 && file.size < 1500 * 1024 ? "image/png" : "image/jpeg";
-      const outBlob = await new Promise((resolve) => canvas.toBlob(resolve, outMime, outMime === "image/jpeg" ? 0.82 : undefined));
-      if (!outBlob || outBlob.size >= file.size) {
-        return { blob: file, name: file.name || "upload" };
-      }
-      const baseName = (file.name || "image").replace(/\.[^.]+$/, "");
-      const outExt = outMime === "image/png" ? ".png" : ".jpg";
-      return { blob: outBlob, name: baseName + outExt };
-    } catch {
-      return { blob: file, name: file.name || "upload" };
-    } finally {
-      if (decoded && decoded.cleanup) decoded.cleanup();
-    }
+    return Promise.resolve({ blob: file, name: (file && file.name) || "upload" });
   }
 
   async function uploadImages(files) {

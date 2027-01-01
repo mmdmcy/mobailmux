@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -420,4 +421,57 @@ func RunTextTurn(ctx context.Context, req TurnRequest, onDelta func(string)) (st
 		return capturedID, fmt.Errorf("%s finished without a response", req.Backend)
 	}
 	return capturedID, nil
+}
+
+// SanitizeImagePaths resolves candidate image paths via EvalSymlinks, keeping
+// only existing regular raster image files strictly inside cwd (up to max).
+func SanitizeImagePaths(cwd string, paths []string, max int) []string {
+	if len(paths) == 0 || strings.TrimSpace(cwd) == "" {
+		return nil
+	}
+	if max <= 0 {
+		max = 8
+	}
+	cwdReal, err := filepath.EvalSymlinks(cwd)
+	if err != nil {
+		return nil
+	}
+	cwdReal = filepath.Clean(cwdReal)
+	var out []string
+	seen := make(map[string]bool, len(paths))
+	for _, raw := range paths {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(cwdReal, p)
+		}
+		realPath, err := filepath.EvalSymlinks(p)
+		if err != nil {
+			continue
+		}
+		realPath = filepath.Clean(realPath)
+		if !strings.HasPrefix(realPath, cwdReal+string(filepath.Separator)) {
+			continue
+		}
+		info, err := os.Stat(realPath)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		switch strings.ToLower(filepath.Ext(realPath)) {
+		case ".jpg", ".jpeg", ".png", ".webp", ".gif":
+		default:
+			continue
+		}
+		if seen[realPath] {
+			continue
+		}
+		seen[realPath] = true
+		out = append(out, realPath)
+		if len(out) >= max {
+			break
+		}
+	}
+	return out
 }

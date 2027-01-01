@@ -360,6 +360,79 @@ export function bindPreviewModal(lb, opts = {}) {
   });
 }
 
+const DEFAULT_UPLOAD_MAX_EDGE = 1920;
+const DEFAULT_UPLOAD_MIN_BYTES = 450 * 1024;
+const DEFAULT_UPLOAD_QUALITY = 0.82;
+
+function decodeImageForUpload(file) {
+  if (typeof createImageBitmap === "function") {
+    return createImageBitmap(file).then((bmp) => ({
+      source: bmp,
+      width: bmp.width,
+      height: bmp.height,
+      cleanup: () => { try { bmp.close(); } catch {} },
+    }));
+  }
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => resolve({
+      source: img,
+      width: img.naturalWidth || img.width,
+      height: img.naturalHeight || img.height,
+      cleanup: () => URL.revokeObjectURL(url),
+    });
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error("image decode failed"));
+    };
+    img.src = url;
+  });
+}
+
+// prepareUploadFile shrinks large JPEG/PNG/WebP camera photos client-side
+// (auto-applying EXIF orientation via createImageBitmap + canvas) while leaving
+// smaller images, GIFs, PDFs, and text documents untouched.
+export async function prepareUploadFile(file, opts = {}) {
+  const name = (file && file.name) || "upload";
+  const mime = String((file && file.type) || "").toLowerCase();
+  const maxEdge = Number(opts.maxEdge) || DEFAULT_UPLOAD_MAX_EDGE;
+  const minBytes = opts.minBytes == null ? DEFAULT_UPLOAD_MIN_BYTES : Number(opts.minBytes);
+  const quality = Number(opts.quality) || DEFAULT_UPLOAD_QUALITY;
+  const compressible = mime === "image/jpeg" || mime === "image/png" || mime === "image/webp";
+  if (!file || !compressible || file.size < minBytes) {
+    return { blob: file, name };
+  }
+  let decoded = null;
+  try {
+    decoded = await decodeImageForUpload(file);
+    const { width, height } = decoded;
+    if (!width || !height) return { blob: file, name };
+    const longest = Math.max(width, height);
+    const scale = longest > maxEdge ? maxEdge / longest : 1;
+    const targetW = Math.max(1, Math.round(width * scale));
+    const targetH = Math.max(1, Math.round(height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return { blob: file, name };
+    ctx.drawImage(decoded.source, 0, 0, targetW, targetH);
+    const outMime = mime === "image/png" && scale === 1 && file.size < 1500 * 1024 ? "image/png" : "image/jpeg";
+    const outBlob = await new Promise((resolve) => canvas.toBlob(resolve, outMime, outMime === "image/jpeg" ? quality : undefined));
+    if (!outBlob || outBlob.size >= file.size) {
+      return { blob: file, name };
+    }
+    const baseName = (file.name || "image").replace(/\.[^.]+$/, "");
+    const outExt = outMime === "image/png" ? ".png" : ".jpg";
+    return { blob: outBlob, name: baseName + outExt };
+  } catch {
+    return { blob: file, name };
+  } finally {
+    if (decoded && decoded.cleanup) decoded.cleanup();
+  }
+}
+
 globalThis.AIView = Object.freeze({
   FILE_IMAGE_EXTS,
   FILE_VIDEO_EXTS,
@@ -378,4 +451,5 @@ globalThis.AIView = Object.freeze({
   isViewportZoomed,
   attachSwipeNav,
   bindPreviewModal,
+  prepareUploadFile,
 });

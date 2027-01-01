@@ -135,3 +135,19 @@ if [ -n "$last" ]; then printf 'Final fallback reply' > "$last"; fi
 		t.Fatalf("codex got id=%q out=%q", extID, out.String())
 	}
 }
+
+func TestSanitizeImagePaths(t *testing.T) {
+	cwd := t.TempDir()
+	outside := t.TempDir()
+	okImg := filepath.Join(cwd, "a.png")
+	badExt := filepath.Join(cwd, "b.svg")
+	outImg := filepath.Join(outside, "c.png")
+	_ = os.WriteFile(okImg, []byte("x"), 0o600)
+	_ = os.WriteFile(badExt, []byte("x"), 0o600)
+	_ = os.WriteFile(outImg, []byte("x"), 0o600)
+
+	got := SanitizeImagePaths(cwd, []string{okImg, okImg, badExt, outImg, "a.png"}, 8)
+	if len(got) != 1 || got[0] != okImg {
+		t.Fatalf("got %v, want [%s]", got, okImg)
+	}
+}

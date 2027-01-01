@@ -1,40 +1,22 @@
 package main
 
 import (
-	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
-	"unicode/utf8"
+
+	"mobailmux/web/aiview"
 )
 
 const maxUploadBytes = 20 << 20 // 20 MiB
 
-var (
-	uploadIDRe        = regexp.MustCompile(`^[0-9a-f]{32}\.(png|jpg|webp|gif|pdf|csv|tsv|txt|md|json|xml|log)$`)
-	allowedImageMimes = map[string]string{
-		"image/png":  ".png",
-		"image/jpeg": ".jpg",
-		"image/webp": ".webp",
-		"image/gif":  ".gif",
-	}
-	allowedTextExts = map[string]string{
-		".csv":  "text/csv; charset=utf-8",
-		".tsv":  "text/tab-separated-values; charset=utf-8",
-		".txt":  "text/plain; charset=utf-8",
-		".md":   "text/markdown; charset=utf-8",
-		".json": "application/json; charset=utf-8",
-		".xml":  "application/xml; charset=utf-8",
-		".log":  "text/plain; charset=utf-8",
-	}
-)
+var uploadIDRe = regexp.MustCompile(`^[0-9a-f]{32}\.(png|jpg|webp|gif|pdf|csv|tsv|txt|md|json|xml|log)$`)
 
 // UploadStore handles validated image and document uploads inside dataDir/uploads.
 type UploadStore struct {
@@ -73,28 +55,8 @@ func (u *UploadStore) resolve(id string) (string, error) {
 }
 
 func detectAllowedUpload(head []byte, origName string) (ext, mime string, ok bool) {
-	detected := http.DetectContentType(head)
-	if imgExt, exists := allowedImageMimes[detected]; exists {
-		return imgExt, detected, true
-	}
-	// PDF magic bytes (%PDF-); allow leading whitespace/BOM if present.
-	trimmed := bytes.TrimLeft(head, " \t\r\n")
-	if detected == "application/pdf" || bytes.HasPrefix(trimmed, []byte("%PDF-")) {
-		return ".pdf", "application/pdf", true
-	}
-	// Plain text / structured data (CSV, TSV, TXT, MD, JSON, XML, LOG).
-	// Reject binary files (NUL bytes) and active web content (HTML/JS/SVG).
-	origExt := strings.ToLower(filepath.Ext(origName))
-	if textMime, allowed := allowedTextExts[origExt]; allowed {
-		if bytes.IndexByte(head, 0) < 0 && utf8.Valid(head) {
-			return origExt, textMime, true
-		}
-		return "", "", false
-	}
-	if strings.HasPrefix(detected, "text/plain") && origExt == "" && bytes.IndexByte(head, 0) < 0 && utf8.Valid(head) {
-		return ".txt", "text/plain; charset=utf-8", true
-	}
-	return "", "", false
+	ext, mime, _, ok = aiview.DetectAllowedUpload(head, origName)
+	return ext, mime, ok
 }
 
 func (u *UploadStore) handleUpload(w http.ResponseWriter, r *http.Request) {
@@ -226,79 +188,14 @@ func (u *UploadStore) handleGet(w http.ResponseWriter, r *http.Request) {
 	http.ServeFile(w, r, p)
 }
 
-func isImageUpload(pathOrID string) bool {
-	switch strings.ToLower(filepath.Ext(pathOrID)) {
-	case ".png", ".jpg", ".jpeg", ".webp", ".gif":
-		return true
-	default:
-		return false
-	}
-}
+func isImageUpload(pathOrID string) bool { return aiview.IsImageUpload(pathOrID) }
 
 func splitUploadPaths(paths []string) (images, files []string) {
-	for _, p := range paths {
-		if isImageUpload(p) {
-			images = append(images, p)
-		} else {
-			files = append(files, p)
-		}
-	}
-	return images, files
+	return aiview.SplitUploadPaths(paths)
 }
 
-func mimeForUploadID(id string) string {
-	switch strings.ToLower(filepath.Ext(id)) {
-	case ".png":
-		return "image/png"
-	case ".jpg":
-		return "image/jpeg"
-	case ".webp":
-		return "image/webp"
-	case ".gif":
-		return "image/gif"
-	case ".pdf":
-		return "application/pdf"
-	case ".csv":
-		return "text/csv"
-	case ".tsv":
-		return "text/tab-separated-values"
-	case ".txt", ".log":
-		return "text/plain"
-	case ".md":
-		return "text/markdown"
-	case ".json":
-		return "application/json"
-	case ".xml":
-		return "application/xml"
-	default:
-		return "application/octet-stream"
-	}
-}
+func mimeForUploadID(id string) string { return aiview.UploadMIMEForExt(id) }
 
 func formatAgyImagePrompt(prompt string, paths []string) string {
-	if len(paths) == 0 {
-		return prompt
-	}
-	images, docs := splitUploadPaths(paths)
-	var b strings.Builder
-	b.WriteString(strings.TrimSpace(prompt))
-	if len(images) > 0 {
-		if b.Len() > 0 {
-			b.WriteString("\n\n")
-		}
-		b.WriteString("Attached image file(s) — inspect using read_file:\n")
-		for _, p := range images {
-			fmt.Fprintf(&b, "- %s\n", p)
-		}
-	}
-	if len(docs) > 0 {
-		if b.Len() > 0 {
-			b.WriteString("\n\n")
-		}
-		b.WriteString("Attached document/file(s) — inspect using read_file:\n")
-		for _, p := range docs {
-			fmt.Fprintf(&b, "- %s\n", p)
-		}
-	}
-	return b.String()
+	return aiview.FormatAttachmentPrompt(prompt, paths)
 }
