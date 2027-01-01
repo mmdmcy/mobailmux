@@ -173,14 +173,105 @@ fi
 
 	// Second call within TTL must hit cache.
 	second := fetchUsage("")
-	if !second.Cached {
-		t.Fatalf("expected second fetch to be cached")
+	if !second.Cached || second.CooldownSec <= 0 {
+		t.Fatalf("expected second fetch to be cached with cooldown, got cached=%v cooldown=%d", second.Cached, second.CooldownSec)
 	}
 
-	// refresh=1 must bypass cache.
+	// refresh=1 inside the cooldown window must still return cached (rate-limit guard).
+	throttled := fetchUsage("?refresh=1")
+	if !throttled.Cached || throttled.CooldownSec <= 0 {
+		t.Fatalf("expected refresh=1 within cooldown to stay cached, got cached=%v cooldown=%d", throttled.Cached, throttled.CooldownSec)
+	}
+
+	// Once cooldown passes, refresh=1 bypasses cache.
+	srv.usageCache.mu.Lock()
+	srv.usageCache.cooldownOverride = 5 * time.Millisecond
+	srv.usageCache.mu.Unlock()
+	time.Sleep(15 * time.Millisecond)
 	refreshed := fetchUsage("?refresh=1")
 	if refreshed.Cached {
-		t.Fatalf("expected refresh=1 to bypass cache")
+		t.Fatalf("expected refresh=1 after cooldown to bypass cache")
+	}
+}
+
+func TestUsageSingleflightAndStaleFallback(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	countFile := filepath.Join(tmp, "agy-calls.log")
+	failFlag := filepath.Join(tmp, "fail-agy")
+
+	agy := writeScript(t, tmp, "mock-agy", `
+if [ "$1" = "usage" ]; then
+  echo call >> "`+countFile+`"
+  sleep 0.15
+  if [ -f "`+failFlag+`" ]; then
+    exit 1
+  fi
+  echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.91,"reset_time":"2027-01-01T15:00:00Z"}]}]}}}'
+  exit 0
+fi
+[ "$1" = "models" ] && exit 0
+`)
+	codex := writeScript(t, tmp, "mock-codex", `[ "$1" = "app-server" ] && exit 1`)
+
+	srv, ts, token, _, _ := newTestServer(t, agy, codex)
+	srv.grokBin = filepath.Join(tmp, "missing-grok")
+
+	// 4 concurrent requests must coalesce into exactly 1 agy CLI invocation.
+	errCh := make(chan error, 4)
+	for i := 0; i < 4; i++ {
+		go func() {
+			req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/usage", nil)
+			req.Header.Set("Authorization", "Bearer "+token)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				errCh <- http.ErrHandlerTimeout
+				return
+			}
+			errCh <- nil
+		}()
+	}
+	for i := 0; i < 4; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("concurrent /api/usage failed: %v", err)
+		}
+	}
+	rawCount, err := os.ReadFile(countFile)
+	if err != nil {
+		t.Fatalf("read countFile: %v", err)
+	}
+	calls := len(strings.Split(strings.TrimSpace(string(rawCount)), "\n"))
+	if calls != 1 {
+		t.Fatalf("singleflight agy calls = %d, want 1", calls)
+	}
+
+	// Simulate transient upstream error after cooldown: last good buckets stay visible with stale=true.
+	if err := os.WriteFile(failFlag, []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv.usageCache.mu.Lock()
+	srv.usageCache.cooldownOverride = 5 * time.Millisecond
+	srv.usageCache.mu.Unlock()
+	time.Sleep(15 * time.Millisecond)
+
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/usage?refresh=1", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /api/usage?refresh=1: %v", err)
+	}
+	defer resp.Body.Close()
+	var rep UsageReport
+	if err := json.NewDecoder(resp.Body).Decode(&rep); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(rep.Harnesses) == 0 || rep.Harnesses[0].ID != "agy" || !rep.Harnesses[0].Stale || len(rep.Harnesses[0].Groups) != 1 {
+		t.Fatalf("expected stale fallback preserving agy groups, got %+v", rep.Harnesses)
 	}
 }
 

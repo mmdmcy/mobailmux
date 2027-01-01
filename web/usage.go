@@ -16,7 +16,12 @@ import (
 	"time"
 )
 
-const usageCacheTTL = 30 * time.Second
+const (
+	usageCacheTTL        = 2 * time.Minute
+	usageRefreshCooldown = 15 * time.Second
+	usageErrorBackoff    = 60 * time.Second
+	usageGrokTUIOnlyTTL  = 30 * time.Minute
+)
 
 // UsageBucket represents one quota window (e.g., 5-hour or 7-day limit).
 type UsageBucket struct {
@@ -42,6 +47,7 @@ type HarnessUsageReport struct {
 	Label     string       `json:"label"`
 	Available bool         `json:"available"`
 	State     string       `json:"state"` // "ok", "tui_only", "unavailable", "error"
+	Stale     bool         `json:"stale,omitempty"`
 	Plan      string       `json:"plan,omitempty"`
 	Detail    string       `json:"detail,omitempty"`
 	Groups    []UsageGroup `json:"groups,omitempty"`
@@ -65,16 +71,36 @@ type SessionUsageSummary struct {
 
 // UsageReport is the response payload for GET /api/usage.
 type UsageReport struct {
-	FetchedAt string               `json:"fetched_at"`
-	Cached    bool                 `json:"cached"`
-	Session   *SessionUsageSummary `json:"session,omitempty"`
-	Harnesses []HarnessUsageReport `json:"harnesses"`
+	FetchedAt   string               `json:"fetched_at"`
+	Cached      bool                 `json:"cached"`
+	CooldownSec int                  `json:"cooldown_sec,omitempty"`
+	Session     *SessionUsageSummary `json:"session,omitempty"`
+	Harnesses   []HarnessUsageReport `json:"harnesses"`
 }
 
 type usageCache struct {
-	mu        sync.Mutex
-	harnesses []HarnessUsageReport
-	fetchedAt time.Time
+	mu               sync.Mutex
+	harnesses        []HarnessUsageReport
+	fetchedAt        time.Time
+	grokTUIOnlyUntil time.Time
+	errorUntil       map[string]time.Time
+	inFlight         chan struct{}
+	ttlOverride      time.Duration // optional test override
+	cooldownOverride time.Duration // optional test override
+}
+
+func (c *usageCache) ttl() time.Duration {
+	if c.ttlOverride > 0 {
+		return c.ttlOverride
+	}
+	return usageCacheTTL
+}
+
+func (c *usageCache) cooldown() time.Duration {
+	if c.cooldownOverride > 0 {
+		return c.cooldownOverride
+	}
+	return usageRefreshCooldown
 }
 
 func round1(v float64) float64 {
@@ -604,44 +630,129 @@ func usageContextTokens(u *Usage, harness string) int64 {
 	return u.InputTokens
 }
 
-func (s *server) fetchAllHarnessUsage(ctx context.Context, forceRefresh bool) ([]HarnessUsageReport, time.Time, bool) {
-	if !forceRefresh {
-		s.usageCache.mu.Lock()
-		if len(s.usageCache.harnesses) > 0 && time.Since(s.usageCache.fetchedAt) < usageCacheTTL {
-			out := make([]HarnessUsageReport, len(s.usageCache.harnesses))
-			copy(out, s.usageCache.harnesses)
-			at := s.usageCache.fetchedAt
-			s.usageCache.mu.Unlock()
-			return out, at, true
+func cloneHarnessUsage(in []HarnessUsageReport) []HarnessUsageReport {
+	out := make([]HarnessUsageReport, len(in))
+	copy(out, in)
+	return out
+}
+
+func (s *server) fetchAllHarnessUsage(ctx context.Context, forceRefresh bool) ([]HarnessUsageReport, time.Time, bool, int) {
+	c := &s.usageCache
+	for {
+		c.mu.Lock()
+		now := time.Now().UTC()
+		hasCache := len(c.harnesses) > 0
+		age := now.Sub(c.fetchedAt)
+		ttl := c.ttl()
+		cooldown := c.cooldown()
+
+		// Serve cached results inside TTL, or during server-enforced Refresh cooldown
+		// so repeated clicks or multiple tabs can never spam upstream quota endpoints.
+		if hasCache && ((!forceRefresh && age < ttl) || (forceRefresh && age < cooldown)) {
+			out := cloneHarnessUsage(c.harnesses)
+			at := c.fetchedAt
+			rem := 0
+			if age < cooldown {
+				rem = int(math.Ceil((cooldown - age).Seconds()))
+			}
+			c.mu.Unlock()
+			return out, at, true, rem
 		}
-		s.usageCache.mu.Unlock()
-	}
 
-	results := make([]HarnessUsageReport, 3)
-	var wg sync.WaitGroup
-	wg.Add(3)
-	go func() {
-		defer wg.Done()
-		results[0] = s.fetchAgyUsage(ctx)
-	}()
-	go func() {
-		defer wg.Done()
-		results[1] = s.fetchCodexUsage(ctx)
-	}()
-	go func() {
-		defer wg.Done()
-		results[2] = s.fetchGrokUsage(ctx)
-	}()
-	wg.Wait()
+		// Coalesce concurrent requests onto a single upstream fetch (singleflight).
+		if c.inFlight != nil {
+			ch := c.inFlight
+			c.mu.Unlock()
+			select {
+			case <-ch:
+				// Loop to read the freshly populated cache.
+				forceRefresh = false
+				continue
+			case <-ctx.Done():
+				return nil, time.Now().UTC(), false, 0
+			}
+		}
 
-	now := time.Now().UTC()
-	if ctx.Err() == nil {
-		s.usageCache.mu.Lock()
-		s.usageCache.harnesses = append([]HarnessUsageReport(nil), results...)
-		s.usageCache.fetchedAt = now
-		s.usageCache.mu.Unlock()
+		ch := make(chan struct{})
+		c.inFlight = ch
+		prev := make(map[string]HarnessUsageReport, len(c.harnesses))
+		for _, h := range c.harnesses {
+			prev[h.ID] = h
+		}
+		grokSkipUntil := c.grokTUIOnlyUntil
+		errUntil := make(map[string]time.Time, len(c.errorUntil))
+		for k, v := range c.errorUntil {
+			errUntil[k] = v
+		}
+		c.mu.Unlock()
+
+		// Run upstream CLI calls under a bounded detached context so one closing
+		// browser tab never aborts an in-flight coalesced fetch for another tab.
+		fetchCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		results := make([]HarnessUsageReport, 3)
+		var wg sync.WaitGroup
+
+		runOrReuse := func(idx int, id string, fetch func(context.Context) HarnessUsageReport) {
+			if !forceRefresh {
+				if until, ok := errUntil[id]; ok && now.Before(until) {
+					if old, ok := prev[id]; ok {
+						results[idx] = old
+						return
+					}
+				}
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				results[idx] = fetch(fetchCtx)
+			}()
+		}
+
+		runOrReuse(0, "agy", s.fetchAgyUsage)
+		runOrReuse(1, "codex", s.fetchCodexUsage)
+		if !forceRefresh && now.Before(grokSkipUntil) {
+			if old, ok := prev["grok"]; ok && old.State == "tui_only" {
+				results[2] = old
+			} else {
+				runOrReuse(2, "grok", s.fetchGrokUsage)
+			}
+		} else {
+			runOrReuse(2, "grok", s.fetchGrokUsage)
+		}
+		wg.Wait()
+		cancel()
+
+		doneAt := time.Now().UTC()
+		c.mu.Lock()
+		if c.errorUntil == nil {
+			c.errorUntil = make(map[string]time.Time)
+		}
+		for i, rep := range results {
+			if rep.State == "error" {
+				c.errorUntil[rep.ID] = doneAt.Add(usageErrorBackoff)
+				// Preserve last known good quota buckets with a stale flag so a
+				// transient error or rate limit never blanks out visible limits.
+				if old, ok := prev[rep.ID]; ok && old.State == "ok" && len(old.Groups) > 0 {
+					preserved := old
+					preserved.Stale = true
+					preserved.Detail = rep.Detail
+					results[i] = preserved
+				}
+			} else {
+				delete(c.errorUntil, rep.ID)
+			}
+			if rep.ID == "grok" && rep.State == "tui_only" {
+				c.grokTUIOnlyUntil = doneAt.Add(usageGrokTUIOnlyTTL)
+			}
+		}
+		c.harnesses = cloneHarnessUsage(results)
+		c.fetchedAt = doneAt
+		close(ch)
+		c.inFlight = nil
+		cooldownSec := int(math.Ceil(c.cooldown().Seconds()))
+		c.mu.Unlock()
+		return results, doneAt, false, cooldownSec
 	}
-	return results, now, false
 }
 
 func (s *server) handleUsage(w http.ResponseWriter, r *http.Request) {
@@ -650,16 +761,17 @@ func (s *server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	sessionID := strings.TrimSpace(r.URL.Query().Get("session"))
 
 	var (
-		harnesses []HarnessUsageReport
-		fetchedAt time.Time
-		cached    bool
-		sessSum   *SessionUsageSummary
-		wg        sync.WaitGroup
+		harnesses   []HarnessUsageReport
+		fetchedAt   time.Time
+		cached      bool
+		cooldownSec int
+		sessSum     *SessionUsageSummary
+		wg          sync.WaitGroup
 	)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		harnesses, fetchedAt, cached = s.fetchAllHarnessUsage(ctx, refresh)
+		harnesses, fetchedAt, cached, cooldownSec = s.fetchAllHarnessUsage(ctx, refresh)
 	}()
 	if sessionID != "" {
 		wg.Add(1)
@@ -671,9 +783,10 @@ func (s *server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	wg.Wait()
 
 	writeJSON(w, http.StatusOK, UsageReport{
-		FetchedAt: fetchedAt.UTC().Format(time.RFC3339),
-		Cached:    cached,
-		Session:   sessSum,
-		Harnesses: harnesses,
+		FetchedAt:   fetchedAt.UTC().Format(time.RFC3339),
+		Cached:      cached,
+		CooldownSec: cooldownSec,
+		Session:     sessSum,
+		Harnesses:   harnesses,
 	})
 }

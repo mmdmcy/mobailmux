@@ -616,7 +616,7 @@ func (s *server) handler() http.Handler {
 		}
 		if (p == "/app.js" || p == "/boot.js" || p == "/style.css") && r.URL.Query().Get("v") != "" {
 			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-		} else if p == "/" || p == "/index.html" || p == "/app.js" || p == "/boot.js" || p == "/style.css" || p == "/sw.js" {
+		} else if p == "/" || p == "/index.html" || p == "/app.js" || p == "/boot.js" || p == "/style.css" || p == "/sw.js" || p == "/manifest.webmanifest" {
 			w.Header().Set("Cache-Control", "no-cache")
 		} else if strings.HasPrefix(p, "/icon") || strings.HasPrefix(p, "/apple-touch-icon") {
 			w.Header().Set("Cache-Control", "public, max-age=86400")

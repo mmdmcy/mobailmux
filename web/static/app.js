@@ -4088,9 +4088,6 @@
       return;
     }
     el.chatTitle.textContent = s.title || "Untitled session";
-    if (state.authInfo.authenticated && s.harness) {
-      ensureSkillsLoaded(s.harness, s.cwd || "");
-    }
     const subParts = [];
     const projPath = sessionProjectPath(s);
     if (projPath) subParts.push(basename(projPath));
@@ -10921,7 +10918,8 @@
 
   const skillsCache = new Map();
   const skillsInFlight = new Map();
-  const SKILLS_CACHE_TTL_MS = 60 * 1000;
+  const SKILLS_CACHE_TTL_MS = 5 * 60 * 1000;
+  const MAX_SKILLS_CACHE_ENTRIES = 24;
 
   function skillsCacheKey(harness, cwd) {
     return `${harness || "agy"}|${cwd || ""}`;
@@ -10930,7 +10928,18 @@
   function getCachedSkills(harness, cwd) {
     const entry = skillsCache.get(skillsCacheKey(harness, cwd));
     if (!entry) return null;
+    if ((Date.now() - entry.loadedAt) >= SKILLS_CACHE_TTL_MS) return null;
     return entry;
+  }
+
+  function setCachedSkills(key, entry) {
+    skillsCache.delete(key);
+    skillsCache.set(key, entry);
+    while (skillsCache.size > MAX_SKILLS_CACHE_ENTRIES) {
+      const oldest = skillsCache.keys().next().value;
+      if (oldest === undefined) break;
+      skillsCache.delete(oldest);
+    }
   }
 
   async function ensureSkillsLoaded(harness, cwd, force = false) {
@@ -10955,7 +10964,7 @@
           skillPrefix: data.skill_prefix || skillPrefixForHarness(h),
           loadedAt: Date.now(),
         };
-        skillsCache.set(key, entry);
+        setCachedSkills(key, entry);
         return entry;
       } catch {
         return existing || { skills: [], skillPrefix: skillPrefixForHarness(h), loadedAt: Date.now() };
@@ -11364,7 +11373,39 @@
     lastData: null,
     loading: false,
     error: "",
+    cooldownUntil: 0,
+    cooldownTimer: null,
   };
+
+  function clearUsageCooldownTimer() {
+    if (usageState.cooldownTimer) {
+      clearTimeout(usageState.cooldownTimer);
+      usageState.cooldownTimer = null;
+    }
+  }
+
+  function syncUsageRefreshButton() {
+    if (!el.btnRefreshUsage) return;
+    const remMs = usageState.cooldownUntil - Date.now();
+    if (usageState.loading) {
+      el.btnRefreshUsage.disabled = true;
+      el.btnRefreshUsage.textContent = "Refreshing…";
+      return;
+    }
+    if (remMs > 500) {
+      const secs = Math.ceil(remMs / 1000);
+      el.btnRefreshUsage.disabled = true;
+      el.btnRefreshUsage.textContent = `Refresh (${secs}s)`;
+      clearUsageCooldownTimer();
+      if (el.usageDialog && el.usageDialog.open) {
+        usageState.cooldownTimer = setTimeout(syncUsageRefreshButton, 1000);
+      }
+      return;
+    }
+    clearUsageCooldownTimer();
+    el.btnRefreshUsage.disabled = false;
+    el.btnRefreshUsage.textContent = "Refresh";
+  }
 
   function renderUsageDialog() {
     if (!el.usageBody) return;
@@ -11499,7 +11540,10 @@
           titleWrap.appendChild(plan);
         }
         const badge = document.createElement("span");
-        if (h.state === "ok") {
+        if (h.state === "ok" && h.stale) {
+          badge.className = "usage-pill warn";
+          badge.textContent = "⚠ Stale";
+        } else if (h.state === "ok") {
           badge.className = "usage-pill ok";
           badge.textContent = "✓ Live";
         } else if (h.state === "tui_only") {
@@ -11589,13 +11633,15 @@
         el.usageUpdated.textContent = "";
       }
     }
-    if (el.btnRefreshUsage) {
-      el.btnRefreshUsage.disabled = usageState.loading;
-    }
+    syncUsageRefreshButton();
   }
 
   async function openUsageDialog({ refresh = false } = {}) {
     if (!el.usageDialog) return;
+    if (refresh && usageState.cooldownUntil > Date.now()) {
+      syncUsageRefreshButton();
+      return;
+    }
     const gen = ++usageState.reqGen;
     usageState.loading = true;
     usageState.error = "";
@@ -11615,6 +11661,8 @@
         usageState.error = errData.error || "Could not load usage right now.";
       } else {
         usageState.lastData = await res.json();
+        const cd = Number(usageState.lastData?.cooldown_sec) || 0;
+        usageState.cooldownUntil = cd > 0 ? Date.now() + cd * 1000 : 0;
       }
     } catch (err) {
       if (gen !== usageState.reqGen) return;
@@ -11766,6 +11814,7 @@
     el.btnDoneUsage.addEventListener("click", () => el.usageDialog.close());
   }
   if (el.usageDialog) {
+    el.usageDialog.addEventListener("close", clearUsageCooldownTimer);
     el.usageDialog.addEventListener("click", (e) => {
       if (e.target === el.usageDialog) el.usageDialog.close();
     });

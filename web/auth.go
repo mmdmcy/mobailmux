@@ -238,7 +238,7 @@ const (
 	// webAppVersion uses MAJOR.MINOR.PATCH (SemVer / Minecraft style):
 	// bump PATCH on fixes/small tweaks, MINOR on feature milestones, MAJOR on breaking overhauls.
 	// The 7-char git hash is appended automatically (e.g. 1.0.51.abc1234).
-	webAppVersion         = "1.5.1"
+	webAppVersion         = "1.5.2"
 	shellTokenPlaceholder = "__MBX_SHELL__"
 	bootScriptPlaceholder = "__MBX_BOOT_SCRIPT__"
 )
