@@ -492,6 +492,7 @@
     lightboxError: document.getElementById("lightbox-error"),
     fileViewer: document.getElementById("file-viewer"),
     fileViewerBack: document.getElementById("file-viewer-back"),
+    fileViewerForward: document.getElementById("file-viewer-forward"),
     fileViewerTitle: document.getElementById("file-viewer-title"),
     fileViewerMeta: document.getElementById("file-viewer-meta"),
     fileViewerFolder: document.getElementById("file-viewer-folder"),
@@ -500,6 +501,11 @@
     fileViewerDownload: document.getElementById("file-viewer-download"),
     fileViewerClose: document.getElementById("file-viewer-close"),
     fileViewerBody: document.getElementById("file-viewer-body"),
+    fileViewerNav: document.getElementById("file-viewer-nav"),
+    fileViewerFrameBack: document.getElementById("file-viewer-frame-back"),
+    fileViewerFrameForward: document.getElementById("file-viewer-frame-forward"),
+    fileViewerFrameHome: document.getElementById("file-viewer-frame-home"),
+    fileViewerFrameOpen: document.getElementById("file-viewer-frame-open"),
   };
 
   let pendingShellReload = false;
@@ -2484,7 +2490,7 @@
       }
 
       const dl = document.createElement("a");
-      dl.className = "media-card-dl";
+      dl.className = target.kind === "html" ? "media-card-dl media-card-dl--file" : "media-card-dl";
       dl.href = buildFileAPIURL("raw", target, { download: 1 });
       dl.download = target.name;
       dl.title = `Download ${target.name}`;
@@ -10119,10 +10125,29 @@
   // --- Same-tab file, Markdown, HTML sandbox, video, and folder viewer ---
   const fileViewerState = {
     history: [],
+    forward: [],
     current: null,
     returnFocus: null,
     reqGen: 0,
+    iframeEl: null,
+    iframeHomeUrl: "",
+    iframePrefix: "",
+    iframeCanBack: false,
+    iframeCanForward: false,
   };
+
+  function syncFileViewerNav() {
+    if (el.fileViewerBack) el.fileViewerBack.hidden = fileViewerState.history.length === 0;
+    if (el.fileViewerForward) el.fileViewerForward.hidden = fileViewerState.forward.length === 0;
+    const isHtml = Boolean(fileViewerState.iframeEl && fileViewerState.iframeHomeUrl);
+    if (el.fileViewerNav) el.fileViewerNav.hidden = !isHtml;
+    if (el.fileViewerFrameBack) {
+      el.fileViewerFrameBack.disabled = !fileViewerState.iframeCanBack && fileViewerState.history.length === 0;
+    }
+    if (el.fileViewerFrameForward) {
+      el.fileViewerFrameForward.disabled = !fileViewerState.iframeCanForward && fileViewerState.forward.length === 0;
+    }
+  }
 
   function closeFileViewer() {
     if (!el.fileViewer) return;
@@ -10130,7 +10155,14 @@
     if (el.fileViewerBody) el.fileViewerBody.replaceChildren();
     if (el.fileViewer.open) el.fileViewer.close();
     fileViewerState.history = [];
+    fileViewerState.forward = [];
     fileViewerState.current = null;
+    fileViewerState.iframeEl = null;
+    fileViewerState.iframeHomeUrl = "";
+    fileViewerState.iframePrefix = "";
+    fileViewerState.iframeCanBack = false;
+    fileViewerState.iframeCanForward = false;
+    syncFileViewerNav();
     const target = fileViewerState.returnFocus;
     fileViewerState.returnFocus = null;
     if (target && typeof target.focus === "function") target.focus();
@@ -10335,12 +10367,19 @@
     if (!el.fileViewer.open) {
       fileViewerState.returnFocus = triggerEl || document.activeElement;
       fileViewerState.history = [];
+      fileViewerState.forward = [];
       el.fileViewer.showModal();
     } else if (opts.pushHistory && fileViewerState.current) {
       fileViewerState.history.push(fileViewerState.current);
+      fileViewerState.forward = [];
     }
     fileViewerState.current = target;
-    if (el.fileViewerBack) el.fileViewerBack.hidden = fileViewerState.history.length === 0;
+    fileViewerState.iframeEl = null;
+    fileViewerState.iframeHomeUrl = "";
+    fileViewerState.iframePrefix = "";
+    fileViewerState.iframeCanBack = false;
+    fileViewerState.iframeCanForward = false;
+    syncFileViewerNav();
     el.fileViewer.classList.remove("is-html-preview");
     if (el.fileViewerTitle) el.fileViewerTitle.textContent = target.name || fileBaseName(target.path);
     if (el.fileViewerMeta) el.fileViewerMeta.textContent = target.path;
@@ -10455,6 +10494,24 @@
         frame.title = data.name || "HTML preview";
         frame.src = htmlPreviewUrl;
         body.append(note, frame);
+
+        const prefixMatch = htmlPreviewUrl.match(/^(\/p\/[^/]+\/)/);
+        fileViewerState.iframeEl = frame;
+        fileViewerState.iframeHomeUrl = htmlPreviewUrl;
+        fileViewerState.iframePrefix = prefixMatch ? prefixMatch[1] : "";
+        fileViewerState.iframeCanBack = false;
+        fileViewerState.iframeCanForward = false;
+        if (el.fileViewerFrameOpen) el.fileViewerFrameOpen.href = htmlPreviewUrl;
+        let loadCount = 0;
+        frame.addEventListener("load", () => {
+          if (fileViewerState.iframeEl !== frame) return;
+          loadCount++;
+          if (loadCount > 1) {
+            fileViewerState.iframeCanBack = true;
+            syncFileViewerNav();
+          }
+        });
+        syncFileViewerNav();
       } else if (data.kind === "video" && data.raw_url) {
         const vid = document.createElement("video");
         vid.className = "file-viewer-video";
@@ -10697,9 +10754,72 @@
   if (el.fileViewerBack) {
     el.fileViewerBack.addEventListener("click", () => {
       const prev = fileViewerState.history.pop();
-      if (prev) openFileViewer(prev, el.fileViewerBack, { pushHistory: false });
+      if (!prev) return;
+      if (fileViewerState.current) fileViewerState.forward.push(fileViewerState.current);
+      openFileViewer(prev, el.fileViewerBack, { pushHistory: false });
     });
   }
+  if (el.fileViewerForward) {
+    el.fileViewerForward.addEventListener("click", () => {
+      const next = fileViewerState.forward.pop();
+      if (!next) return;
+      if (fileViewerState.current) fileViewerState.history.push(fileViewerState.current);
+      openFileViewer(next, el.fileViewerForward, { pushHistory: false });
+    });
+  }
+  if (el.fileViewerFrameBack) {
+    el.fileViewerFrameBack.addEventListener("click", () => {
+      if (fileViewerState.iframeCanBack && fileViewerState.iframeEl?.contentWindow) {
+        fileViewerState.iframeEl.contentWindow.postMessage({ type: "mbx-preview-nav", action: "back" }, "*");
+        return;
+      }
+      const prev = fileViewerState.history.pop();
+      if (prev) {
+        if (fileViewerState.current) fileViewerState.forward.push(fileViewerState.current);
+        openFileViewer(prev, el.fileViewerFrameBack, { pushHistory: false });
+      }
+    });
+  }
+  if (el.fileViewerFrameForward) {
+    el.fileViewerFrameForward.addEventListener("click", () => {
+      if (fileViewerState.iframeCanForward && fileViewerState.iframeEl?.contentWindow) {
+        fileViewerState.iframeEl.contentWindow.postMessage({ type: "mbx-preview-nav", action: "forward" }, "*");
+        return;
+      }
+      const next = fileViewerState.forward.pop();
+      if (next) {
+        if (fileViewerState.current) fileViewerState.history.push(fileViewerState.current);
+        openFileViewer(next, el.fileViewerFrameForward, { pushHistory: false });
+      }
+    });
+  }
+  if (el.fileViewerFrameHome) {
+    el.fileViewerFrameHome.addEventListener("click", () => {
+      if (!fileViewerState.iframeEl || !fileViewerState.iframeHomeUrl) return;
+      fileViewerState.iframeEl.src = fileViewerState.iframeHomeUrl;
+      fileViewerState.iframeCanBack = false;
+      fileViewerState.iframeCanForward = false;
+      if (el.fileViewerOpen) el.fileViewerOpen.href = fileViewerState.iframeHomeUrl;
+      if (el.fileViewerFrameOpen) el.fileViewerFrameOpen.href = fileViewerState.iframeHomeUrl;
+      syncFileViewerNav();
+    });
+  }
+  window.addEventListener("message", (e) => {
+    if (!fileViewerState.iframeEl || e.source !== fileViewerState.iframeEl.contentWindow) return;
+    const msg = e.data;
+    if (!msg || typeof msg !== "object" || msg.type !== "mbx-preview-state") return;
+    if (typeof msg.title === "string" && msg.title.trim() && el.fileViewerTitle) {
+      el.fileViewerTitle.textContent = msg.title.trim().slice(0, 120);
+    }
+    if (typeof msg.canBack === "boolean") fileViewerState.iframeCanBack = msg.canBack;
+    if (typeof msg.canForward === "boolean") fileViewerState.iframeCanForward = msg.canForward;
+    if (typeof msg.path === "string" && fileViewerState.iframePrefix && msg.path.startsWith(fileViewerState.iframePrefix)) {
+      if (el.fileViewerOpen) el.fileViewerOpen.href = msg.path;
+      if (el.fileViewerFrameOpen) el.fileViewerFrameOpen.href = msg.path;
+      if (el.fileViewerCopy) el.fileViewerCopy.dataset.copyUrl = new URL(msg.path, window.location.href).toString();
+    }
+    syncFileViewerNav();
+  });
   if (el.fileViewerFolder) {
     el.fileViewerFolder.addEventListener("click", () => {
       const folderPath = el.fileViewerFolder.dataset.folderPath || "";

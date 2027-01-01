@@ -3557,6 +3557,52 @@ a:focus-visible {
   flex-shrink: 0;
 }
 
+.file-viewer-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px max(8px, env(safe-area-inset-bottom));
+  border-top: 1px solid var(--border-hair);
+  background: var(--bg-rail);
+  flex-shrink: 0;
+}
+
+.file-viewer-nav[hidden] {
+  display: none;
+}
+
+.fv-nav-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 40px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 550;
+  text-decoration: none;
+  cursor: pointer;
+  white-space: nowrap;
+  flex: 1 1 0;
+}
+
+.fv-nav-btn:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+
+.fv-nav-primary {
+  background: var(--ink-primary);
+  color: var(--bg-canvas);
+  border-color: transparent;
+  flex: 1.25 1 0;
+}
+
 @media (max-width: 820px) {
   .msg-media-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -3564,6 +3610,16 @@ a:focus-visible {
 
   .media-card--video {
     grid-column: 1 / -1;
+  }
+
+  .media-card--html .media-card-dl--file {
+    display: none;
+  }
+
+  .media-card--html .media-card-open {
+    min-width: 38px;
+    min-height: 38px;
+    font-size: 16px;
   }
 
   .file-viewer-modal {
@@ -3574,19 +3630,58 @@ a:focus-visible {
     max-height: 100dvh;
   }
 
-  .file-viewer-card {
+  .file-viewer-modal.is-html-preview {
+    width: 100vw;
+  }
+
+  .file-viewer-card,
+  .file-viewer-modal.is-html-preview .file-viewer-card {
     height: 100dvh;
     border-radius: 0;
     border: 0;
   }
 
   .file-viewer-head {
-    padding-top: max(12px, env(safe-area-inset-top));
-    flex-wrap: wrap;
+    padding: max(10px, env(safe-area-inset-top)) 10px 10px;
+    gap: 8px;
+    flex-wrap: nowrap;
+  }
+
+  .file-viewer-modal.is-html-preview .file-viewer-meta,
+  .file-viewer-modal.is-html-preview .fv-sandbox-note,
+  .file-viewer-modal.is-html-preview #file-viewer-download,
+  .file-viewer-modal.is-html-preview #file-viewer-folder,
+  .file-viewer-modal.is-html-preview #file-viewer-copy {
+    display: none;
+  }
+
+  .file-viewer-modal.is-html-preview .file-viewer-body {
+    padding: 0;
+    gap: 0;
+    overflow: hidden;
+  }
+
+  .file-viewer-modal.is-html-preview .file-viewer-frame {
+    border: 0;
+    border-radius: 0;
+    min-height: 0;
   }
 
   .file-viewer-body {
     padding-bottom: max(18px, env(safe-area-inset-bottom));
+  }
+
+  .file-viewer-close,
+  .file-viewer-back,
+  .file-viewer-forward {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .fv-nav-btn {
+    min-height: 44px;
+    padding: 0 8px;
+    font-size: 13px;
   }
 }
 

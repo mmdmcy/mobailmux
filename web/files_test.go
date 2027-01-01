@@ -309,6 +309,9 @@ func TestScopedHTMLPreviewSiteAndOpen(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repoA, "assets", "metrics.json"), []byte(`{"ok":true}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(repoA, "README.md"), []byte("# Notes\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(repoA, ".env"), []byte("TOKEN=secret\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -421,6 +424,19 @@ func TestScopedHTMLPreviewSiteAndOpen(t *testing.T) {
 	jsonResp.Body.Close()
 	if jsonResp.StatusCode != http.StatusOK || !strings.HasPrefix(jsonResp.Header.Get("Content-Type"), "application/json") {
 		t.Fatalf("preview json status=%d ct=%q", jsonResp.StatusCode, jsonResp.Header.Get("Content-Type"))
+	}
+
+	// Markdown docs linked from previewed HTML must render inline (never trigger iOS download prompts).
+	mdResp, err := http.Get(ts.URL + "/p/" + token + "/README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mdResp.Body.Close()
+	if mdResp.StatusCode != http.StatusOK || !strings.HasPrefix(mdResp.Header.Get("Content-Type"), "text/plain") {
+		t.Fatalf("preview markdown status=%d ct=%q", mdResp.StatusCode, mdResp.Header.Get("Content-Type"))
+	}
+	if cd := mdResp.Header.Get("Content-Disposition"); !strings.HasPrefix(cd, "inline;") {
+		t.Fatalf("preview markdown Content-Disposition = %q, want inline", cd)
 	}
 
 	// 5. Cross-repo traversal, secrets, .git, symlink escape, tampered token, and expired token must all be rejected (403).

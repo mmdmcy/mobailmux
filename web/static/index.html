@@ -422,6 +422,9 @@
           <button id="file-viewer-back" class="icon-btn file-viewer-back" type="button" title="Back" aria-label="Go back" hidden>
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
           </button>
+          <button id="file-viewer-forward" class="icon-btn file-viewer-forward" type="button" title="Forward" aria-label="Go forward" hidden>
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg>
+          </button>
           <div class="file-viewer-titles">
             <h2 id="file-viewer-title" class="file-viewer-title">File preview</h2>
             <p id="file-viewer-meta" class="file-viewer-meta"></p>
@@ -432,12 +435,18 @@
           <button id="file-viewer-copy" class="btn btn-ghost btn-sm" type="button" hidden>Copy link</button>
           <a id="file-viewer-open" class="btn btn-ghost btn-sm" href="#" target="_blank" rel="noopener noreferrer" hidden>Open</a>
           <a id="file-viewer-download" class="btn btn-ghost btn-sm" href="#" download hidden>Download</a>
-          <button id="file-viewer-close" class="icon-btn" type="button" aria-label="Close file preview">
+          <button id="file-viewer-close" class="icon-btn file-viewer-close" type="button" aria-label="Close file preview">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
           </button>
         </div>
       </div>
       <div id="file-viewer-body" class="file-viewer-body"></div>
+      <div id="file-viewer-nav" class="file-viewer-nav" hidden>
+        <button id="file-viewer-frame-back" class="fv-nav-btn" type="button" aria-label="Previous page">‹ Back</button>
+        <button id="file-viewer-frame-forward" class="fv-nav-btn" type="button" aria-label="Next page">Fwd ›</button>
+        <button id="file-viewer-frame-home" class="fv-nav-btn" type="button" aria-label="Return to start page">Start</button>
+        <a id="file-viewer-frame-open" class="fv-nav-btn fv-nav-primary" href="#" target="_blank" rel="noopener noreferrer" aria-label="Open in browser">Browser ↗</a>
+      </div>
     </div>
   </dialog>
 
