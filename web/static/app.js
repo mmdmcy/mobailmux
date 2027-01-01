@@ -2470,6 +2470,18 @@
       cap.title = target.path;
       foot.appendChild(cap);
 
+      if (target.kind === "html") {
+        const openLink = document.createElement("a");
+        openLink.className = "media-card-dl media-card-open";
+        openLink.href = buildFileAPIURL("open", target);
+        openLink.target = "_blank";
+        openLink.rel = "noopener noreferrer";
+        openLink.title = `Open ${target.name} in new browser tab`;
+        openLink.setAttribute("aria-label", `Open ${target.name} in new browser tab`);
+        openLink.textContent = "↗";
+        foot.appendChild(openLink);
+      }
+
       const dl = document.createElement("a");
       dl.className = "media-card-dl";
       dl.href = buildFileAPIURL("raw", target, { download: 1 });
@@ -10389,6 +10401,7 @@
     }
     fileViewerState.current = target;
     if (el.fileViewerBack) el.fileViewerBack.hidden = fileViewerState.history.length === 0;
+    el.fileViewer.classList.remove("is-html-preview");
     if (el.fileViewerTitle) el.fileViewerTitle.textContent = target.name || fileBaseName(target.path);
     if (el.fileViewerMeta) el.fileViewerMeta.textContent = target.path;
     if (el.fileViewerFolder) el.fileViewerFolder.hidden = true;
@@ -10437,9 +10450,16 @@
           el.fileViewerDownload.hidden = true;
         }
       }
+      const htmlPreviewUrl = data.kind === "html" ? (data.preview_url || data.sandbox_url || "") : "";
+      el.fileViewer.classList.toggle("is-html-preview", data.kind === "html");
       if (el.fileViewerOpen) {
         if (data.kind === "pdf" && data.raw_url) {
           el.fileViewerOpen.href = data.raw_url;
+          el.fileViewerOpen.textContent = "Open";
+          el.fileViewerOpen.hidden = false;
+        } else if (data.kind === "html" && htmlPreviewUrl) {
+          el.fileViewerOpen.href = htmlPreviewUrl;
+          el.fileViewerOpen.textContent = "Open in browser";
           el.fileViewerOpen.hidden = false;
         } else {
           el.fileViewerOpen.hidden = true;
@@ -10467,16 +10487,18 @@
         body.appendChild(article);
       } else if (data.kind === "text") {
         body.appendChild(renderViewerText(data.text || "", target.lineStart, target.lineEnd, Boolean(data.truncated)));
-      } else if (data.kind === "html" && data.sandbox_url) {
+      } else if (data.kind === "html" && htmlPreviewUrl) {
         const note = document.createElement("p");
         note.className = "fv-note fv-sandbox-note";
-        note.textContent = "Sandboxed static preview (isolated origin — external/relative script fetches are blocked).";
+        note.textContent = data.preview_url
+          ? "Sandboxed preview (isolated origin · local project assets enabled). Use Open in browser for full screen."
+          : "Sandboxed static preview (isolated origin — external/relative script fetches are blocked).";
         const frame = document.createElement("iframe");
         frame.className = "file-viewer-frame";
-        frame.setAttribute("sandbox", "allow-scripts");
+        frame.setAttribute("sandbox", data.preview_url ? "allow-scripts allow-forms allow-popups" : "allow-scripts");
         frame.setAttribute("referrerpolicy", "no-referrer");
         frame.title = data.name || "HTML preview";
-        frame.src = data.sandbox_url;
+        frame.src = htmlPreviewUrl;
         body.append(note, frame);
       } else if (data.kind === "video" && data.raw_url) {
         const vid = document.createElement("video");

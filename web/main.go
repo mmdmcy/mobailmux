@@ -590,6 +590,10 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("GET /api/files/raw", s.auth.require(s.handleFileRaw))
 	mux.HandleFunc("GET /api/files/sandbox", s.auth.require(s.handleFileSandbox))
 	mux.HandleFunc("GET /api/files/preview", s.auth.require(s.handleFilePreview))
+	mux.HandleFunc("GET /api/files/open", s.auth.require(s.handleFileOpen))
+	mux.HandleFunc("GET /p/{token}/{rel...}", s.handleFilePreviewSite)
+	mux.HandleFunc("HEAD /p/{token}/{rel...}", s.handleFilePreviewSite)
+	mux.HandleFunc("OPTIONS /p/{token}/{rel...}", s.handleFilePreviewSite)
 	mux.HandleFunc("GET /aiview.js", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("v") != "" {
 			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
@@ -605,7 +609,7 @@ func (s *server) handler() http.Handler {
 	fileServer := http.FileServer(http.FS(sub))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
-		if strings.HasPrefix(p, "/api/") || strings.HasPrefix(p, "/auth/") {
+		if strings.HasPrefix(p, "/api/") || strings.HasPrefix(p, "/auth/") || strings.HasPrefix(p, "/p/") {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 			return
 		}

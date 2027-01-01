@@ -26,6 +26,9 @@ async function test(browser) {
   await page.waitForSelector(".media-card--image img");
   await page.waitForSelector(".media-card--video video");
   await page.waitForSelector(".media-card--html .media-card-html-btn");
+  await page.waitForSelector(".media-card--html .media-card-open");
+  const cardOpenHref = await page.getAttribute(".media-card--html .media-card-open", "href");
+  assert.ok(cardOpenHref && cardOpenHref.startsWith("/api/files/open?"), "HTML card should link directly to /api/files/open");
 
   const shelfStats = await page.evaluate(() => {
     const imgs = Array.from(document.querySelectorAll(".media-card--image img"));
@@ -120,9 +123,15 @@ async function test(browser) {
   assert.equal((await page.textContent("#file-viewer .fv-markdown h1")).trim(), "Audit");
   await page.click('#file-viewer .fv-markdown .file-link-btn[data-file-kind="html"]');
   await page.waitForSelector("#file-viewer iframe.file-viewer-frame");
+  const openHref = await page.getAttribute("#file-viewer-open", "href");
+  const openHidden = await page.locator("#file-viewer-open").evaluate((el) => el.hidden);
+  assert.equal(openHidden, false, "HTML viewer should expose Open in browser button");
+  assert.ok(openHref && openHref.startsWith("/p/") && openHref.endsWith("/proto.html"), `expected scoped /p/ href, got ${openHref}`);
+
   const frameHandle = await page.$("#file-viewer iframe.file-viewer-frame");
   const frame = await frameHandle.contentFrame();
-  await frame.waitForSelector("h1");
+  await frame.waitForSelector("#fetched");
+  await frame.waitForFunction(() => document.getElementById("fetched")?.textContent === "live-ok");
   const sandboxCheck = await frame.evaluate(() => {
     let parentBlocked = false;
     try {
@@ -130,17 +139,41 @@ async function test(browser) {
     } catch {
       parentBlocked = true;
     }
+    const img = document.getElementById("pic");
     return {
       heading: document.querySelector("h1")?.textContent || "",
       origin: window.origin,
       parentBlocked,
       scriptRan: window.__demoRan === true,
+      imgLoaded: Boolean(img && img.complete && img.naturalWidth > 0),
+      fetched: window.__fetched || "",
     };
   });
   assert.equal(sandboxCheck.heading, "Demo");
   assert.equal(sandboxCheck.origin, "null", "sandboxed HTML must have opaque null origin");
   assert.equal(sandboxCheck.parentBlocked, true, "sandboxed HTML must not access parent DOM");
   assert.equal(sandboxCheck.scriptRan, true, "standalone inline script should run inside opaque sandbox");
+  assert.equal(sandboxCheck.imgLoaded, true, "relative image should load inside scoped preview iframe");
+  assert.equal(sandboxCheck.fetched, "live-ok", "relative JSON fetch should work inside scoped preview iframe");
+
+  // 4b. Clicking Open in browser opens a full tab at /p/... still sandboxed with working assets.
+  const [popup] = await Promise.all([
+    context.waitForEvent("page"),
+    page.click("#file-viewer-open"),
+  ]);
+  await popup.waitForFunction(() => document.getElementById("fetched")?.textContent === "live-ok");
+  const tabCheck = await popup.evaluate(() => {
+    const img = document.getElementById("pic");
+    return {
+      origin: window.origin,
+      imgLoaded: Boolean(img && img.complete && img.naturalWidth > 0),
+      fetched: window.__fetched || "",
+    };
+  });
+  assert.equal(tabCheck.origin, "null", "direct browser preview tab must stay in opaque null origin");
+  assert.equal(tabCheck.imgLoaded, true, "relative image should load in direct browser tab");
+  assert.equal(tabCheck.fetched, "live-ok", "relative fetch should work in direct browser tab");
+  await popup.close();
 
   // Back button returns to Markdown report.
   await page.click("#file-viewer-back");

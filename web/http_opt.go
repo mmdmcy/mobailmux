@@ -83,7 +83,12 @@ func (g *gzipResponseWriter) decide(statusCode int) {
 		return
 	}
 	ct := strings.ToLower(h.Get("Content-Type"))
-	if strings.HasPrefix(ct, "text/event-stream") || strings.HasPrefix(ct, "image/") {
+	if strings.HasPrefix(ct, "text/event-stream") ||
+		strings.HasPrefix(ct, "image/") ||
+		strings.HasPrefix(ct, "video/") ||
+		strings.HasPrefix(ct, "audio/") ||
+		strings.HasPrefix(ct, "font/") ||
+		ct == "application/wasm" {
 		return
 	}
 	h.Del("Content-Length")

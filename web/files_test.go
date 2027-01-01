@@ -244,7 +244,10 @@ func TestFileViewerBrowser(t *testing.T) {
 		t.Fatal(err)
 	}
 	htmlPath := filepath.Join(rootDir, "proto.html")
-	if err := os.WriteFile(htmlPath, []byte("<!doctype html><html><body><h1>Demo</h1><script>window.__demoRan=true;</script></body></html>"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(rootDir, "data.json"), []byte(`{"status":"live-ok"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(htmlPath, []byte(`<!doctype html><html><body><h1>Demo</h1><img id="pic" src="renders/shot.png" alt="shot"><div id="fetched"></div><script>window.__demoRan=true;fetch("data.json").then(r=>r.json()).then(d=>{window.__fetched=d.status;document.getElementById("fetched").textContent=d.status;});</script></body></html>`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	mdPath := filepath.Join(rootDir, "REPORT.md")
@@ -274,5 +277,170 @@ func TestFileViewerBrowser(t *testing.T) {
 	cmd.Stdin = strings.NewReader(tok)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("browser: %v\n%s", err, out)
+	}
+}
+
+func TestScopedHTMLPreviewSiteAndOpen(t *testing.T) {
+	srv, ts, tok, rootDir, _ := newTestServer(t, "nonexistent-agy", "nonexistent-codex")
+	srv.disableDefaultAgentFileRoots = true
+
+	repoA := filepath.Join(rootDir, "repo-a")
+	repoB := filepath.Join(rootDir, "repo-b")
+	for _, d := range []string{
+		filepath.Join(repoA, ".git"),
+		filepath.Join(repoA, "assets"),
+		filepath.Join(repoA, "pages"),
+		filepath.Join(repoB, ".git"),
+	} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pngBytes := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89")
+	htmlPath := filepath.Join(repoA, "pages", "index.html")
+	htmlBody := `<!doctype html><html><body><img src="../assets/logo.png"></body></html>`
+	if err := os.WriteFile(htmlPath, []byte(htmlBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoA, "assets", "logo.png"), pngBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoA, "assets", "metrics.json"), []byte(`{"ok":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoA, ".env"), []byte("TOKEN=secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoA, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	otherFile := filepath.Join(repoB, "private.txt")
+	if err := os.WriteFile(otherFile, []byte("other-repo"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(otherFile, filepath.Join(repoA, "assets", "escape.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	noRedirectClient := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	doAuthGet := func(rawURL string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, ts.URL+rawURL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, err := noRedirectClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	// 1. /api/files/preview returns a scoped /p/{token}/pages/index.html preview_url.
+	resp := doAuthGet("/api/files/preview?path=" + url.QueryEscape(htmlPath))
+	var prev filePreviewResponse
+	if err := json.NewDecoder(resp.Body).Decode(&prev); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if !strings.HasPrefix(prev.PreviewURL, "/p/") || !strings.HasSuffix(prev.PreviewURL, "/pages/index.html") {
+		t.Fatalf("unexpected preview_url: %q", prev.PreviewURL)
+	}
+
+	// 2. /api/files/open requires auth, rejects non-HTML and secrets, and 303-redirects HTML.
+	unauthResp, err := noRedirectClient.Get(ts.URL + "/api/files/open?path=" + url.QueryEscape(htmlPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated /api/files/open status = %d, want 401", unauthResp.StatusCode)
+	}
+
+	resp = doAuthGet("/api/files/open?path=" + url.QueryEscape(filepath.Join(repoA, "assets", "logo.png")))
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("non-HTML /api/files/open status = %d, want 415", resp.StatusCode)
+	}
+
+	resp = doAuthGet("/api/files/open?path=" + url.QueryEscape(filepath.Join(repoA, ".env")))
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("secret /api/files/open status = %d, want 403", resp.StatusCode)
+	}
+
+	resp = doAuthGet("/api/files/open?path=" + url.QueryEscape(htmlPath))
+	loc := resp.Header.Get("Location")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther || !strings.HasPrefix(loc, "/p/") || !strings.HasSuffix(loc, "/pages/index.html") {
+		t.Fatalf("/api/files/open status=%d location=%q", resp.StatusCode, loc)
+	}
+
+	// 3. /p/{token}/pages/index.html serves without cookies/auth under opaque null-origin CSP locked to its prefix.
+	pageResp, err := http.Get(ts.URL + loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pageBody, _ := io.ReadAll(pageResp.Body)
+	pageResp.Body.Close()
+	if pageResp.StatusCode != http.StatusOK || string(pageBody) != htmlBody {
+		t.Fatalf("preview HTML status=%d body=%q", pageResp.StatusCode, string(pageBody))
+	}
+	csp := pageResp.Header.Get("Content-Security-Policy")
+	token := strings.Split(strings.TrimPrefix(loc, "/p/"), "/")[0]
+	wantPrefix := ts.URL + "/p/" + token + "/"
+	if !strings.Contains(csp, "sandbox allow-scripts allow-forms allow-popups") || strings.Contains(csp, "allow-same-origin") {
+		t.Fatalf("preview HTML CSP must isolate origin without allow-same-origin, got %q", csp)
+	}
+	if !strings.Contains(csp, wantPrefix) {
+		t.Fatalf("preview HTML CSP must scope subresources to %q, got %q", wantPrefix, csp)
+	}
+
+	// 4. Relative image & JSON inside repoA load with ACAO: * and safe MIME types.
+	imgResp, err := http.Get(ts.URL + "/p/" + token + "/assets/logo.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	imgBody, _ := io.ReadAll(imgResp.Body)
+	imgResp.Body.Close()
+	if imgResp.StatusCode != http.StatusOK || !bytes.Equal(imgBody, pngBytes) {
+		t.Fatalf("preview asset status=%d len=%d", imgResp.StatusCode, len(imgBody))
+	}
+	if acao := imgResp.Header.Get("Access-Control-Allow-Origin"); acao != "*" {
+		t.Fatalf("preview asset ACAO = %q, want *", acao)
+	}
+
+	jsonResp, err := http.Get(ts.URL + "/p/" + token + "/assets/metrics.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsonResp.Body.Close()
+	if jsonResp.StatusCode != http.StatusOK || !strings.HasPrefix(jsonResp.Header.Get("Content-Type"), "application/json") {
+		t.Fatalf("preview json status=%d ct=%q", jsonResp.StatusCode, jsonResp.Header.Get("Content-Type"))
+	}
+
+	// 5. Cross-repo traversal, secrets, .git, symlink escape, tampered token, and expired token must all be rejected (403).
+	expiredTok := srv.mintHTMLPreviewToken(repoA, time.Now().Add(-time.Minute))
+	blockedURLs := []string{
+		"/p/" + token + "/.env",
+		"/p/" + token + "/.git/HEAD",
+		"/p/" + token + "/assets/escape.txt",
+		"/p/" + token + "/%2e%2e/repo-b/private.txt",
+		"/p/" + token + "tampered/pages/index.html",
+		"/p/" + expiredTok + "/pages/index.html",
+	}
+	for _, bad := range blockedURLs {
+		r, err := http.Get(ts.URL + bad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Body.Close()
+		if r.StatusCode != http.StatusForbidden {
+			t.Fatalf("blocked preview URL %s status = %d, want 403", bad, r.StatusCode)
+		}
 	}
 }

@@ -3246,6 +3246,10 @@ a:focus-visible {
   max-width: 96vw;
 }
 
+.file-viewer-modal.is-html-preview {
+  width: min(1320px, 96vw);
+}
+
 .file-viewer-card {
   display: flex;
   flex-direction: column;
@@ -3254,6 +3258,10 @@ a:focus-visible {
   height: min(86vh, 840px);
   padding: 0;
   overflow: hidden;
+}
+
+.file-viewer-modal.is-html-preview .file-viewer-card {
+  height: min(90vh, 920px);
 }
 
 .file-viewer-head {
