@@ -199,6 +199,107 @@ func TestFileEndpointsSecurityAndPreview(t *testing.T) {
 			t.Fatalf("blocked path %s status = %d, want 403", blocked, resp.StatusCode)
 		}
 	}
+
+	// 7. Validated user-uploaded files inside uploads/ are previewable via /api/files/raw
+	// and /api/files/preview (so assistant replies referencing uploaded images/files render
+	// inline and in the lightbox), while non-upload files, symlinks, dataDir, and HTML
+	// sandboxes stay strictly forbidden.
+	upImg := filepath.Join(srv.uploads.dir, "0123456789abcdef0123456789abcdef.png")
+	upMD := filepath.Join(srv.uploads.dir, "fedcba9876543210fedcba9876543210.md")
+	upTmp := filepath.Join(srv.uploads.dir, "0123456789abcdef0123456789abcdef.png.tmp")
+	upNonID := filepath.Join(srv.uploads.dir, "notes.txt")
+	upSymOutside := filepath.Join(srv.uploads.dir, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png")
+	upSymDataDir := filepath.Join(srv.uploads.dir, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.json")
+	if err := os.WriteFile(upImg, pngBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(upMD, []byte("# Uploaded note\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(upTmp, pngBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(upNonID, []byte("not an upload id"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, upSymOutside); err != nil {
+		t.Fatal(err)
+	}
+	dataFile := filepath.Join(srv.sessions.dataDir, "sessions.json")
+	if err := os.WriteFile(dataFile, []byte(`{"secret":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(dataFile, upSymDataDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unauthenticated upload raw request must still return 401.
+	resp, err = http.Get(ts.URL + "/api/files/raw?path=" + url.QueryEscape(upImg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated upload /api/files/raw status = %d, want 401", resp.StatusCode)
+	}
+
+	// Valid uploaded image renders inline and supports file:// + download=1.
+	resp = doAuthGet("/api/files/raw?path="+url.QueryEscape(upImg), nil)
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(body, pngBytes) {
+		t.Fatalf("upload image raw status=%d len=%d", resp.StatusCode, len(body))
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "image/png" {
+		t.Fatalf("upload image Content-Type = %q, want image/png", ct)
+	}
+	resp = doAuthGet("/api/files/raw?path="+url.QueryEscape("file://"+upImg)+"&download=1", nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Disposition"), "attachment;") {
+		t.Fatalf("upload download status=%d cd=%q", resp.StatusCode, resp.Header.Get("Content-Disposition"))
+	}
+
+	// Valid uploaded Markdown previews cleanly; uploads directory lists ONLY validated upload IDs and hides parent (dataDir).
+	resp = doAuthGet("/api/files/preview?path="+url.QueryEscape(upMD), nil)
+	var upMDPrev filePreviewResponse
+	if err := json.NewDecoder(resp.Body).Decode(&upMDPrev); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || upMDPrev.Kind != "markdown" || !strings.Contains(upMDPrev.Text, "# Uploaded note") {
+		t.Fatalf("unexpected upload md preview: status=%d %+v", resp.StatusCode, upMDPrev)
+	}
+
+	resp = doAuthGet("/api/files/preview?path="+url.QueryEscape(srv.uploads.dir), nil)
+	var upDirPrev filePreviewResponse
+	if err := json.NewDecoder(resp.Body).Decode(&upDirPrev); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || upDirPrev.Kind != "dir" || upDirPrev.Parent != "" || len(upDirPrev.Entries) != 2 {
+		t.Fatalf("unexpected uploads dir preview: status=%d parent=%q entries=%d (%+v)", resp.StatusCode, upDirPrev.Parent, len(upDirPrev.Entries), upDirPrev.Entries)
+	}
+
+	// Non-upload files, .tmp, symlink escapes, and dataDir remain 403; sandbox/open on uploads stay 403.
+	for _, bad := range []string{upTmp, upNonID, upSymOutside, upSymDataDir, dataFile} {
+		resp = doAuthGet("/api/files/raw?path="+url.QueryEscape(bad), nil)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("blocked upload path %s raw status = %d, want 403", bad, resp.StatusCode)
+		}
+		resp = doAuthGet("/api/files/preview?path="+url.QueryEscape(bad), nil)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("blocked upload path %s preview status = %d, want 403", bad, resp.StatusCode)
+		}
+	}
+	for _, ep := range []string{"/api/files/sandbox?path=", "/api/files/open?path="} {
+		resp = doAuthGet(ep+url.QueryEscape(upImg), nil)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s on upload status = %d, want 403", ep, resp.StatusCode)
+		}
+	}
 }
 
 func TestFileViewerBrowser(t *testing.T) {

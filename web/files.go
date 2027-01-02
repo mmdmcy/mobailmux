@@ -9,13 +9,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"mobailmux/web/aiview"
 )
@@ -128,7 +131,200 @@ func (s *server) fileService() *aiview.Service {
 	})
 }
 
+func parseRawFilePath(rawPath, baseDir string) (string, error) {
+	rawPath = strings.TrimSpace(rawPath)
+	if rawPath == "" || strings.ContainsRune(rawPath, 0) {
+		return "", aiview.ErrInvalidPath
+	}
+	if strings.HasPrefix(strings.ToLower(rawPath), "file://") {
+		rawPath = rawPath[len("file://"):]
+		if decoded, err := url.PathUnescape(rawPath); err == nil {
+			rawPath = decoded
+		}
+	}
+	if idx := strings.IndexByte(rawPath, '#'); idx >= 0 {
+		rawPath = rawPath[:idx]
+	}
+	if rawPath == "" {
+		return "", aiview.ErrInvalidPath
+	}
+	candidate := rawPath
+	if !filepath.IsAbs(candidate) {
+		baseDir = strings.TrimSpace(baseDir)
+		if baseDir == "" || !filepath.IsAbs(baseDir) || strings.ContainsRune(baseDir, 0) {
+			return "", aiview.ErrInvalidPath
+		}
+		candidate = filepath.Join(baseDir, candidate)
+	}
+	return filepath.Clean(candidate), nil
+}
+
+// resolveUploadTarget allows authenticated read-only access via /api/files/raw
+// and /api/files/preview to validated user-uploaded files inside s.uploads.dir
+// (and listing only those validated files in s.uploads.dir) while keeping
+// dataDir, non-upload files, .tmp files, and symlink escapes strictly blocked.
+func (s *server) resolveUploadTarget(rawPath, baseDir string) (string, os.FileInfo, bool, bool) {
+	if s.uploads == nil || s.uploads.dir == "" {
+		return "", nil, false, false
+	}
+	cleaned, err := parseRawFilePath(rawPath, baseDir)
+	if err != nil {
+		return "", nil, false, false
+	}
+	uploadsRoot := filepath.Clean(s.uploads.dir)
+	if resolved, err := filepath.EvalSymlinks(uploadsRoot); err == nil {
+		uploadsRoot = filepath.Clean(resolved)
+	}
+	realPath, err := filepath.EvalSymlinks(cleaned)
+	if err != nil {
+		return "", nil, false, false
+	}
+	realPath = filepath.Clean(realPath)
+	if realPath == uploadsRoot {
+		st, err := os.Stat(realPath)
+		if err != nil || !st.IsDir() {
+			return "", nil, false, false
+		}
+		return realPath, st, true, true
+	}
+	if filepath.Dir(realPath) != uploadsRoot {
+		return "", nil, false, false
+	}
+	if !uploadIDRe.MatchString(filepath.Base(realPath)) {
+		return "", nil, false, false
+	}
+	st, err := os.Stat(realPath)
+	if err != nil || !st.Mode().IsRegular() {
+		return "", nil, false, false
+	}
+	return realPath, st, false, true
+}
+
+func uploadRawURL(absPath string, download bool) string {
+	u := "/api/files/raw?path=" + url.QueryEscape(absPath)
+	if download {
+		u += "&download=1"
+	}
+	return u
+}
+
+func (s *server) serveUploadPreview(w http.ResponseWriter, realPath string, info os.FileInfo, isDir bool) {
+	if isDir {
+		dirEntries, err := os.ReadDir(realPath)
+		if err != nil {
+			writeFileResolveErr(w, err)
+			return
+		}
+		type uploadItem struct {
+			entry   filePreviewEntry
+			modTime time.Time
+		}
+		items := make([]uploadItem, 0, len(dirEntries))
+		for _, de := range dirEntries {
+			name := de.Name()
+			if !uploadIDRe.MatchString(name) {
+				continue
+			}
+			childReal, st, childIsDir, ok := s.resolveUploadTarget(filepath.Join(realPath, name), "")
+			if !ok || childIsDir {
+				continue
+			}
+			ext := strings.ToLower(filepath.Ext(childReal))
+			items = append(items, uploadItem{
+				modTime: st.ModTime(),
+				entry: filePreviewEntry{
+					PreviewEntry: aiview.PreviewEntry{
+						Name:        name,
+						Path:        childReal,
+						Kind:        aiview.ClassifyKind(ext, false),
+						Size:        st.Size(),
+						ModTime:     st.ModTime().UTC().Format(time.RFC3339),
+						RawURL:      uploadRawURL(childReal, false),
+						DownloadURL: uploadRawURL(childReal, true),
+					},
+				},
+			})
+		}
+		sort.Slice(items, func(i, j int) bool {
+			if !items[i].modTime.Equal(items[j].modTime) {
+				return items[i].modTime.After(items[j].modTime)
+			}
+			return items[i].entry.Name < items[j].entry.Name
+		})
+		truncated := false
+		if len(items) > aiview.DefaultMaxDirEntries {
+			items = items[:aiview.DefaultMaxDirEntries]
+			truncated = true
+		}
+		entries := make([]filePreviewEntry, len(items))
+		for i, it := range items {
+			entries[i] = it.entry
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, filePreviewResponse{
+			Path:      realPath,
+			Dir:       realPath,
+			Parent:    "",
+			Name:      filepath.Base(realPath),
+			Kind:      "dir",
+			Size:      info.Size(),
+			ModTime:   info.ModTime().UTC().Format(time.RFC3339),
+			Entries:   entries,
+			Truncated: truncated,
+		})
+		return
+	}
+
+	ext := strings.ToLower(filepath.Ext(realPath))
+	kind := aiview.ClassifyKind(ext, false)
+	out := filePreviewResponse{
+		Path:        realPath,
+		Dir:         filepath.Dir(realPath),
+		Parent:      filepath.Dir(realPath),
+		Name:        filepath.Base(realPath),
+		Kind:        kind,
+		Ext:         ext,
+		Size:        info.Size(),
+		ModTime:     info.ModTime().UTC().Format(time.RFC3339),
+		RawURL:      uploadRawURL(realPath, false),
+		DownloadURL: uploadRawURL(realPath, true),
+	}
+	if kind == "markdown" || kind == "text" {
+		f, err := os.Open(realPath)
+		if err != nil {
+			writeFileResolveErr(w, err)
+			return
+		}
+		defer f.Close()
+		buf, err := io.ReadAll(io.LimitReader(f, aiview.DefaultMaxPreviewBytes+1))
+		if err != nil {
+			writeFileResolveErr(w, err)
+			return
+		}
+		if int64(len(buf)) > aiview.DefaultMaxPreviewBytes {
+			buf = buf[:aiview.DefaultMaxPreviewBytes]
+			out.Truncated = true
+		}
+		if bytes.IndexByte(buf, 0) >= 0 || !utf8.Valid(buf) {
+			out.Kind = "binary"
+			out.Truncated = false
+		} else {
+			out.Text = string(buf)
+		}
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, out)
+}
+
 func (s *server) handleFileRaw(w http.ResponseWriter, r *http.Request) {
+	if realPath, info, isDir, ok := s.resolveUploadTarget(r.URL.Query().Get("path"), r.URL.Query().Get("base")); ok {
+		if isDir {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "path is a directory"})
+			return
+		}
+		aiview.ServeRawFile(w, r, realPath, info, r.URL.Query().Get("download") == "1")
+		return
+	}
 	s.fileService().HandleRaw(w, r)
 }
 
@@ -291,6 +487,10 @@ func (c *previewCaptureWriter) Write(p []byte) (int, error) {
 }
 
 func (s *server) handleFilePreview(w http.ResponseWriter, r *http.Request) {
+	if realPath, info, isDir, ok := s.resolveUploadTarget(r.URL.Query().Get("path"), r.URL.Query().Get("base")); ok {
+		s.serveUploadPreview(w, realPath, info, isDir)
+		return
+	}
 	capW := &previewCaptureWriter{}
 	s.fileService().HandlePreview(capW, r)
 	if capW.status == 0 {
