@@ -2493,6 +2493,10 @@
       dl.className = target.kind === "html" ? "media-card-dl media-card-dl--file" : "media-card-dl";
       dl.href = buildFileAPIURL("raw", target, { download: 1 });
       dl.download = target.name;
+      dl.target = "_blank";
+      dl.rel = "noopener noreferrer";
+      dl.dataset.safeDownload = "1";
+      dl.dataset.fetchUrl = buildFileAPIURL("raw", target);
       dl.title = `Download ${target.name}`;
       dl.setAttribute("aria-label", `Download ${target.name}`);
       dl.textContent = "↓";
@@ -4512,8 +4516,19 @@
       if (msg.images && msg.images.length > 0) {
         const imgRow = document.createElement("div");
         imgRow.className = "msg-images";
+        const userGallery = msg.images
+          .filter((item) => isImageAttachment(item))
+          .map((item) => ({
+            url: item.url,
+            alt: item.name || "Attached preview",
+            path: item.name || "",
+            dir: "",
+            downloadUrl: item.url,
+          }));
+        let userImgIdx = 0;
         for (const img of msg.images) {
           if (isImageAttachment(img)) {
+            const gIdx = userImgIdx++;
             const btn = document.createElement("button");
             btn.type = "button";
             btn.className = "msg-thumb-btn";
@@ -4524,7 +4539,12 @@
             im.className = "msg-thumb";
             im.loading = "lazy";
             btn.addEventListener("click", () => {
-              openLightbox(img.url, img.name || "Attached preview", btn);
+              openLightbox(img.url, img.name || "Attached preview", btn, {
+                gallery: userGallery.length > 1 ? userGallery : null,
+                index: gIdx,
+                downloadUrl: img.url,
+                path: img.name || "",
+              });
             });
             btn.appendChild(im);
             imgRow.appendChild(btn);
@@ -10074,6 +10094,7 @@
       if (item.downloadUrl) {
         el.lightboxDownload.href = item.downloadUrl;
         el.lightboxDownload.download = fileBaseName(item.path || item.alt || "image");
+        el.lightboxDownload.dataset.fetchUrl = item.url || item.downloadUrl;
         el.lightboxDownload.hidden = false;
       } else {
         el.lightboxDownload.hidden = true;
@@ -10121,6 +10142,75 @@
     state.lightboxReturnFocus = null;
     if (target && typeof target.focus === "function") target.focus();
   }
+
+  function isIOSLikeDevice() {
+    const ua = navigator.userAgent || "";
+    return /iPad|iPhone|iPod/.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  }
+
+  // Keep standalone iOS PWAs from navigating the top-level WebView into an
+  // inescapable QuickLook download screen: fetch the file (hitting HTTP cache
+  // when already previewed) and present the native Share Sheet ("Save Image" /
+  // "Save to Files") on iOS, or trigger a blob download on desktop browsers.
+  async function downloadFileSafely(href, fetchUrl, filename, triggerEl) {
+    if (!href || href === "#") return;
+    if (triggerEl && triggerEl.getAttribute("aria-busy") === "true") return;
+    const safeName = fileBaseName(filename || "download");
+    if (triggerEl) triggerEl.setAttribute("aria-busy", "true");
+    try {
+      const targetUrl = fetchUrl || href;
+      const res = await fetch(targetUrl, { credentials: "same-origin", cache: "force-cache" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      const mime = blob.type || "application/octet-stream";
+
+      if (isIOSLikeDevice() && typeof navigator.share === "function" && typeof File === "function") {
+        const file = new File([blob], safeName, { type: mime });
+        if (typeof navigator.canShare !== "function" || navigator.canShare({ files: [file] })) {
+          try {
+            await navigator.share({ files: [file], title: safeName });
+            return;
+          } catch (err) {
+            if (err && err.name === "AbortError") return;
+          }
+        }
+      }
+
+      if (isIOSLikeDevice()) {
+        // Fallback on iOS when Web Share is unavailable: open in a separate
+        // SFSafariViewController sheet (with a native Done button) instead of
+        // replacing the standalone PWA WebView.
+        window.open(href, "_blank", "noopener,noreferrer");
+        return;
+      }
+
+      const blobUrl = URL.createObjectURL(blob);
+      const tmp = document.createElement("a");
+      tmp.href = blobUrl;
+      tmp.download = safeName;
+      tmp.rel = "noopener noreferrer";
+      tmp.style.display = "none";
+      document.body.appendChild(tmp);
+      tmp.click();
+      tmp.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+    } catch {
+      window.open(href, "_blank", "noopener,noreferrer");
+    } finally {
+      if (triggerEl) triggerEl.removeAttribute("aria-busy");
+    }
+  }
+
+  document.addEventListener("click", (e) => {
+    const link = e.target && typeof e.target.closest === "function"
+      ? e.target.closest('a[data-safe-download="1"]')
+      : null;
+    if (!link) return;
+    const href = link.getAttribute("href");
+    if (!href || href === "#") return;
+    e.preventDefault();
+    downloadFileSafely(href, link.dataset.fetchUrl || "", link.getAttribute("download") || "", link);
+  });
 
   // --- Same-tab file, Markdown, HTML sandbox, video, and folder viewer ---
   const fileViewerState = {
@@ -10284,6 +10374,10 @@
           dl.className = "media-card-dl";
           dl.href = f.download_url;
           dl.download = f.name;
+          dl.target = "_blank";
+          dl.rel = "noopener noreferrer";
+          dl.dataset.safeDownload = "1";
+          dl.dataset.fetchUrl = f.raw_url || f.download_url;
           dl.title = `Download ${f.name}`;
           dl.textContent = "↓";
           row.appendChild(dl);
@@ -10429,6 +10523,7 @@
         if (data.download_url) {
           el.fileViewerDownload.href = data.download_url;
           el.fileViewerDownload.download = data.name || "download";
+          el.fileViewerDownload.dataset.fetchUrl = data.raw_url || data.download_url;
           el.fileViewerDownload.hidden = false;
         } else {
           el.fileViewerDownload.hidden = true;

@@ -1157,7 +1157,14 @@ func readFirstAgyPromptFromBase(base, conversationID string) string {
 				}
 				if json.Unmarshal(line, &rec) == nil {
 					if text := unwrapUserRequest(rec.Content); text != "" {
-						found = text
+						clean, imgs := extractAttachedUploads(text)
+						if clean != "" {
+							found = clean
+						} else if len(imgs) > 0 {
+							found = "Attached image"
+						} else {
+							found = text
+						}
 						break
 					}
 				}
@@ -1556,14 +1563,15 @@ func decodeTranscriptSpan(f *os.File, sp transcriptMsgSpan, buf *[]byte) (Messag
 	ts := parseAgyTime(rec.CreatedAt)
 	switch rec.Type {
 	case "USER_INPUT":
-		text := unwrapUserRequest(rec.Content)
-		if strings.TrimSpace(text) == "" {
+		text, images := extractAttachedUploads(unwrapUserRequest(rec.Content))
+		if strings.TrimSpace(text) == "" && len(images) == 0 {
 			return Message{}, "", false, nil
 		}
 		return Message{
 			ID:        "step-" + itoa(rec.StepIndex),
 			Role:      "user",
 			Text:      text,
+			Images:    images,
 			CreatedAt: ts,
 		}, "", true, nil
 	case "PLANNER_RESPONSE":
@@ -1652,8 +1660,10 @@ func readAgyTranscriptWindowWithProse(base, conversationID string, limit int, ha
 var promptSeed = maphash.MakeSeed()
 
 func agyPromptHash(text string) uint64 {
-	text, _, _ = strings.Cut(text, "Attached image file(s) — inspect using read_file:")
-	return maphash.String(promptSeed, strings.TrimSpace(text))
+	clean, _ := extractAttachedUploads(text)
+	clean, _, _ = strings.Cut(clean, "Attached image file(s) — inspect using read_file:")
+	clean, _, _ = strings.Cut(clean, "Attached document/file(s) — inspect using read_file:")
+	return maphash.String(promptSeed, strings.TrimSpace(clean))
 }
 
 // The CLI may omit an interrupted turn entirely, or leave partial steps
@@ -1979,6 +1989,79 @@ func unwrapUserRequest(s string) string {
 		return strings.TrimSpace(s[i+len(startTag) : j])
 	}
 	return strings.TrimSpace(s)
+}
+
+// extractAttachedUploads strips trailing canonical attachment sections written
+// by FormatAttachmentPrompt from a USER_INPUT transcript entry and rebuilds
+// ImageRef entries pointing at /api/uploads/{id} so user messages render as
+// thumbnails/chips after a page reload instead of raw file paths.
+func extractAttachedUploads(raw string) (string, []ImageRef) {
+	const (
+		imgHeader = "Attached image file(s) — inspect using read_file:"
+		docHeader = "Attached document/file(s) — inspect using read_file:"
+	)
+	parseTailSection := func(text, header string) (string, []ImageRef, bool) {
+		trimmed := strings.TrimRight(text, " \t\r\n")
+		idx := strings.LastIndex(trimmed, header)
+		if idx < 0 {
+			return text, nil, false
+		}
+		// Header must start at line boundary.
+		if idx > 0 && trimmed[idx-1] != '\n' {
+			return text, nil, false
+		}
+		rest := trimmed[idx+len(header):]
+		if rest == "" || (rest[0] != '\n' && rest[0] != '\r') {
+			return text, nil, false
+		}
+		lines := strings.Split(strings.TrimSpace(rest), "\n")
+		refs := make([]ImageRef, 0, len(lines))
+		for _, line := range lines {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			if !strings.HasPrefix(line, "- ") {
+				return text, nil, false
+			}
+			p := strings.TrimSpace(strings.TrimPrefix(line, "- "))
+			if p == "" || strings.ContainsAny(p, " \t") {
+				return text, nil, false
+			}
+			id := filepath.Base(p)
+			if filepath.Base(filepath.Dir(p)) != "uploads" || !uploadIDRe.MatchString(id) {
+				return text, nil, false
+			}
+			refs = append(refs, ImageRef{
+				ID:   id,
+				URL:  "/api/uploads/" + id,
+				Name: id,
+				Mime: mimeForUploadID(id),
+			})
+		}
+		if len(refs) == 0 {
+			return text, nil, false
+		}
+		return strings.TrimRight(trimmed[:idx], " \t\r\n"), refs, true
+	}
+
+	cur := strings.TrimSpace(raw)
+	var docRefs, imgRefs []ImageRef
+	if next, refs, ok := parseTailSection(cur, docHeader); ok {
+		cur = next
+		docRefs = refs
+	}
+	if next, refs, ok := parseTailSection(cur, imgHeader); ok {
+		cur = next
+		imgRefs = refs
+	}
+	if len(imgRefs) == 0 && len(docRefs) == 0 {
+		return cur, nil
+	}
+	all := make([]ImageRef, 0, len(imgRefs)+len(docRefs))
+	all = append(all, imgRefs...)
+	all = append(all, docRefs...)
+	return cur, all
 }
 
 func parseFirstWorkspaceURI(raw string) string {

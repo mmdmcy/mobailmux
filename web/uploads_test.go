@@ -119,3 +119,49 @@ func TestSplitUploadPathsAndPromptFormatting(t *testing.T) {
 		t.Fatalf("codex args should pass only image paths via --image, got: %v", args)
 	}
 }
+
+func TestExtractAttachedUploadsFromTranscript(t *testing.T) {
+	imgA := "0123456789abcdef0123456789abcdef.png"
+	imgB := "fedcba9876543210fedcba9876543210.jpg"
+	docA := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.pdf"
+
+	// 1. Caption + images + docs round-trip with FormatAttachmentPrompt.
+	formatted := formatAgyImagePrompt("fix mobailmux web", []string{
+		"/home/example/.local/share/mbx-web/uploads/" + imgA,
+		"/home/example/.local/share/mbx-web/uploads/" + docA,
+		"/home/example/.local/share/mbx-web/uploads/" + imgB,
+	})
+	text, refs := extractAttachedUploads(formatted)
+	if text != "fix mobailmux web" {
+		t.Fatalf("text = %q, want %q", text, "fix mobailmux web")
+	}
+	if len(refs) != 3 {
+		t.Fatalf("len(refs) = %d, want 3 (%+v)", len(refs), refs)
+	}
+	if refs[0].ID != imgA || refs[0].URL != "/api/uploads/"+imgA || refs[0].Mime != "image/png" {
+		t.Fatalf("unexpected ref[0]: %+v", refs[0])
+	}
+	if refs[1].ID != imgB || refs[1].URL != "/api/uploads/"+imgB || refs[1].Mime != "image/jpeg" {
+		t.Fatalf("unexpected ref[1]: %+v", refs[1])
+	}
+	if refs[2].ID != docA || refs[2].URL != "/api/uploads/"+docA || refs[2].Mime != "application/pdf" {
+		t.Fatalf("unexpected ref[2]: %+v", refs[2])
+	}
+
+	// 2. Image-only message (no caption text) leaves Text empty and populates Images.
+	imgOnly := formatAgyImagePrompt("", []string{"/home/example/.local/share/mbx-web/uploads/" + imgB})
+	text, refs = extractAttachedUploads(imgOnly)
+	if text != "" || len(refs) != 1 || refs[0].ID != imgB {
+		t.Fatalf("image-only parse got text=%q refs=%+v", text, refs)
+	}
+
+	// 3. Quoted commentary referencing an upload path stays in Text while only the real trailing block is extracted.
+	quoted := "Look at what I saw:\n\nAttached image file(s) — inspect using read_file:\n- /home/example/.local/share/mbx-web/uploads/" + imgA + " <- example\n\nAttached image file(s) — inspect using read_file:\n- /home/example/.local/share/mbx-web/uploads/" + imgB + "\n"
+	text, refs = extractAttachedUploads(quoted)
+	if !strings.Contains(text, "<- example") || strings.Contains(text, imgB) {
+		t.Fatalf("quoted text mishandled: %q", text)
+	}
+	if len(refs) != 1 || refs[0].ID != imgB {
+		t.Fatalf("expected only trailing attachment ref, got %+v", refs)
+	}
+}

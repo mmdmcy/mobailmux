@@ -105,6 +105,17 @@ async function test(browser) {
     fire("touchend", [], [mk(4, 180, 402)]);
   });
   assert.equal(await page.textContent("#lightbox-counter"), "2 / 2", "clean 1-finger swipe at 1x zoom should advance");
+
+  // 2c. Clicking Download must NOT navigate the top-level page away (iOS PWA trap fix).
+  const urlBeforeDl = page.url();
+  const [dlEvent] = await Promise.all([
+    page.waitForEvent("download"),
+    page.click("#lightbox-download"),
+  ]);
+  assert.ok(dlEvent.suggestedFilename(), "expected blob download filename");
+  assert.equal(page.url(), urlBeforeDl, "download must never navigate the top-level webview");
+  assert.equal(await page.evaluate(() => document.getElementById("lightbox").open), true, "lightbox must stay open after download");
+
   await page.click("#lightbox-folder");
 
   // 3. Folder viewer opens and clicking a thumbnail opens lightbox ABOVE the dialog.

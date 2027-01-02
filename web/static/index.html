@@ -434,7 +434,7 @@
           <button id="file-viewer-folder" class="btn btn-ghost btn-sm" type="button" hidden>Folder</button>
           <button id="file-viewer-copy" class="btn btn-ghost btn-sm" type="button" hidden>Copy link</button>
           <a id="file-viewer-open" class="btn btn-ghost btn-sm" href="#" target="_blank" rel="noopener noreferrer" hidden>Open</a>
-          <a id="file-viewer-download" class="btn btn-ghost btn-sm" href="#" download hidden>Download</a>
+          <a id="file-viewer-download" class="btn btn-ghost btn-sm" href="#" download target="_blank" rel="noopener noreferrer" data-safe-download="1" hidden>Download</a>
           <button id="file-viewer-close" class="icon-btn file-viewer-close" type="button" aria-label="Close file preview">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
           </button>
@@ -458,7 +458,7 @@
       </div>
       <div class="lightbox-bar-actions">
         <button id="lightbox-folder" class="lightbox-action" type="button" hidden>Folder</button>
-        <a id="lightbox-download" class="lightbox-action" href="#" download hidden>Download</a>
+        <a id="lightbox-download" class="lightbox-action" href="#" download target="_blank" rel="noopener noreferrer" data-safe-download="1" hidden>Download</a>
         <button id="lightbox-close" class="lightbox-close" type="button" aria-label="Close image preview">Close</button>
       </div>
     </div>
